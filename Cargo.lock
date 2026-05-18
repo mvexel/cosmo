@@ -564,6 +564,7 @@ dependencies = [
  "geojson",
  "geozero",
  "memmap2 0.9.9",
+ "osm-pbf-core",
  "osmpbf",
  "parquet",
  "proj",
@@ -1490,6 +1491,19 @@ checksum = "49203cdcae0030493bad186b28da2fa25645fa276a51b6fec8010d281e02ef79"
 dependencies = [
  "dlv-list",
  "hashbrown 0.14.5",
+]
+
+[[package]]
+name = "osm-pbf-core"
+version = "0.1.0"
+source = "git+https://codeberg.org/mvexel/osm-pbf-core.git?rev=179631f6ed8ed4d301074c6ee225cb9a0d90bd3c#179631f6ed8ed4d301074c6ee225cb9a0d90bd3c"
+dependencies = [
+ "anyhow",
+ "geo-types",
+ "geojson",
+ "memmap2 0.9.9",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
