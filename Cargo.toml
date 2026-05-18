@@ -17,7 +17,7 @@ geojson = "0.24.2"
 geozero = { version = "0.15.1", features = ["with-geo", "with-wkb", "with-wkt"] }
 csv = "1.3"
 memmap2 = "0.9.9"
-osm-pbf-core = { git = "https://codeberg.org/mvexel/osm-pbf-core.git", rev = "179631f6ed8ed4d301074c6ee225cb9a0d90bd3c" }
+osm-pbf-kit = { git = "https://codeberg.org/mvexel/osm-pbf-kit.git", rev = "aa74a5253a3b5ce0d8d36f816fc0c6f9b3cb7c2a" }
 osmpbf = { version = "0.3.*", git = "https://github.com/brad-richardson/osmpbf.git", branch = "async-blob-reader" }
 parquet = "57.1.0"
 rayon = "1.10"

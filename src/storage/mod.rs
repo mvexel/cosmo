@@ -1,1 +1,1 @@
-pub use osm_pbf_core::node_store::{NodeStoreReader, NodeStoreWriter};
+pub use osm_pbf_kit::node_store::{NodeStoreReader, NodeStoreWriter};
