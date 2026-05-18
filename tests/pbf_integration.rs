@@ -208,7 +208,8 @@ table:
         ],
     );
     assert!(
-        stderr.contains("exceeds node_cache_max_nodes"),
+        stderr.contains("exceeds node_cache_max_nodes")
+            || stderr.contains("exceeds dense node limit"),
         "unexpected stderr: {stderr}"
     );
 }

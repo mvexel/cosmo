@@ -667,26 +667,19 @@ pub fn process_pbf(
                     .context("Pipeline: Failed to create sparse node store")?
             }
             NodeCacheMode::Dense => {
-                if let Some(ref path) = args.node_cache {
-                    // User provided explicit path - no auto-cleanup
-                    tracing::info!(
-                        "Node cache: {} at {:?} (max {} nodes)",
-                        mode_desc,
-                        path,
-                        runtime.node_cache_max_nodes
+                if args.node_cache.is_some() {
+                    anyhow::bail!(
+                        "Pipeline: --node-cache persistent dense cache paths are no longer supported; use the temporary dense cache or sparse mode"
                     );
-                    NodeStoreWriter::new_dense(path, runtime.node_cache_max_nodes)
-                        .context("Pipeline: Failed to create dense node store")?
-                } else {
-                    // Use temp file with auto-cleanup on drop
-                    tracing::info!(
-                        "Node cache: {} (temp file, max {} nodes)",
-                        mode_desc,
-                        runtime.node_cache_max_nodes
-                    );
-                    NodeStoreWriter::new_dense_temp(runtime.node_cache_max_nodes)
-                        .context("Pipeline: Failed to create temporary dense node store")?
                 }
+                // Use temp file with auto-cleanup on drop
+                tracing::info!(
+                    "Node cache: {} (temp file, max {} nodes)",
+                    mode_desc,
+                    runtime.node_cache_max_nodes
+                );
+                NodeStoreWriter::new_dense_temp(runtime.node_cache_max_nodes)
+                    .context("Pipeline: Failed to create temporary dense node store")?
             }
             NodeCacheMode::Memory => {
                 tracing::info!("Node cache: {}", mode_desc);
