@@ -18,7 +18,7 @@ use crate::metadata::{
     build_metadata_from_dense_info, build_metadata_from_info, extract_meta_value, MetadataFields,
 };
 use crate::sinks::{ColumnValue, FeatureRow};
-use crate::storage::NodeStoreReader;
+use crate::storage::{NodeLookup, NodeStoreReader};
 use crate::utils::build_tag_map;
 
 /// Check if a geometry intersects with a bounding box.
@@ -293,7 +293,7 @@ pub fn process_block_collect(
                         let refs: Vec<i64> = way.refs().collect();
                         let coords: Vec<(f64, f64)> = refs
                             .iter()
-                            .filter_map(|&id| node_store.get(id as u64))
+                            .filter_map(|&id| node_store.get_coord(id as u64))
                             .collect();
 
                         if coords.len() >= 2 {

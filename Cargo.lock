@@ -564,7 +564,7 @@ dependencies = [
  "geojson",
  "geozero",
  "memmap2 0.9.9",
- "osm-pbf-kit",
+ "osm-node-store",
  "osmpbf",
  "parquet",
  "proj",
@@ -1494,14 +1494,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "osm-pbf-kit"
-version = "0.2.0"
-source = "git+https://codeberg.org/mvexel/osm-pbf-kit.git?rev=aa74a5253a3b5ce0d8d36f816fc0c6f9b3cb7c2a#aa74a5253a3b5ce0d8d36f816fc0c6f9b3cb7c2a"
+name = "osm-node-store"
+version = "0.3.0"
+source = "git+https://codeberg.org/mvexel/osm-pbf-kit.git?tag=v0.3.0#a4f5dd766dba5ab2934ec024fe1eda5046f82ac5"
 dependencies = [
- "geo-types",
- "geozero",
  "memmap2 0.9.9",
- "serde_json",
  "tempfile",
  "thiserror 1.0.69",
 ]

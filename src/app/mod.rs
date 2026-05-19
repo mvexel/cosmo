@@ -389,7 +389,7 @@ pub fn pass1_index_nodes(
             let batch_len = batch.len() as u64;
             for (id, lat, lon) in batch {
                 node_store
-                    .put(id, lat, lon)
+                    .put_coord(id, (lon, lat))
                     .with_context(|| format!("Pipeline: Failed writing node {}", id))?;
                 node_count += 1;
             }

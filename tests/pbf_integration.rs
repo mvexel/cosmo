@@ -1,7 +1,9 @@
 use serde_json::Value;
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tempfile::NamedTempFile;
 
 // =============================================================================
 // Test Helpers
@@ -13,20 +15,14 @@ fn fixture_path() -> PathBuf {
         .join("library_square.osm.pbf")
 }
 
-fn write_temp_filters(contents: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    path.push(format!("cosmo_filters_{pid}_{nanos}.yaml"));
-    std::fs::write(&path, contents).expect("write filters yaml");
-    path
+fn write_temp_filters(contents: &str) -> NamedTempFile {
+    let mut file = NamedTempFile::with_suffix(".yaml").expect("create temp filter file");
+    file.write_all(contents.as_bytes()).expect("write filters yaml");
+    file
 }
 
 fn run_cosmo(filters_yaml: &str) -> Vec<String> {
-    let filters_path = write_temp_filters(filters_yaml);
+    let filters_file = write_temp_filters(filters_yaml);
     let exe = env!("CARGO_BIN_EXE_cosmo");
 
     let output = Command::new(exe)
@@ -38,13 +34,11 @@ fn run_cosmo(filters_yaml: &str) -> Vec<String> {
         .arg("--format")
         .arg("geojsonl")
         .arg("--filters")
-        .arg(&filters_path)
+        .arg(filters_file.path())
         .arg("--node-cache-mode")
         .arg("memory")
         .output()
         .expect("run cosmo");
-
-    let _ = std::fs::remove_file(&filters_path);
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -60,7 +54,7 @@ fn run_cosmo(filters_yaml: &str) -> Vec<String> {
 }
 
 fn run_cosmo_to_file(filters_yaml: &str, format: &str, output_path: &Path) {
-    let filters_path = write_temp_filters(filters_yaml);
+    let filters_file = write_temp_filters(filters_yaml);
     let exe = env!("CARGO_BIN_EXE_cosmo");
 
     let output = Command::new(exe)
@@ -72,13 +66,11 @@ fn run_cosmo_to_file(filters_yaml: &str, format: &str, output_path: &Path) {
         .arg("--format")
         .arg(format)
         .arg("--filters")
-        .arg(&filters_path)
+        .arg(filters_file.path())
         .arg("--node-cache-mode")
         .arg("memory")
         .output()
         .expect("run cosmo");
-
-    let _ = std::fs::remove_file(&filters_path);
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -87,7 +79,7 @@ fn run_cosmo_to_file(filters_yaml: &str, format: &str, output_path: &Path) {
 }
 
 fn run_cosmo_expect_failure(filters_yaml: &str, args: &[&str]) -> String {
-    let filters_path = write_temp_filters(filters_yaml);
+    let filters_file = write_temp_filters(filters_yaml);
     let exe = env!("CARGO_BIN_EXE_cosmo");
 
     let output = Command::new(exe)
@@ -99,12 +91,10 @@ fn run_cosmo_expect_failure(filters_yaml: &str, args: &[&str]) -> String {
         .arg("--format")
         .arg("geojsonl")
         .arg("--filters")
-        .arg(&filters_path)
+        .arg(filters_file.path())
         .args(args)
         .output()
         .expect("run cosmo");
-
-    let _ = std::fs::remove_file(&filters_path);
 
     assert!(!output.status.success(), "expected failure");
     String::from_utf8_lossy(&output.stderr).to_string()
@@ -717,7 +707,7 @@ table:
       source: meta:id
       type: string
 "#;
-    let filters_path = write_temp_filters(filters);
+    let filters_file = write_temp_filters(filters);
     let exe = env!("CARGO_BIN_EXE_cosmo");
 
     let output = Command::new(exe)
@@ -729,14 +719,12 @@ table:
         .arg("--format")
         .arg("geojsonl")
         .arg("--filters")
-        .arg(&filters_path)
+        .arg(filters_file.path())
         .arg("--node-cache-mode")
         .arg("memory")
         .arg("--all-tags")
         .output()
         .expect("run cosmo");
-
-    let _ = std::fs::remove_file(&filters_path);
 
     assert!(output.status.success(), "cosmo should succeed");
 
