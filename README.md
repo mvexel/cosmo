@@ -227,3 +227,7 @@ MapRoulette is a platform for creating and managing OSM mapping tasks. Cosmo's `
 ## License
 
 ISC
+
+### Service integrations
+
+For asynchronous workers and other automation, see the [versioned subprocess contract](docs/service-contract.md). Use `--json-events` for JSONL progress on stderr and `convert --manifest PATH` for an atomic completion manifest.

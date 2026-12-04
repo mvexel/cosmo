@@ -41,6 +41,7 @@ pub fn process_pbf(
 
         let node_cache_stats = if matches!(runtime.node_cache_mode, NodeCacheMode::Auto) {
             tracing::info!("Pre-scan: collecting node cache statistics...");
+            crate::events::phase("prescanning_nodes");
             Some(prescan_node_cache_stats(&args.input)?)
         } else {
             None
@@ -114,6 +115,7 @@ pub fn process_pbf(
 
         let way_filter = if needs_relations {
             tracing::info!("Pass 0: Scanning relations for member way IDs...");
+            crate::events::phase("scanning_relations");
             let way_ids =
                 pass0_scan_relations(&args.input, &config, metadata_availability.as_deref())?;
             Some(Arc::new(way_ids))
@@ -121,6 +123,7 @@ pub fn process_pbf(
             None
         };
 
+        crate::events::phase("indexing_nodes");
         let (node_store, node_count, way_store) =
             pass1_index_nodes(&args.input, node_store, use_parallel, way_filter)?;
         tracing::info!("Indexed {} nodes.", node_count);
@@ -140,6 +143,7 @@ pub fn process_pbf(
 
         tracing::info!("Pass 2: Processing elements (parallel)...");
         let way_store = Arc::new(way_store);
+        crate::events::phase("extracting_features");
         pass2_process(
             &args.input,
             config,
@@ -151,6 +155,7 @@ pub fn process_pbf(
         )?
     } else {
         tracing::info!("Single pass: Processing nodes (parallel)...");
+        crate::events::phase("extracting_features");
         pass_nodes_only(
             &args.input,
             config,

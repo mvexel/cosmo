@@ -29,10 +29,18 @@ impl ProgressCounter {
 
     pub fn finish(&self) {
         self.print(self.count.load(Ordering::SeqCst));
-        eprintln!();
+        if !crate::events::enabled() {
+            eprintln!();
+        }
     }
 
     fn print(&self, current: u64) {
+        if crate::events::enabled() {
+            crate::events::emit(
+                serde_json::json!({"event": "progress", "counter": self.label, "count": current}),
+            );
+            return;
+        }
         use std::io::Write;
         eprint!("\r{}: {}", self.label, current);
         let _ = std::io::stderr().flush();

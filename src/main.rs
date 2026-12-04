@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod dsl;
+mod events;
 mod expr;
 mod mapping;
 mod metadata;
@@ -23,18 +24,40 @@ use app::{
 use config::{FiltersConfig, RuntimeConfig};
 
 fn main() -> ExitCode {
-    match run() {
+    let json_events = std::env::args_os().any(|arg| arg == "--json-events");
+    events::enable(json_events);
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            if json_events && error.use_stderr() {
+                events::emit(
+                    serde_json::json!({"event": "failed", "code": "invalid_arguments", "message": error.to_string()}),
+                );
+                return ExitCode::from(2);
+            }
+            error.exit();
+        }
+    };
+    let failure_code = match &cli.command {
+        Commands::Validate(_) => "validation_failed",
+        Commands::Convert(_) => "conversion_failed",
+    };
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {e:#}");
+            if json_events {
+                events::emit(
+                    serde_json::json!({"event": "failed", "code": failure_code, "message": format!("{e:#}")}),
+                );
+            } else {
+                eprintln!("Error: {e:#}");
+            }
             ExitCode::FAILURE
         }
     }
 }
 
-fn run() -> Result<()> {
-    let cli = Cli::parse();
-
+fn run(cli: Cli) -> Result<()> {
     /*
     ******************
     Initialize logging
@@ -46,15 +69,21 @@ fn run() -> Result<()> {
         tracing::Level::WARN
     };
 
-    // tracing_subscriber is the engine that listens to log events and outputs them
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::builder()
-                .with_default_directive(level.into())
-                .from_env_lossy(),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    let filter = tracing_subscriber::EnvFilter::builder()
+        .with_default_directive(level.into())
+        .from_env_lossy();
+    if cli.json_events {
+        use tracing_subscriber::prelude::*;
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(events::JsonLayer)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+    }
 
     match cli.command {
         Commands::Validate(args) => run_validate(args),
@@ -105,7 +134,13 @@ fn run_validate(args: ValidateArgs) -> Result<()> {
     }
 
     // Always print success message to stdout
-    println!("✓ Configuration is valid");
+    if events::enabled() {
+        let mut tables: Vec<_> = compiled.tables.keys().cloned().collect();
+        tables.sort();
+        events::emit(serde_json::json!({"event": "validated", "tables": tables}));
+    } else {
+        println!("✓ Configuration is valid");
+    }
 
     Ok(())
 }
@@ -223,6 +258,13 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     Initialize sink(s)
     ************************
     */
+    let outputs = events::output_paths(&compiled, &args.output, format);
+    let manifest = args
+        .manifest
+        .as_ref()
+        .map(|path| events::ManifestWriter::new(path, &outputs))
+        .transpose()?;
+    events::phase("initializing_outputs");
     let sinks = if compiled.tables.len() == 1 {
         // Single table mode: support stdout and file output
         let (table_name, _) = compiled.tables.iter().next().unwrap();
@@ -268,6 +310,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     Clean up and metrics
     ********************
     */
+    events::phase("finalizing_outputs");
     for sink in sinks.values() {
         let mut s = sink
             .lock()
@@ -275,7 +318,20 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
         s.finish().context("Pipeline: Failed to finalize sink")?;
     }
 
+    // Close writers before reporting file sizes or publishing a success manifest.
+    drop(sinks);
     let elapsed = start.elapsed();
+    let artifacts = events::artifacts(&outputs, &match_counts)?;
+    let completion = serde_json::json!({
+        "event": "completed", "schema_version": 1,
+        "cosmo_version": env!("CARGO_PKG_VERSION"),
+        "format": format.metadata().canonical_name,
+        "elapsed_seconds": elapsed.as_secs_f64(), "artifacts": artifacts
+    });
+    if let Some(manifest) = manifest {
+        manifest.finish(&completion)?;
+    }
+    events::emit(completion);
     let total_features: u64 = match_counts.values().sum();
     tracing::info!(
         "Done! Processed {} total features in {:.2}s ({} features/s)",
