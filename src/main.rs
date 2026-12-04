@@ -4,6 +4,7 @@ mod dsl;
 mod expr;
 mod mapping;
 mod metadata;
+mod multipolygon;
 mod pipeline;
 mod sinks;
 mod storage;
