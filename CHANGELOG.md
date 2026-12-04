@@ -4,6 +4,34 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows pre-1.0 semantic versioning.
 
+## [0.3.0] - Unreleased
+
+### Added
+
+- `--geoparquet-version 1.1.0` (or `COSMO_GEOPARQUET_VERSION=1.1.0`) for compatibility with readers that do not support GeoParquet 2.0. The option applies to single-table and multi-table exports.
+- Project landing page with a runnable MapRoulette survey example combining tag/metadata filters, centroids, and computed review notes.
+- Reproducible Cosmo, osmium, and osm2pgsql benchmarks, including environment details, tool configurations, raw timings, and output checks.
+- Release checklist covering validation, tagging, and publication.
+
+### Changed
+
+- Move CI to GitHub Actions and point project metadata and documentation links to GitHub.
+- **BREAKING:** GeoParquet output now defaults to version 2.0.0 with the native Parquet `GEOMETRY` logical type. Readers must support GeoParquet 2.0 / Parquet geometry logical types; use `--geoparquet-version 1.1.0` for older readers.
+- Relation pre-scanning now applies table tag and metadata filters before caching member ways, reducing memory use for selective exports.
+- Assemble each selected relation once and reuse its geometry across matching tables; report failed relations once with a summary by reason.
+
+### Fixed
+
+- Preserve nested polygon ring topology and assign inner rings to their containing outer rings.
+- Reject incomplete or invalid relation rings instead of inventing closing edges or emitting partial geometry.
+- Record the actual geometry types written in GeoParquet metadata, including multipolygons and geometry collections.
+- Reject reserved or duplicate GeoParquet column names before creating output files.
+- Stabilize the dense-cache free-space test against concurrent disk usage changes.
+
+### Removed
+
+- Outdated hosting migration notice from the README.
+
 ## [0.2.0] - 2026-07-04
 
 ### Added
@@ -66,4 +94,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed `meta:*` column sources ignoring the declared column `type`: `integer` and `float` meta columns (e.g. `meta:version`, `meta:id`) now emit typed values instead of strings, matching tag column behavior.
 - Fixed flaky integration tests caused by parallel test threads colliding on the temp filter file name.
 
-[0.2.0]: https://codeberg.org/mvexel/cosmo/compare/v0.1.0...v0.2.0
+[0.3.0]: https://github.com/mvexel/cosmo/compare/v0.2.0...main
+[0.2.0]: https://github.com/mvexel/cosmo/compare/v0.1.0...v0.2.0

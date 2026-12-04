@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Cosmo filters OpenStreetMap PBF files and exports GeoJSON, GeoJSONL, GeoParquet, and CSV.">
+  <meta name="description" content="Cosmo filters OpenStreetMap PBF files and exports GeoJSON, GeoJSONL, GeoParquet, CSV, and MapRoulette task files.">
   <title>Cosmo — OpenStreetMap conversion</title>
   <style>
     :root { color-scheme: light dark; }
@@ -38,30 +38,54 @@
 <body>
   <main>
     <h1>Cosmo</h1>
-    <p>A command-line tool for filtering OpenStreetMap PBF files and exporting GeoJSON, GeoJSONL, GeoParquet, and CSV.</p>
+    <p>A command-line tool for filtering OpenStreetMap PBF files and exporting GeoJSON, GeoJSONL, GeoParquet, CSV, and MapRoulette task files.</p>
     <nav aria-label="Project links">
       <a href="https://github.com/mvexel/cosmo">GitHub</a> ·
       <a href="https://github.com/mvexel/cosmo/blob/main/docs/filter_yaml_guide.md">Documentation</a>
     </nav>
 
-    <h2>Example: extract cafés</h2>
-    <p>With Cosmo installed and an OSM extract saved as <code>city.osm.pbf</code>, save this as <code>cafes.yaml</code>:</p>
+    <h2>Example: build a MapRoulette survey challenge</h2>
+    <p>Find named cafés and restaurants with no opening hours whose last OSM edit predates 2024. Turn nodes and closed-way areas into point tasks, retain their OSM identities, and generate a review note for each business.</p>
+    <p>Save this as <code>missing-hours.yml</code> (or <a href="https://github.com/mvexel/cosmo/blob/main/examples/maproulette/missing-hours.yml">get the example</a>):</p>
     <pre><code>table:
-  name: cafes
-  filter: 'amenity=cafe'
+  name: missing_hours
+  filter: 'name &amp; amenity=cafe|restaurant &amp; !opening_hours &amp; meta:timestamp &lt; "2024-01-01"'
   geometry:
     node: true
-    way: centroid
+    way: false
     closed_way: centroid
+    relation: false
   columns:
+    - name: osm_id
+      source: meta:id
+      type: integer
+    - name: osm_type
+      source: meta:type
     - name: name
-      source: tag:name</code></pre>
-    <p>Run:</p>
+      source: tag:name
+    - name: last_edit
+      source: meta:timestamp
+    - name: review_note
+      source: "expr:'Check opening hours for ' + tags.name + ' (' + tags.amenity + ').'"</code></pre>
+    <p>With Cosmo installed and an extract saved as <code>city.osm.pbf</code>, run:</p>
     <pre><code>cosmo convert \
   --input city.osm.pbf \
-  --filters cafes.yaml \
-  --output cafes.geojson</code></pre>
-    <p><code>cafes.geojson</code> contains café points with their names. Cafés mapped as ways are converted to centroids.</p>
+  --filters missing-hours.yml \
+  --format maproulette \
+  --output missing-hours.geojson</code></pre>
+    <p>The result is ready for MapRoulette’s “Line by Line” challenge upload: one record-separated FeatureCollection per task, with a point, OSM ID and type, last-edit timestamp, and a note such as “Check opening hours for Central Café (cafe).”</p>
+    <p>Choose a cutoff that suits your survey. The timestamp is the last OSM edit, not evidence of the last survey; the input must retain timestamps for this filter to match. This example skips open ways and relations. Area centroids are representative points and may fall outside concave buildings.</p>
+
+    <h2>Why Cosmo for this?</h2>
+    <p>This combines tag and metadata predicates, geometry conversion, computed properties, and task-file output in one command and a declarative config.</p>
+    <ul>
+      <li><a href="https://docs.osmcode.org/osmium/latest/osmium-export.html">Osmium</a> can filter OSM tags and export GeoJSON, but its export configuration does not provide this combination of centroid conversion, CEL-generated review notes, and one FeatureCollection per MapRoulette task. You would add a transformation script.</li>
+      <li><a href="https://osm2pgsql.org/doc/manual.html">osm2pgsql</a> can implement the selection and geometry work with Lua and PostGIS. It imports into PostgreSQL, so producing this task file also needs a database and an export step.</li>
+    </ul>
+    <p>Both can be part of a workflow that produces the same result. Cosmo provides this PBF-to-task-file workflow directly, without a database or a custom transformation script.</p>
+    <h2>Benchmarks</h2>
+    <p>We compared Cosmo, osmium, and osm2pgsql on tree, road, and building exports from a 39 MiB Salt Lake City extract. The measurements include each tool’s filtering or import and export steps, with three measured runs after warmup.</p>
+    <p><a href="https://github.com/mvexel/cosmo/tree/main/docs/benchmarks/release-0.3.0">Read the results, environment details, and reproduction instructions</a>. The repository includes the benchmark script, tool configurations, raw timings, and output checks. These warm-cache timings describe one city extract, not planet-scale performance.</p>
   </main>
 </body>
 </html>

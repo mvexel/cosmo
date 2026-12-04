@@ -19,7 +19,7 @@ In the rest of this guide, I will walk you through a typical cosmo usage scenari
 
 ### Download and build
 
-Cosmo is currently not on crates.io, so you will need to build it yourself or get a release from the codeberg page.
+Cosmo is currently not on crates.io, so you will need to build it yourself or get a release from the [GitHub releases page](https://github.com/mvexel/cosmo/releases).
 
 If you want to build yourself, you will need the rust compiler. This is beyond the scope of this guide, but if you have the latest stable rust, it will compile.
 

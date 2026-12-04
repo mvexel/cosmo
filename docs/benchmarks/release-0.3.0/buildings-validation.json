@@ -1,0 +1,44 @@
+{
+  "cosmo": {
+    "count": 401050,
+    "unique_ids": 401050,
+    "id_hash": "7c85a2e0caefdfe95f2980875ad3edb71f5bc80b7a190931d1a16bed59feadff",
+    "geometry_types": {
+      "Polygon": 401050
+    },
+    "bbox": [
+      -112.1767648,
+      40.4283724,
+      -111.6810117,
+      40.8783464
+    ]
+  },
+  "osmium": {
+    "count": 401050,
+    "unique_ids": 401050,
+    "id_hash": "7c85a2e0caefdfe95f2980875ad3edb71f5bc80b7a190931d1a16bed59feadff",
+    "geometry_types": {
+      "MultiPolygon": 401050
+    },
+    "bbox": [
+      -112.1767648,
+      40.4283724,
+      -111.6810117,
+      40.8783464
+    ]
+  },
+  "osm2pgsql": {
+    "count": 401050,
+    "unique_ids": 401050,
+    "id_hash": "7c85a2e0caefdfe95f2980875ad3edb71f5bc80b7a190931d1a16bed59feadff",
+    "geometry_types": {
+      "Polygon": 401050
+    },
+    "bbox": [
+      -112.1767648,
+      40.4283724,
+      -111.6810117,
+      40.8783464
+    ]
+  }
+}

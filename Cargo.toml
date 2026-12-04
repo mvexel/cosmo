@@ -1,16 +1,16 @@
 [package]
 name = "cosmo"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88.0"
 description = "Convert OSM PBF files to GeoJSON, GeoJSONL, GeoParquet, CSV, and MapRoulette task formats with declarative YAML and CEL filtering."
 license = "ISC"
-repository = "https://codeberg.org/mvexel/cosmo"
-homepage = "https://codeberg.org/mvexel/cosmo"
-documentation = "https://codeberg.org/mvexel/cosmo/src/branch/main/docs/filter_yaml_guide.md"
+repository = "https://github.com/mvexel/cosmo"
+homepage = "https://github.com/mvexel/cosmo"
+documentation = "https://github.com/mvexel/cosmo/blob/main/docs/filter_yaml_guide.md"
 keywords = ["osm", "openstreetmap", "geojson", "geoparquet", "cli"]
 categories = ["command-line-utilities", "science::geo"]
-exclude = [".forgejo/**", ".mise.toml", "AGENTS.md", "CLAUDE.md", "docs/worklog.md"]
+exclude = [".github/**", ".mise.toml", "AGENTS.md", "CLAUDE.md", "docs/worklog.md"]
 
 [dependencies]
 anyhow = "1.0.100"
