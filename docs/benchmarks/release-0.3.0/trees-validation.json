@@ -1,0 +1,44 @@
+{
+  "cosmo": {
+    "count": 36404,
+    "unique_ids": 36404,
+    "id_hash": "7f0340e714ff70907ff4c2af69264b233bec313f935142a5b948fb27c9dffa98",
+    "geometry_types": {
+      "Point": 36404
+    },
+    "bbox": [
+      -112.11036360000001,
+      40.4350875,
+      -111.6878265,
+      40.8343646
+    ]
+  },
+  "osmium": {
+    "count": 36404,
+    "unique_ids": 36404,
+    "id_hash": "7f0340e714ff70907ff4c2af69264b233bec313f935142a5b948fb27c9dffa98",
+    "geometry_types": {
+      "Point": 36404
+    },
+    "bbox": [
+      -112.1103636,
+      40.4350875,
+      -111.6878265,
+      40.8343646
+    ]
+  },
+  "osm2pgsql": {
+    "count": 36404,
+    "unique_ids": 36404,
+    "id_hash": "7f0340e714ff70907ff4c2af69264b233bec313f935142a5b948fb27c9dffa98",
+    "geometry_types": {
+      "Point": 36404
+    },
+    "bbox": [
+      -112.1103636,
+      40.4350875,
+      -111.6878265,
+      40.8343646
+    ]
+  }
+}

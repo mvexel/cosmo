@@ -1,0 +1,22 @@
+# Website example: older named cafés and restaurants missing opening hours.
+# The timestamp is the last OSM edit, not the last on-the-ground survey.
+table:
+  name: missing_hours
+  filter: 'name & amenity=cafe|restaurant & !opening_hours & meta:timestamp < "2024-01-01"'
+  geometry:
+    node: true
+    way: false
+    closed_way: centroid
+    relation: false
+  columns:
+    - name: osm_id
+      source: meta:id
+      type: integer
+    - name: osm_type
+      source: meta:type
+    - name: name
+      source: tag:name
+    - name: last_edit
+      source: meta:timestamp
+    - name: review_note
+      source: "expr:'Check opening hours for ' + tags.name + ' (' + tags.amenity + ').'"

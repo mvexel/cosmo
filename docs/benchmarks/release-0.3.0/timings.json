@@ -1,0 +1,422 @@
+[
+  {
+    "case": "trees",
+    "tool": "cosmo",
+    "repeat": 0,
+    "warmup": true,
+    "seconds": 0.13669208402279764,
+    "stages": {
+      "convert": 0.13669208402279764
+    },
+    "bytes": 4692691
+  },
+  {
+    "case": "trees",
+    "tool": "osmium",
+    "repeat": 0,
+    "warmup": true,
+    "seconds": 0.15826708398526534,
+    "stages": {
+      "filter": 0.09814541699597612,
+      "export": 0.060121666989289224
+    },
+    "bytes": 4459456
+  },
+  {
+    "case": "trees",
+    "tool": "osm2pgsql",
+    "repeat": 0,
+    "warmup": true,
+    "seconds": 0.8182994160451926,
+    "stages": {
+      "import": 0.6562587080406956,
+      "export": 0.162040708004497
+    },
+    "bytes": 5369544
+  },
+  {
+    "case": "trees",
+    "tool": "osmium",
+    "repeat": 1,
+    "warmup": false,
+    "seconds": 0.18008637602906674,
+    "stages": {
+      "filter": 0.12417108402587473,
+      "export": 0.05591529200319201
+    },
+    "bytes": 4459456
+  },
+  {
+    "case": "trees",
+    "tool": "osm2pgsql",
+    "repeat": 1,
+    "warmup": false,
+    "seconds": 0.7794082080363296,
+    "stages": {
+      "import": 0.6413854160346091,
+      "export": 0.13802279200172052
+    },
+    "bytes": 5369544
+  },
+  {
+    "case": "trees",
+    "tool": "cosmo",
+    "repeat": 1,
+    "warmup": false,
+    "seconds": 0.12648962502134964,
+    "stages": {
+      "convert": 0.12648962502134964
+    },
+    "bytes": 4692691
+  },
+  {
+    "case": "trees",
+    "tool": "osm2pgsql",
+    "repeat": 2,
+    "warmup": false,
+    "seconds": 0.7869920840021223,
+    "stages": {
+      "import": 0.6329531249939464,
+      "export": 0.15403895900817588
+    },
+    "bytes": 5369544
+  },
+  {
+    "case": "trees",
+    "tool": "cosmo",
+    "repeat": 2,
+    "warmup": false,
+    "seconds": 0.12022395903477445,
+    "stages": {
+      "convert": 0.12022395903477445
+    },
+    "bytes": 4692691
+  },
+  {
+    "case": "trees",
+    "tool": "osmium",
+    "repeat": 2,
+    "warmup": false,
+    "seconds": 0.16148891701595858,
+    "stages": {
+      "filter": 0.10142825002549216,
+      "export": 0.060060666990466416
+    },
+    "bytes": 4459456
+  },
+  {
+    "case": "trees",
+    "tool": "cosmo",
+    "repeat": 3,
+    "warmup": false,
+    "seconds": 0.1251034580054693,
+    "stages": {
+      "convert": 0.1251034580054693
+    },
+    "bytes": 4692691
+  },
+  {
+    "case": "trees",
+    "tool": "osmium",
+    "repeat": 3,
+    "warmup": false,
+    "seconds": 0.15097033401252702,
+    "stages": {
+      "filter": 0.0936026670387946,
+      "export": 0.05736766697373241
+    },
+    "bytes": 4459456
+  },
+  {
+    "case": "trees",
+    "tool": "osm2pgsql",
+    "repeat": 3,
+    "warmup": false,
+    "seconds": 0.7619730409933254,
+    "stages": {
+      "import": 0.6212049159803428,
+      "export": 0.14076812501298264
+    },
+    "bytes": 5369544
+  },
+  {
+    "case": "roads",
+    "tool": "cosmo",
+    "repeat": 0,
+    "warmup": true,
+    "seconds": 1.501564500038512,
+    "stages": {
+      "convert": 1.501564500038512
+    },
+    "bytes": 67821113
+  },
+  {
+    "case": "roads",
+    "tool": "osmium",
+    "repeat": 0,
+    "warmup": true,
+    "seconds": 1.7716852920129895,
+    "stages": {
+      "filter": 0.8433514590142295,
+      "export": 0.92833383299876
+    },
+    "bytes": 67821113
+  },
+  {
+    "case": "roads",
+    "tool": "osm2pgsql",
+    "repeat": 0,
+    "warmup": true,
+    "seconds": 3.3279212090419605,
+    "stages": {
+      "import": 2.8383229169994593,
+      "export": 0.48959829204250127
+    },
+    "bytes": 72677551
+  },
+  {
+    "case": "roads",
+    "tool": "osmium",
+    "repeat": 1,
+    "warmup": false,
+    "seconds": 1.7052431249758229,
+    "stages": {
+      "filter": 0.7711980839958414,
+      "export": 0.9340450409799814
+    },
+    "bytes": 67821113
+  },
+  {
+    "case": "roads",
+    "tool": "osm2pgsql",
+    "repeat": 1,
+    "warmup": false,
+    "seconds": 3.475027750013396,
+    "stages": {
+      "import": 2.9997125830268487,
+      "export": 0.4753151669865474
+    },
+    "bytes": 72677551
+  },
+  {
+    "case": "roads",
+    "tool": "cosmo",
+    "repeat": 1,
+    "warmup": false,
+    "seconds": 1.5970307500101626,
+    "stages": {
+      "convert": 1.5970307500101626
+    },
+    "bytes": 67821113
+  },
+  {
+    "case": "roads",
+    "tool": "osm2pgsql",
+    "repeat": 2,
+    "warmup": false,
+    "seconds": 3.4665462090051733,
+    "stages": {
+      "import": 3.0227166669792496,
+      "export": 0.44382954202592373
+    },
+    "bytes": 72677551
+  },
+  {
+    "case": "roads",
+    "tool": "cosmo",
+    "repeat": 2,
+    "warmup": false,
+    "seconds": 1.5078281660098583,
+    "stages": {
+      "convert": 1.5078281660098583
+    },
+    "bytes": 67821113
+  },
+  {
+    "case": "roads",
+    "tool": "osmium",
+    "repeat": 2,
+    "warmup": false,
+    "seconds": 1.805080291989725,
+    "stages": {
+      "filter": 0.8479519170359708,
+      "export": 0.9571283749537542
+    },
+    "bytes": 67821113
+  },
+  {
+    "case": "roads",
+    "tool": "cosmo",
+    "repeat": 3,
+    "warmup": false,
+    "seconds": 1.5323407920077443,
+    "stages": {
+      "convert": 1.5323407920077443
+    },
+    "bytes": 67821113
+  },
+  {
+    "case": "roads",
+    "tool": "osmium",
+    "repeat": 3,
+    "warmup": false,
+    "seconds": 2.0966131239547394,
+    "stages": {
+      "filter": 1.1135405409731902,
+      "export": 0.9830725829815492
+    },
+    "bytes": 67821113
+  },
+  {
+    "case": "roads",
+    "tool": "osm2pgsql",
+    "repeat": 3,
+    "warmup": false,
+    "seconds": 3.3677432079566643,
+    "stages": {
+      "import": 2.910342541988939,
+      "export": 0.4574006659677252
+    },
+    "bytes": 72677551
+  },
+  {
+    "case": "buildings",
+    "tool": "cosmo",
+    "repeat": 0,
+    "warmup": true,
+    "seconds": 1.8588949579861946,
+    "stages": {
+      "convert": 1.8588949579861946
+    },
+    "bytes": 124958566
+  },
+  {
+    "case": "buildings",
+    "tool": "osmium",
+    "repeat": 0,
+    "warmup": true,
+    "seconds": 2.8866129990201443,
+    "stages": {
+      "filter": 0.9739623329951428,
+      "export": 1.9126506660250016
+    },
+    "bytes": 127766437
+  },
+  {
+    "case": "buildings",
+    "tool": "osm2pgsql",
+    "repeat": 0,
+    "warmup": true,
+    "seconds": 5.199286582996137,
+    "stages": {
+      "import": 4.357115958002396,
+      "export": 0.8421706249937415
+    },
+    "bytes": 134913889
+  },
+  {
+    "case": "buildings",
+    "tool": "osmium",
+    "repeat": 1,
+    "warmup": false,
+    "seconds": 2.805481209012214,
+    "stages": {
+      "filter": 0.913180417031981,
+      "export": 1.892300791980233
+    },
+    "bytes": 127766437
+  },
+  {
+    "case": "buildings",
+    "tool": "osm2pgsql",
+    "repeat": 1,
+    "warmup": false,
+    "seconds": 5.7720491659711115,
+    "stages": {
+      "import": 5.0313137079938315,
+      "export": 0.74073545797728
+    },
+    "bytes": 134913889
+  },
+  {
+    "case": "buildings",
+    "tool": "cosmo",
+    "repeat": 1,
+    "warmup": false,
+    "seconds": 1.872843165998347,
+    "stages": {
+      "convert": 1.872843165998347
+    },
+    "bytes": 124958566
+  },
+  {
+    "case": "buildings",
+    "tool": "osm2pgsql",
+    "repeat": 2,
+    "warmup": false,
+    "seconds": 6.195095416973345,
+    "stages": {
+      "import": 5.41961437498685,
+      "export": 0.7754810419864953
+    },
+    "bytes": 134913889
+  },
+  {
+    "case": "buildings",
+    "tool": "cosmo",
+    "repeat": 2,
+    "warmup": false,
+    "seconds": 1.801108416984789,
+    "stages": {
+      "convert": 1.801108416984789
+    },
+    "bytes": 124958566
+  },
+  {
+    "case": "buildings",
+    "tool": "osmium",
+    "repeat": 2,
+    "warmup": false,
+    "seconds": 2.9147023750119843,
+    "stages": {
+      "filter": 0.972652124997694,
+      "export": 1.9420502500142902
+    },
+    "bytes": 127766437
+  },
+  {
+    "case": "buildings",
+    "tool": "cosmo",
+    "repeat": 3,
+    "warmup": false,
+    "seconds": 1.7889991250121966,
+    "stages": {
+      "convert": 1.7889991250121966
+    },
+    "bytes": 124958566
+  },
+  {
+    "case": "buildings",
+    "tool": "osmium",
+    "repeat": 3,
+    "warmup": false,
+    "seconds": 2.938834125001449,
+    "stages": {
+      "filter": 0.9855565829784609,
+      "export": 1.9532775420229882
+    },
+    "bytes": 127766437
+  },
+  {
+    "case": "buildings",
+    "tool": "osm2pgsql",
+    "repeat": 3,
+    "warmup": false,
+    "seconds": 5.931034709035885,
+    "stages": {
+      "import": 5.185890624998137,
+      "export": 0.7451440840377472
+    },
+    "bytes": 134913889
+  }
+]

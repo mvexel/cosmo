@@ -1,0 +1,10 @@
+{
+  "attributes": {
+    "id": "osm_id"
+  },
+  "include_tags": [
+    "name"
+  ],
+  "linear_tags": true,
+  "area_tags": false
+}
