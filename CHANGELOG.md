@@ -94,5 +94,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed `meta:*` column sources ignoring the declared column `type`: `integer` and `float` meta columns (e.g. `meta:version`, `meta:id`) now emit typed values instead of strings, matching tag column behavior.
 - Fixed flaky integration tests caused by parallel test threads colliding on the temp filter file name.
 
-[0.3.0]: https://github.com/mvexel/cosmo/compare/v0.2.0...v0.3.0
+[0.3.0]: https://github.com/mvexel/cosmo/compare/a0632deecf90f52e17c32f7948e2bad8d4fb1846...v0.3.0
 [0.2.0]: https://github.com/mvexel/cosmo/compare/v0.1.0...v0.2.0
