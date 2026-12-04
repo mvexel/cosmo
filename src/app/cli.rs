@@ -2,7 +2,7 @@ use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 use crate::config::NodeCacheMode;
-use crate::sinks::OutputFormat;
+use crate::sinks::{GeoParquetVersion, OutputFormat};
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -63,6 +63,10 @@ pub struct ConvertArgs {
     /// Output format (auto-detected if omitted)
     #[arg(long, value_enum, env = "COSMO_FORMAT")]
     pub format: Option<OutputFormat>,
+
+    /// GeoParquet version (default: 2.0.0; use 1.1.0 for older readers)
+    #[arg(long, value_enum, env = "COSMO_GEOPARQUET_VERSION")]
+    pub geoparquet_version: Option<GeoParquetVersion>,
 
     /// Include all tags in a 'tags' JSON column
     #[arg(long, env = "COSMO_ALL_TAGS")]

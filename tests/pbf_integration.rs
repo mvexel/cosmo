@@ -228,7 +228,111 @@ table:
 
     let metadata = std::fs::metadata(&output_path).expect("parquet exists");
     assert!(metadata.len() > 0, "parquet output should not be empty");
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    let reader = SerializedFileReader::new(std::fs::File::open(&output_path).unwrap()).unwrap();
+    let file_metadata = reader.metadata().file_metadata();
+    assert!(file_metadata.num_rows() > 0);
+    let geo = file_metadata
+        .key_value_metadata()
+        .unwrap()
+        .iter()
+        .find(|entry| entry.key == "geo")
+        .unwrap();
+    let geo: serde_json::Value = serde_json::from_str(geo.value.as_ref().unwrap()).unwrap();
+    assert_eq!(geo["version"], "2.0.0");
+    assert_eq!(
+        geo["columns"]["geometry"]["geometry_types"],
+        serde_json::json!(["LineString"])
+    );
+    assert!(matches!(
+        file_metadata.schema_descr().column(0).logical_type_ref(),
+        Some(parquet::basic::LogicalType::Geometry { .. })
+    ));
     let _ = std::fs::remove_file(&output_path);
+}
+
+#[test]
+fn legacy_geoparquet_flag_applies_to_single_and_multiple_tables() {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    let table = "  filter: 'natural=tree'\n  geometry:\n    node: true\n    way: false\n    relation: false\n  columns: []\n";
+    for multiple in [false, true] {
+        let yaml = if multiple {
+            format!(
+                "tables:\n  trees:\n{}  trees_copy:\n{}",
+                table
+                    .lines()
+                    .map(|line| format!("  {line}\n"))
+                    .collect::<String>(),
+                table
+                    .lines()
+                    .map(|line| format!("  {line}\n"))
+                    .collect::<String>()
+            )
+        } else {
+            format!("table:\n  name: trees\n{table}")
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let filters = dir.path().join("filters.yaml");
+        std::fs::write(&filters, yaml).unwrap();
+        let output = dir
+            .path()
+            .join(if multiple { "tables" } else { "trees.parquet" });
+        let result = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+            .arg("convert")
+            .arg("--input")
+            .arg(fixture_path())
+            .arg("--filters")
+            .arg(&filters)
+            .arg("--output")
+            .arg(&output)
+            .args([
+                "--format",
+                "parquet",
+                "--geoparquet-version",
+                "1.1.0",
+                "--all-tags",
+                "--node-cache-mode",
+                "memory",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let paths = if multiple {
+            vec![
+                output.join("trees.parquet"),
+                output.join("trees_copy.parquet"),
+            ]
+        } else {
+            vec![output]
+        };
+        for path in paths {
+            let reader = SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap();
+            let metadata = reader.metadata().file_metadata();
+            assert!(metadata.num_rows() > 0);
+            assert_eq!(metadata.schema_descr().column(0).logical_type_ref(), None);
+            let geo = metadata
+                .key_value_metadata()
+                .unwrap()
+                .iter()
+                .find(|kv| kv.key == "geo")
+                .unwrap();
+            let geo: Value = serde_json::from_str(geo.value.as_ref().unwrap()).unwrap();
+            assert_eq!(geo["version"], "1.1.0");
+            assert_eq!(
+                geo["columns"]["geometry"]["geometry_types"],
+                serde_json::json!(["Point"])
+            );
+            assert!(metadata
+                .schema_descr()
+                .columns()
+                .iter()
+                .any(|col| col.name() == "properties"));
+        }
+    }
 }
 
 #[test]

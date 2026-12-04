@@ -205,7 +205,9 @@ cosmo convert -i data.osm.pbf -f config.yaml -o - | tippecanoe
 ```
 
 ### GeoParquet
-Columnar format with spatial metadata. Efficient for large datasets and analytics.
+Columnar format with spatial metadata, written according to [GeoParquet 2.0.0](https://geoparquet.org/releases/v2.0.0/). Geometry uses WKB with the native Parquet `GEOMETRY` logical type, WGS 84 longitude/latitude coordinates, and planar edges. The file metadata records the geometry types actually written, including multipolygons and geometry collections. Readers must support GeoParquet 2.0 / Parquet geometry logical types. For older readers, pass `--geoparquet-version 1.1.0` (or set `COSMO_GEOPARQUET_VERSION=1.1.0`) to write legacy WKB without the native logical type. Both versions include accurate geometry-type metadata; the option applies to every table in multi-table exports.
+
+Optional bounding boxes, covering columns, and geospatial statistics are not currently emitted.
 
 GeoParquet writes only declared columns plus `geometry` by default. When `--all-tags` is enabled, it also writes a `properties` JSON column containing the extra tag payload.
 

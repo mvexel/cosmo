@@ -1,11 +1,14 @@
 use super::{ColumnSpec, ColumnType, ColumnValue, DataSink, FeatureRow};
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use arrow_array::{BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use geozero::{CoordDimensions, ToWkb};
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::{arrow_writer::ArrowWriterOptions, ArrowSchemaConverter, ArrowWriter};
+use parquet::basic::{LogicalType, Repetition, Type as PhysicalType};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
+use parquet::schema::types::{SchemaDescriptor, Type};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +18,24 @@ use std::sync::Arc;
 /// dependency on libproj (the `proj` crate) which was only used for this string.
 const EPSG_4326_PROJJSON: &str = r#"{"$schema":"https://proj.org/schemas/v0.7/projjson.schema.json","type":"GeographicCRS","name":"WGS 84","datum_ensemble":{"name":"World Geodetic System 1984 ensemble","members":[{"name":"World Geodetic System 1984 (Transit)","id":{"authority":"EPSG","code":1166}},{"name":"World Geodetic System 1984 (G730)","id":{"authority":"EPSG","code":1152}},{"name":"World Geodetic System 1984 (G873)","id":{"authority":"EPSG","code":1153}},{"name":"World Geodetic System 1984 (G1150)","id":{"authority":"EPSG","code":1154}},{"name":"World Geodetic System 1984 (G1674)","id":{"authority":"EPSG","code":1155}},{"name":"World Geodetic System 1984 (G1762)","id":{"authority":"EPSG","code":1156}},{"name":"World Geodetic System 1984 (G2139)","id":{"authority":"EPSG","code":1309}},{"name":"World Geodetic System 1984 (G2296)","id":{"authority":"EPSG","code":1383}}],"ellipsoid":{"name":"WGS 84","semi_major_axis":6378137,"inverse_flattening":298.257223563},"accuracy":"2.0","id":{"authority":"EPSG","code":6326}},"coordinate_system":{"subtype":"ellipsoidal","axis":[{"name":"Geodetic latitude","abbreviation":"Lat","direction":"north","unit":"degree"},{"name":"Geodetic longitude","abbreviation":"Lon","direction":"east","unit":"degree"}]},"scope":"Horizontal component of 3D system.","area":"World.","bbox":{"south_latitude":-90,"west_longitude":-180,"north_latitude":90,"east_longitude":180},"id":{"authority":"EPSG","code":4326}}"#;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum GeoParquetVersion {
+    #[value(name = "1.1.0")]
+    V1_1,
+    #[default]
+    #[value(name = "2.0.0")]
+    V2_0,
+}
+
+impl GeoParquetVersion {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::V1_1 => "1.1.0",
+            Self::V2_0 => "2.0.0",
+        }
+    }
+}
+
 pub struct GeoParquetSink {
     writer: Option<ArrowWriter<File>>,
     schema: Arc<Schema>,
@@ -23,6 +44,8 @@ pub struct GeoParquetSink {
     geometry_buf: Vec<Vec<u8>>,
     properties_buf: Option<Vec<String>>,
     batch_size: usize,
+    version: GeoParquetVersion,
+    geometry_types: BTreeSet<&'static str>,
 }
 
 enum ColumnBuffer {
@@ -32,15 +55,43 @@ enum ColumnBuffer {
 }
 
 impl GeoParquetSink {
+    #[cfg(test)]
     pub fn new<P: AsRef<Path>>(path: P, columns: Vec<ColumnSpec>) -> Result<Self> {
         Self::new_with_properties(path, columns, false)
     }
 
+    #[cfg(test)]
     pub fn new_with_properties<P: AsRef<Path>>(
         path: P,
         columns: Vec<ColumnSpec>,
         include_properties: bool,
     ) -> Result<Self> {
+        Self::new_with_version(
+            path,
+            columns,
+            include_properties,
+            GeoParquetVersion::default(),
+        )
+    }
+
+    pub fn new_with_version<P: AsRef<Path>>(
+        path: P,
+        columns: Vec<ColumnSpec>,
+        include_properties: bool,
+        version: GeoParquetVersion,
+    ) -> Result<Self> {
+        let mut names = BTreeSet::from(["geometry"]);
+        if include_properties {
+            names.insert("properties");
+        }
+        for column in &columns {
+            ensure!(
+                names.insert(&column.name),
+                "Duplicate or reserved GeoParquet column name: {}",
+                column.name
+            );
+        }
+
         let file = File::create(path.as_ref())
             .with_context(|| format!("Failed to create geoparquet file {:?}", path.as_ref()))?;
 
@@ -60,28 +111,29 @@ impl GeoParquetSink {
 
         let schema = Arc::new(Schema::new(fields));
 
-        let crs_value: serde_json::Value =
-            serde_json::from_str(EPSG_4326_PROJJSON).expect("embedded PROJJSON is valid");
-
-        let geo_metadata = serde_json::json!({
-            "version": "1.0.0",
-            "primary_column": "geometry",
-            "columns": {
-                "geometry": {
-                    "encoding": "WKB",
-                    "geometry_types": ["Point", "LineString", "Polygon"],
-                    "crs": crs_value
-                }
-            }
-        })
-        .to_string();
-
-        let kv_metadata = vec![KeyValue::new("geo".to_string(), Some(geo_metadata))];
-        let props = WriterProperties::builder()
-            .set_key_value_metadata(Some(kv_metadata))
-            .build();
-
-        let writer = ArrowWriter::try_new(file, schema.clone(), Some(props))?;
+        // GeoParquet 2 requires a native GEOMETRY annotation. Keep Arrow's
+        // binary representation while supplying the physical Parquet schema.
+        let converted = ArrowSchemaConverter::new().convert(&schema)?;
+        let mut parquet_fields = converted.root_schema().get_fields().to_vec();
+        if version == GeoParquetVersion::V2_0 {
+            parquet_fields[0] = Arc::new(
+                Type::primitive_type_builder("geometry", PhysicalType::BYTE_ARRAY)
+                    .with_repetition(Repetition::REQUIRED)
+                    .with_logical_type(Some(LogicalType::Geometry {
+                        crs: Some(EPSG_4326_PROJJSON.to_owned()),
+                    }))
+                    .build()?,
+            );
+        }
+        let parquet_schema = SchemaDescriptor::new(Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(parquet_fields)
+                .build()?,
+        ));
+        let options = ArrowWriterOptions::new()
+            .with_properties(WriterProperties::builder().build())
+            .with_parquet_schema(parquet_schema);
+        let writer = ArrowWriter::try_new_with_options(file, schema.clone(), options)?;
 
         let column_buffers = columns
             .iter()
@@ -101,6 +153,8 @@ impl GeoParquetSink {
             geometry_buf: Vec::new(),
             properties_buf: include_properties.then(Vec::new),
             batch_size: 10_000,
+            version,
+            geometry_types: BTreeSet::new(),
         })
     }
 
@@ -164,6 +218,18 @@ impl DataSink for GeoParquetSink {
             properties_buf.push(properties_json);
         }
 
+        // These names describe the WKB representation, including geo-types'
+        // convenience types that geozero converts to linestrings or polygons.
+        use geo_types::Geometry;
+        self.geometry_types.insert(match &row.geometry {
+            Geometry::Point(_) => "Point",
+            Geometry::Line(_) | Geometry::LineString(_) => "LineString",
+            Geometry::Polygon(_) | Geometry::Rect(_) | Geometry::Triangle(_) => "Polygon",
+            Geometry::MultiPoint(_) => "MultiPoint",
+            Geometry::MultiLineString(_) => "MultiLineString",
+            Geometry::MultiPolygon(_) => "MultiPolygon",
+            Geometry::GeometryCollection(_) => "GeometryCollection",
+        });
         self.geometry_buf.push(wkb);
         self.append_columns(&row);
 
@@ -176,7 +242,21 @@ impl DataSink for GeoParquetSink {
 
     fn finish(&mut self) -> Result<()> {
         self.flush()?;
-        if let Some(writer) = self.writer.take() {
+        if let Some(mut writer) = self.writer.take() {
+            let crs: serde_json::Value = serde_json::from_str(EPSG_4326_PROJJSON)
+                .context("Invalid embedded CRS definition")?;
+            let metadata = serde_json::json!({
+                "version": self.version.as_str(),
+                "primary_column": "geometry",
+                "columns": {
+                    "geometry": {
+                        "encoding": "WKB",
+                        "geometry_types": self.geometry_types,
+                        "crs": crs
+                    }
+                }
+            });
+            writer.append_key_value_metadata(KeyValue::new("geo".to_owned(), metadata.to_string()));
             writer.close()?;
         }
         Ok(())
@@ -245,6 +325,138 @@ mod tests {
             .iter()
             .map(|column| column.name().to_string())
             .collect()
+    }
+
+    fn geo_metadata(reader: &SerializedFileReader<File>) -> serde_json::Value {
+        let entries: Vec<_> = reader
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .unwrap()
+            .iter()
+            .filter(|kv| kv.key == "geo")
+            .collect();
+        assert_eq!(entries.len(), 1);
+        serde_json::from_str(entries[0].value.as_ref().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn geoparquet_schema_metadata_and_wkb_roundtrip() {
+        for version in [GeoParquetVersion::V1_1, GeoParquetVersion::V2_0] {
+            check_geoparquet_roundtrip(version);
+        }
+    }
+
+    fn check_geoparquet_roundtrip(version: GeoParquetVersion) {
+        use geo_types::{Geometry, GeometryCollection, MultiLineString, MultiPoint, MultiPolygon};
+        use geozero::ToGeo;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let polygon = Polygon::new(
+            LineString::from(vec![
+                (-112.0, 40.0),
+                (-111.0, 40.0),
+                (-111.0, 41.0),
+                (-112.0, 40.0),
+            ]),
+            vec![],
+        );
+        let point = Point::new(-111.9, 40.7);
+        let line = LineString::from(vec![(-112.0, 40.0), (-111.0, 41.0)]);
+        let geometries: Vec<Geometry<f64>> = vec![
+            point.into(),
+            line.clone().into(),
+            polygon.clone().into(),
+            MultiPoint::new(vec![point]).into(),
+            MultiLineString::new(vec![line]).into(),
+            MultiPolygon::new(vec![polygon]).into(),
+            Geometry::GeometryCollection(GeometryCollection::new_from(vec![point.into()])),
+            point.into(),
+        ];
+        let file = NamedTempFile::with_suffix(".parquet").unwrap();
+        let mut sink =
+            GeoParquetSink::new_with_version(file.path(), vec![], false, version).unwrap();
+        sink.batch_size = 2; // Metadata must survive multiple buffer flushes.
+        for geometry in &geometries {
+            sink.add_feature(FeatureRow {
+                geometry: geometry.clone(),
+                columns: HashMap::new(),
+                extras: Map::new(),
+            })
+            .unwrap();
+        }
+        sink.finish().unwrap();
+        let reader = SerializedFileReader::new(File::open(file.path()).unwrap()).unwrap();
+        let meta = geo_metadata(&reader);
+        assert_eq!(meta["version"], version.as_str());
+        assert_eq!(meta["primary_column"], "geometry");
+        assert_eq!(meta["columns"]["geometry"]["encoding"], "WKB");
+        assert_eq!(
+            meta["columns"]["geometry"]["geometry_types"],
+            serde_json::json!([
+                "GeometryCollection",
+                "LineString",
+                "MultiLineString",
+                "MultiPoint",
+                "MultiPolygon",
+                "Point",
+                "Polygon"
+            ])
+        );
+        let schema = reader.metadata().file_metadata().schema_descr();
+        assert_eq!(schema.root_schema().get_fields().len(), 1);
+        let column = schema.column(0);
+        assert_eq!(column.physical_type(), PhysicalType::BYTE_ARRAY);
+        assert_eq!(column.max_rep_level(), 0);
+        assert_eq!(column.max_def_level(), 0);
+        if version == GeoParquetVersion::V2_0 {
+            let Some(LogicalType::Geometry { crs: Some(crs) }) = column.logical_type_ref() else {
+                panic!("missing GEOMETRY/CRS annotation")
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(crs).unwrap(),
+                meta["columns"]["geometry"]["crs"]
+            );
+        } else {
+            assert_eq!(column.logical_type_ref(), None);
+        }
+        let batches = ParquetRecordBatchReaderBuilder::try_new(File::open(file.path()).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut decoded = Vec::new();
+        for batch in batches {
+            let batch = batch.unwrap();
+            let array = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap();
+            for bytes in array.iter() {
+                decoded.push(geozero::wkb::Wkb(bytes.unwrap()).to_geo().unwrap());
+            }
+        }
+        assert_eq!(decoded, geometries);
+    }
+
+    #[test]
+    fn rejects_reserved_and_duplicate_columns_before_creating_file() {
+        for (names, properties) in [
+            (vec!["geometry"], false),
+            (vec!["properties"], true),
+            (vec!["name", "name"], false),
+        ] {
+            let file = NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), b"existing data").unwrap();
+            let columns = names
+                .into_iter()
+                .map(|name| ColumnSpec {
+                    name: name.into(),
+                    col_type: ColumnType::String,
+                })
+                .collect();
+            assert!(GeoParquetSink::new_with_properties(file.path(), columns, properties).is_err());
+            assert_eq!(std::fs::read(file.path()).unwrap(), b"existing data");
+        }
     }
 
     // ============================================
@@ -544,5 +756,13 @@ mod tests {
         let mut sink = GeoParquetSink::new(temp_file.path(), columns).unwrap();
         // Don't add any features
         assert!(sink.finish().is_ok());
+        let reader = SerializedFileReader::new(File::open(temp_file.path()).unwrap()).unwrap();
+        assert_eq!(reader.metadata().file_metadata().num_rows(), 0);
+        let metadata = geo_metadata(&reader);
+        assert_eq!(metadata["version"], "2.0.0");
+        assert_eq!(
+            metadata["columns"]["geometry"]["geometry_types"],
+            serde_json::json!([])
+        );
     }
 }
