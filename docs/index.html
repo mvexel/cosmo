@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Cosmo filters OpenStreetMap PBF files and exports GeoJSON, GeoJSONL, GeoParquet, and CSV.">
+  <title>Cosmo — OpenStreetMap conversion</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      max-width: 42rem;
+      margin: 0 auto;
+      padding: 4rem 1.25rem;
+      font: 1rem/1.6 system-ui, sans-serif;
+      color: #202124;
+      background: #fff;
+    }
+    h1 { margin: 0 0 .75rem; font-size: 2.5rem; line-height: 1.2; }
+    h2 { margin-top: 3rem; font-size: 1.25rem; }
+    a { color: #145cc5; text-underline-offset: .2em; }
+    a:focus-visible { outline: 2px solid currentColor; outline-offset: 4px; }
+    pre {
+      padding: 1rem;
+      overflow-x: auto;
+      background: #f3f4f5;
+      border-radius: .25rem;
+      font-size: .875rem;
+      line-height: 1.5;
+    }
+    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    @media (prefers-color-scheme: dark) {
+      body { color: #e8eaed; background: #181a1b; }
+      a { color: #8ab4f8; }
+      pre { background: #25282a; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Cosmo</h1>
+    <p>A command-line tool for filtering OpenStreetMap PBF files and exporting GeoJSON, GeoJSONL, GeoParquet, and CSV.</p>
+    <nav aria-label="Project links">
+      <a href="https://github.com/mvexel/cosmo">GitHub</a> ·
+      <a href="https://github.com/mvexel/cosmo/blob/main/docs/filter_yaml_guide.md">Documentation</a>
+    </nav>
+
+    <h2>Example: extract cafés</h2>
+    <p>With Cosmo installed and an OSM extract saved as <code>city.osm.pbf</code>, save this as <code>cafes.yaml</code>:</p>
+    <pre><code>table:
+  name: cafes
+  filter: 'amenity=cafe'
+  geometry:
+    node: true
+    way: centroid
+    closed_way: centroid
+  columns:
+    - name: name
+      source: tag:name</code></pre>
+    <p>Run:</p>
+    <pre><code>cosmo convert \
+  --input city.osm.pbf \
+  --filters cafes.yaml \
+  --output cafes.geojson</code></pre>
+    <p><code>cafes.geojson</code> contains café points with their names. Cafés mapped as ways are converted to centroids.</p>
+  </main>
+</body>
+</html>
