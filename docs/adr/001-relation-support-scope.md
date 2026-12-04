@@ -33,13 +33,15 @@ To avoid storing all ~900M ways from a planet file in memory, we use a 3-pass ap
 
 | Pass | Purpose | What it reads | What it produces |
 |------|---------|---------------|------------------|
-| 0 | Scan relations for member way IDs | Relations only | `HashSet<i64>` of needed way IDs |
+| 0 | Select relations using table tag/metadata filters; collect outer, inner, and empty-role way IDs | Relations only | `HashSet<i64>` of needed way IDs |
 | 1 | Index nodes + collect filtered ways | Nodes + filtered ways | `NodeStore` + `WayStore` (only relation-referenced ways) |
 | 2 | Process all elements | Everything | Output features |
 
 When no table has `relation: true`, pass 0 is skipped and pass 1 does not collect ways — the pipeline remains 2-pass (or 1-pass for nodes-only).
 
-**Memory analysis for planet-scale:**
+Completed relation features stream in bounded block batches alongside node and way features. Geometry is assembled once per selected relation and reused across matching tables; failed relations are counted once and summarized by reason. The way-reference cache remains in memory and grows with selected relation membership.
+
+**Memory analysis for planet-scale (estimates, not measured guarantees):**
 
 | Component | Size | Notes |
 |-----------|------|-------|

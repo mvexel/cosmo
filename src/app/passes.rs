@@ -71,9 +71,13 @@ pub(crate) fn prescan_node_cache_stats(path: &Path) -> Result<NodeCacheStats> {
 }
 /// Pass 0: Scan relations to collect the set of member way IDs that will be
 /// needed for relation geometry assembly. This allows pass 1 to collect only
-/// the referenced ways instead of all ways, keeping memory bounded for
-/// planet-scale inputs.
-pub(crate) fn pass0_scan_relations(path: &Path) -> Result<HashSet<i64>> {
+/// the usable way members of selected relations instead of all area relations.
+/// Way refs remain in memory; completed features stream through bounded batches.
+pub(crate) fn pass0_scan_relations(
+    path: &Path,
+    config: &CompiledConfig,
+    metadata_availability: Option<&MetadataAvailability>,
+) -> Result<HashSet<i64>> {
     let reader = BlobReader::from_path(path)?;
     let way_ids: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
     let progress = Arc::new(ProgressCounter::new("Pass 0: scanning relations", 10_000));
@@ -89,17 +93,24 @@ pub(crate) fn pass0_scan_relations(path: &Path) -> Result<HashSet<i64>> {
                     let mut local_ids: Vec<i64> = Vec::new();
                     for element in block.elements() {
                         if let Element::Relation(rel) = element {
-                            let mut is_polygon_type = false;
-                            for (key, value) in rel.tags() {
-                                if key == "type" && (value == "multipolygon" || value == "boundary")
-                                {
-                                    is_polygon_type = true;
-                                    break;
-                                }
-                            }
-                            if is_polygon_type {
+                            let tags = crate::utils::build_tag_map(rel.tags());
+                            let mut metadata = None;
+                            if !crate::pipeline::selecting_relation_tables(
+                                &rel,
+                                &tags,
+                                config,
+                                &mut metadata,
+                                metadata_availability,
+                            )
+                            .is_empty()
+                            {
                                 for member in rel.members() {
-                                    if member.member_type == RelMemberType::Way {
+                                    if member.member_type == RelMemberType::Way
+                                        && matches!(
+                                            member.role().unwrap_or(""),
+                                            "outer" | "inner" | ""
+                                        )
+                                    {
                                         local_ids.push(member.member_id);
                                     }
                                 }
@@ -398,13 +409,22 @@ pub(crate) fn pass2_process(
     metadata_availability: Option<Arc<MetadataAvailability>>,
 ) -> Result<HashMap<String, u64>> {
     let processor = Arc::new(StandardProcessor {
+        relation_failures: Mutex::default(),
         config,
         runtime,
         node_store,
         way_store,
         metadata_availability,
     });
-    run_pass(path, processor, sinks, "Pass 2/2: blocks")
+    let counts = run_pass(path, Arc::clone(&processor), sinks, "Pass 2/2: blocks")?;
+    let failures = processor
+        .relation_failures
+        .lock()
+        .map_err(|e| anyhow!("Relation statistics lock poisoned: {e}"))?;
+    for (reason, count) in failures.iter() {
+        tracing::warn!("Skipped {} relation(s): {}", count, reason);
+    }
+    Ok(counts)
 }
 
 pub(crate) fn pass_nodes_only(
@@ -420,4 +440,51 @@ pub(crate) fn pass_nodes_only(
         metadata_availability,
     });
     run_pass(path, processor, sinks, "Single pass: blocks")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::FiltersConfig;
+
+    fn scan(filter: &str, enabled: bool) -> HashSet<i64> {
+        let yaml = format!(
+            r#"
+tables:
+  selected:
+    filter: '{filter}'
+    geometry:
+      relation: {enabled}
+    columns: []
+"#
+        );
+        let config: FiltersConfig = serde_yaml::from_str(&yaml).unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture/library_square.osm.pbf");
+        pass0_scan_relations(&path, &config.compile().unwrap(), None).unwrap()
+    }
+
+    #[test]
+    fn relation_prescan_applies_tag_and_metadata_filters() {
+        let selected = scan(
+            "building=apartments & meta:id=7702932 & meta:type=relation",
+            true,
+        );
+        assert!(!selected.is_empty());
+        assert_eq!(selected, scan("meta:id=7702932", true));
+        let all = scan("type=multipolygon|boundary", true);
+        assert!(selected.is_subset(&all));
+        assert!(selected.len() < all.len());
+        assert!(scan("building=apartments & meta:id=0", true).is_empty());
+        assert!(scan(
+            "building=apartments & meta:timestamp>\"2999-01-01T00:00:00Z\"",
+            true
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn relation_prescan_respects_opt_in_and_area_types() {
+        assert!(scan("type=multipolygon|boundary", false).is_empty());
+        assert!(scan("type=route", true).is_empty());
+    }
 }

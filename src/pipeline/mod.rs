@@ -6,9 +6,9 @@ use geo::algorithm::winding_order::Winding;
 use geo_types::{Geometry, LineString, Point, Polygon, Rect};
 use osmpbf::{Element, PrimitiveBlock, RelMemberType};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::config::{
     ClosedWayMode, ColumnSource, CompiledColumn, CompiledConfig, RuntimeConfig, WayGeometryMode,
@@ -70,6 +70,7 @@ pub trait BlockProcessor: Send + Sync {
 }
 
 pub struct StandardProcessor {
+    pub relation_failures: Mutex<BTreeMap<&'static str, u64>>,
     pub config: Arc<CompiledConfig>,
     pub runtime: Arc<RuntimeConfig>,
     pub node_store: Arc<NodeStoreReader>,
@@ -86,6 +87,7 @@ impl BlockProcessor for StandardProcessor {
             &self.node_store,
             &self.way_store,
             self.metadata_availability.as_deref(),
+            &self.relation_failures,
         )
     }
 }
@@ -253,6 +255,38 @@ fn table_filter_matches(
     }
 }
 
+/// Use the same selection in the relation pre-scan and feature extraction.
+pub(crate) fn selecting_relation_tables<'a>(
+    rel: &osmpbf::Relation<'_>,
+    tags: &HashMap<String, String>,
+    config: &'a CompiledConfig,
+    metadata: &mut Option<MetadataFields>,
+    metadata_availability: Option<&MetadataAvailability>,
+) -> Vec<(&'a String, &'a crate::config::CompiledTable)> {
+    if !crate::multipolygon::is_area_relation(tags) {
+        return Vec::new();
+    }
+    config
+        .tables
+        .iter()
+        .filter(|(_, table)| {
+            if !table.geometry.relation {
+                return false;
+            }
+            let fields = if table.filter.uses_metadata() {
+                Some(get_or_insert_observed_metadata(
+                    metadata,
+                    metadata_availability,
+                    || build_metadata_from_info(rel.id(), ElementType::Relation, &rel.info()),
+                ))
+            } else {
+                None
+            };
+            table_filter_matches(&table.filter, tags, fields)
+        })
+        .collect()
+}
+
 fn columns_need_metadata(columns: &[CompiledColumn]) -> bool {
     columns.iter().any(|col| {
         matches!(
@@ -335,7 +369,7 @@ fn build_relation_geometry(
     rel: &osmpbf::Relation<'_>,
     node_store: &NodeStoreReader,
     way_store: &WayStore,
-) -> Option<Geometry<f64>> {
+) -> Result<Geometry<f64>, crate::multipolygon::Problem> {
     let members: Vec<_> = rel
         .members()
         .filter(|member| member.member_type == RelMemberType::Way)
@@ -345,21 +379,19 @@ fn build_relation_geometry(
             nodes: way_store.get(&member.member_id).map(Vec::as_slice),
         })
         .collect();
-    let assembled = match crate::multipolygon::assemble(&members, &|id| {
+    let assembled = crate::multipolygon::assemble(&members, &|id| {
         u64::try_from(id).ok().and_then(|id| node_store.get(id))
-    }) {
-        Ok(assembled) => assembled,
-        Err(problem) => {
-            tracing::debug!("Relation {} not assembled: {}", rel.id(), problem);
-            return None;
-        }
-    };
+    })?;
     let mut polygons = assembled.to_geo();
     // Preserve the existing output type for single-outer relations.
     if polygons.0.len() == 1 {
-        polygons.0.pop().map(Geometry::Polygon)
+        polygons
+            .0
+            .pop()
+            .map(Geometry::Polygon)
+            .ok_or(crate::multipolygon::Problem::NoOuter)
     } else {
-        Some(Geometry::MultiPolygon(polygons))
+        Ok(Geometry::MultiPolygon(polygons))
     }
 }
 
@@ -370,6 +402,7 @@ pub fn process_block_collect(
     node_store: &NodeStoreReader,
     way_store: &WayStore,
     metadata_availability: Option<&MetadataAvailability>,
+    relation_failures: &Mutex<BTreeMap<&'static str, u64>>,
 ) -> Result<Vec<(String, FeatureRow)>> {
     let mut rows = Vec::new();
 
@@ -570,20 +603,36 @@ pub fn process_block_collect(
             }
             Element::Relation(rel) => {
                 let tag_map = build_tag_map(rel.tags());
-
-                // Process type=multipolygon and type=boundary relations
-                if !crate::multipolygon::is_area_relation(&tag_map) {
+                let mut metadata = None;
+                let tables = selecting_relation_tables(
+                    &rel,
+                    &tag_map,
+                    config,
+                    &mut metadata,
+                    metadata_availability,
+                );
+                if tables.is_empty() {
                     continue;
                 }
-
-                let mut metadata: Option<MetadataFields> = None;
-                for (table_name, table) in &config.tables {
-                    if !table.geometry.relation {
+                // Assemble once per relation, then emit one row per selecting table.
+                let geometry = match build_relation_geometry(&rel, node_store, way_store) {
+                    Ok(geometry) => geometry,
+                    Err(problem) => {
+                        tracing::debug!("Relation {} not assembled: {}", rel.id(), problem);
+                        let mut failures = relation_failures.lock().map_err(|e| {
+                            anyhow::anyhow!("Relation statistics lock poisoned: {e}")
+                        })?;
+                        *failures.entry(problem.kind()).or_default() += 1;
                         continue;
                     }
-
-                    let matches_filter = if table.filter.uses_metadata() {
-                        let metadata_ref = get_or_insert_observed_metadata(
+                };
+                if !geometry_intersects_bbox(&geometry, runtime.bbox) {
+                    continue;
+                }
+                let member_ids: Vec<i64> = rel.members().map(|m| m.member_id).collect();
+                for (table_name, table) in tables {
+                    let row_metadata = if columns_need_metadata(&table.columns) {
+                        Some(get_or_insert_observed_metadata(
                             &mut metadata,
                             metadata_availability,
                             || {
@@ -593,47 +642,20 @@ pub fn process_block_collect(
                                     &rel.info(),
                                 )
                             },
-                        );
-                        table_filter_matches(&table.filter, &tag_map, Some(metadata_ref))
+                        ))
                     } else {
-                        table_filter_matches(&table.filter, &tag_map, None)
+                        None
                     };
-
-                    if !matches_filter {
-                        continue;
-                    }
-
-                    if let Some(geometry) = build_relation_geometry(&rel, node_store, way_store) {
-                        if geometry_intersects_bbox(&geometry, runtime.bbox) {
-                            let member_ids: Vec<i64> = rel.members().map(|m| m.member_id).collect();
-                            let row_metadata = if columns_need_metadata(&table.columns) {
-                                let metadata_ref = get_or_insert_observed_metadata(
-                                    &mut metadata,
-                                    metadata_availability,
-                                    || {
-                                        build_metadata_from_info(
-                                            rel.id(),
-                                            ElementType::Relation,
-                                            &rel.info(),
-                                        )
-                                    },
-                                );
-                                Some(metadata_ref)
-                            } else {
-                                None
-                            };
-                            let row = build_feature_row(
-                                geometry,
-                                &tag_map,
-                                &table.columns,
-                                runtime,
-                                row_metadata,
-                                Some(member_ids),
-                                config,
-                            );
-                            rows.push((table_name.clone(), row));
-                        }
-                    }
+                    let row = build_feature_row(
+                        geometry.clone(),
+                        &tag_map,
+                        &table.columns,
+                        runtime,
+                        row_metadata,
+                        Some(member_ids.clone()),
+                        config,
+                    );
+                    rows.push((table_name.clone(), row));
                 }
             }
         }
