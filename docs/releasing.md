@@ -12,9 +12,9 @@
 
 ## Finalize on main
 
-1. Merge the release changes and confirm CI passes on the intended main commit.
-2. Replace the new changelog section's `Unreleased` date with the release date and change its comparison link's `main` endpoint to the new tag.
-3. Commit that changelog finalization and verify the working tree is clean.
+1. Replace the new changelog section's `Unreleased` date with the release date and change its comparison link's `main` endpoint to the new tag.
+2. Commit that changelog finalization and verify the working tree is clean.
+3. Merge the release changes and confirm CI passes on the intended main commit.
 4. Fetch tags from the `github` remote and verify the new tag does not already exist. For v0.3.0, create an annotated tag on the verified main commit:
 
    ```sh

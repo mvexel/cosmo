@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows pre-1.0 semantic versioning.
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-04
 
 ### Added
 
@@ -94,5 +94,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed `meta:*` column sources ignoring the declared column `type`: `integer` and `float` meta columns (e.g. `meta:version`, `meta:id`) now emit typed values instead of strings, matching tag column behavior.
 - Fixed flaky integration tests caused by parallel test threads colliding on the temp filter file name.
 
-[0.3.0]: https://github.com/mvexel/cosmo/compare/v0.2.0...main
+[0.3.0]: https://github.com/mvexel/cosmo/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/mvexel/cosmo/compare/v0.1.0...v0.2.0
