@@ -1,0 +1,38 @@
+# Two output files per input extract. Administrative areas are relations;
+# landuse includes tagged ways and area relations (open ways remain lines).
+tables:
+  admin_boundaries:
+    filter: "boundary=administrative"
+    geometry:
+      node: false
+      way: false
+      relation: true
+    columns:
+      - name: osm_id
+        source: meta:id
+        type: integer
+      - name: name
+        source: tag:name
+      - name: admin_level
+        source: tag:admin_level
+      - name: tags
+        source: tags
+        type: json
+  landuse:
+    filter: "landuse"
+    geometry:
+      node: false
+      way: linestring
+      closed_way: polygon
+      relation: true
+    columns:
+      - name: osm_id
+        source: meta:id
+        type: integer
+      - name: name
+        source: tag:name
+      - name: landuse
+        source: tag:landuse
+      - name: tags
+        source: tags
+        type: json
