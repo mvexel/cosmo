@@ -213,6 +213,11 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
         })
         .context("CLI: Could not detect output format from extension; use --format")?;
 
+    if args.geoparquet_version.is_some() && format != OutputFormat::GeoParquet {
+        anyhow::bail!("CLI: --geoparquet-version requires GeoParquet output");
+    }
+    let geoparquet_version = args.geoparquet_version.unwrap_or_default();
+
     /*
     ************************
     Initialize sink(s)
@@ -221,13 +226,25 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     let sinks = if compiled.tables.len() == 1 {
         // Single table mode: support stdout and file output
         let (table_name, _) = compiled.tables.iter().next().unwrap();
-        let sink = init_sink(&format, &args.output, &compiled, runtime.all_tags)?;
+        let sink = init_sink(
+            &format,
+            &args.output,
+            &compiled,
+            runtime.all_tags,
+            geoparquet_version,
+        )?;
         let mut map = HashMap::new();
         map.insert(table_name.clone(), Arc::new(Mutex::new(sink)));
         map
     } else {
         // Multi-table mode: require directory
-        init_sinks(&format, &args.output, &compiled, runtime.all_tags)?
+        init_sinks(
+            &format,
+            &args.output,
+            &compiled,
+            runtime.all_tags,
+            geoparquet_version,
+        )?
     };
 
     /*

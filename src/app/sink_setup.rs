@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::{CompiledConfig, CompiledTable};
 use crate::sinks::{
-    ColumnSpec, CsvWktSink, DataSink, GeoJsonSink, GeoJsonlSink, GeoParquetSink, MapRouletteSink,
-    OutputFormat,
+    ColumnSpec, CsvWktSink, DataSink, GeoJsonSink, GeoJsonlSink, GeoParquetSink, GeoParquetVersion,
+    MapRouletteSink, OutputFormat,
 };
 
 use super::reporting::output_format_label;
@@ -18,6 +18,7 @@ pub fn init_sink(
     output: &Path,
     config: &CompiledConfig,
     include_properties: bool,
+    geoparquet_version: GeoParquetVersion,
 ) -> Result<Box<dyn DataSink>> {
     match format {
         OutputFormat::GeoJson => {
@@ -49,11 +50,12 @@ pub fn init_sink(
                 output,
                 columns.len()
             );
-            let sink = if include_properties {
-                GeoParquetSink::new_with_properties(output, columns, true)?
-            } else {
-                GeoParquetSink::new(output, columns)?
-            };
+            let sink = GeoParquetSink::new_with_version(
+                output,
+                columns,
+                include_properties,
+                geoparquet_version,
+            )?;
             Ok(Box::new(sink))
         }
         OutputFormat::Csv => {
@@ -92,6 +94,7 @@ pub fn init_sinks(
     output_dir: &Path,
     config: &CompiledConfig,
     include_properties: bool,
+    geoparquet_version: GeoParquetVersion,
 ) -> Result<SinkMap> {
     if output_dir == Path::new("-") {
         anyhow::bail!("Multi-table output to stdout is not supported; specify a directory path");
@@ -116,13 +119,12 @@ pub fn init_sinks(
             OutputFormat::GeoJsonl => Box::new(GeoJsonlSink::new(&file_path)?),
             OutputFormat::GeoParquet => {
                 let columns = collect_columns_for_table(table_config)?;
-                if include_properties {
-                    Box::new(GeoParquetSink::new_with_properties(
-                        &file_path, columns, true,
-                    )?)
-                } else {
-                    Box::new(GeoParquetSink::new(&file_path, columns)?)
-                }
+                Box::new(GeoParquetSink::new_with_version(
+                    &file_path,
+                    columns,
+                    include_properties,
+                    geoparquet_version,
+                )?)
             }
             OutputFormat::Csv => {
                 let columns = collect_columns_for_table(table_config)?;
