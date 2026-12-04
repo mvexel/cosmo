@@ -1358,3 +1358,24 @@ tables:
     let osm_id = props["osm_id"].as_str().unwrap();
     assert_eq!(osm_id, "7702932");
 }
+
+#[test]
+fn incomplete_relation_is_skipped_without_inventing_a_closing_edge() {
+    // r13211173 has an open outer way. It must not be closed synthetically.
+    let lines = run_cosmo(
+        r#"
+ tables:
+   pedestrian:
+     filter: 'meta:id=13211173'
+     geometry:
+       node: false
+       way: false
+       closed_way: false
+       relation: true
+     columns:
+       - name: osm_id
+         source: meta:id
+ "#,
+    );
+    assert!(lines.is_empty(), "an incomplete relation must be skipped");
+}

@@ -839,7 +839,7 @@ geometry:
   relation: false  # Exclude relations
 ```
 
-**Note:** Cosmo processes `type=multipolygon` and `type=boundary` relations. Member ways are assembled into polygon rings with correct winding order. Inner rings (holes) are supported. Route relations (`type=route`) are not yet supported.
+**Note:** Cosmo processes `type=multipolygon` and `type=boundary` relations. Member ways are assembled into polygon rings with correct winding order. Inner rings (holes) belong to the smallest containing outer ring. Rings whose ways all have empty roles are classified by nesting depth, including islands inside holes. Explicit roles are preserved. Route relations (`type=route`) are not yet supported.
 
 ### Common Geometry Configurations
 
@@ -1131,4 +1131,4 @@ Cosmo uses `cel-rust` v0.11, which has limited standard library support compared
 
 ### Relation Limitations
 
-Only `type=multipolygon` and `type=boundary` relations are processed. Route relations (`type=route`), which would produce line geometries, are not yet supported. Relations referencing ways outside the PBF extract will produce incomplete or missing geometries.
+Only `type=multipolygon` and `type=boundary` relations are processed. Route relations (`type=route`), which would produce line geometries, are not yet supported. Relations with missing member ways or nodes, unclosed or ambiguous rings, or unmatched inner rings are skipped as a whole; Cosmo does not invent closing edges. Run with verbose logging for rejection details. Ring crossings are not currently validated.
