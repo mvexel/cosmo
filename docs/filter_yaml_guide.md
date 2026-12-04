@@ -1131,4 +1131,4 @@ Cosmo uses `cel-rust` v0.11, which has limited standard library support compared
 
 ### Relation Limitations
 
-Only `type=multipolygon` and `type=boundary` relations are processed. Route relations (`type=route`), which would produce line geometries, are not yet supported. Relations with missing member ways or nodes, unclosed or ambiguous rings, or unmatched inner rings are skipped as a whole; Cosmo does not invent closing edges. Run with verbose logging for rejection details. Ring crossings are not currently validated.
+Only `type=multipolygon` and `type=boundary` relations are processed. Route relations (`type=route`), which would produce line geometries, are not yet supported. Relations with missing member ways or nodes, unclosed or ambiguous rings, or unmatched inner rings are skipped as a whole; Cosmo does not invent closing edges. Skipped relations are summarized by reason after extraction; run with verbose logging for individual relation details. Ring crossings are not currently validated.

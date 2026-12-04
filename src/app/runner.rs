@@ -114,7 +114,8 @@ pub fn process_pbf(
 
         let way_filter = if needs_relations {
             tracing::info!("Pass 0: Scanning relations for member way IDs...");
-            let way_ids = pass0_scan_relations(&args.input)?;
+            let way_ids =
+                pass0_scan_relations(&args.input, &config, metadata_availability.as_deref())?;
             Some(Arc::new(way_ids))
         } else {
             None

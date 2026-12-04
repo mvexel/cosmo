@@ -1379,3 +1379,98 @@ fn incomplete_relation_is_skipped_without_inventing_a_closing_edge() {
     );
     assert!(lines.is_empty(), "an incomplete relation must be skipped");
 }
+
+#[test]
+fn selected_relation_keeps_metadata_refs_and_multiple_table_output() {
+    let dir = tempfile::tempdir().unwrap();
+    run_cosmo_to_file(
+        r#"
+tables:
+  first:
+    filter: 'building=apartments & meta:id=7702932 & meta:type=relation'
+    geometry: {node: false, way: false, closed_way: false, relation: true}
+    columns:
+      - {name: osm_id, source: 'meta:id', type: integer}
+      - {name: refs, source: refs, type: json}
+      - {name: table_name, source: 'const:first'}
+  second:
+    filter: 'meta:id=7702932'
+    geometry: {node: false, way: false, closed_way: false, relation: true}
+    columns:
+      - {name: osm_id, source: 'meta:id', type: integer}
+      - {name: refs, source: refs, type: json}
+      - {name: table_name, source: 'const:second'}
+"#,
+        "geojsonl",
+        dir.path(),
+    );
+    let lines: Vec<String> = ["first", "second"]
+        .iter()
+        .flat_map(|table| {
+            std::fs::read_to_string(dir.path().join(format!("{table}.geojsonl")))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let features = parse_features(&lines);
+    assert_eq!(features.len(), 2);
+    assert_eq!(features[0]["geometry"], features[1]["geometry"]);
+    for feature in &features {
+        assert_eq!(feature["properties"]["osm_id"], 7702932);
+        assert!(!feature["properties"]["refs"].as_array().unwrap().is_empty());
+        assert_eq!(feature["geometry"]["type"], "Polygon");
+    }
+    let names: HashSet<_> = features
+        .iter()
+        .map(|f| f["properties"]["table_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, HashSet::from(["first", "second"]));
+}
+
+#[test]
+fn rejected_relation_is_reported_once_across_selecting_tables() {
+    let filters = r#"
+tables:
+  first:
+    filter: 'meta:id=13211173'
+    geometry: {node: false, way: false, closed_way: false, relation: true}
+    columns: []
+  second:
+    filter: 'meta:id=13211173'
+    geometry: {node: false, way: false, closed_way: false, relation: true}
+    columns: []
+"#;
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(&mut file, filters.as_bytes()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+        .arg("convert")
+        .arg("--input")
+        .arg(fixture_path())
+        .arg("--output")
+        .arg(dir.path())
+        .args(["--format", "geojsonl", "--node-cache-mode", "memory"])
+        .arg("--filters")
+        .arg(file.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for table in ["first", "second"] {
+        assert!(std::fs::read(dir.path().join(format!("{table}.geojsonl")))
+            .unwrap()
+            .is_empty());
+    }
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Skipped 1 relation(s): unclosed ring"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Skipped 2 relation(s)"), "{stderr}");
+}
