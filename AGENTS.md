@@ -16,6 +16,8 @@ cosmo/
 │   │   └── mod.rs           # CLI argument parsing, application logic
 │   ├── pipeline/
 │   │   └── mod.rs           # PBF processing pipeline logic
+│   ├── relations.rs         # Area relations: collect (pass 1), capture ways (pass 2), assemble
+│   ├── multipolygon.rs      # Joining member ways into rings, holes into outers
 │   ├── config/
 │   │   └── mod.rs           # YAML configuration parsing, filter/geometry/column types
 │   ├── sinks/
@@ -41,9 +43,10 @@ cosmo/
 
 1. **Configuration Loading**: Parse YAML filters into `FiltersConfig` struct
 2. **Sink Initialization**: Create output writer based on format
-3. **Node Indexing (Pass 1)**: For way/relation processing, cache node coordinates
-4. **Feature Extraction (Pass 2)**: Parallel block processing with filter matching
-5. **Output**: Stream `FeatureRow` to sink, flush and finalize
+3. **Node Indexing (Pass 1)**: For way/relation processing, cache node coordinates; also collect the area relations (`type=multipolygon|boundary`) that a `relation: true` table selects
+4. **Feature Extraction (Pass 2)**: Parallel block processing with filter matching; also capture the node refs of those relations' member ways
+5. **Relation Assembly**: After pass 2, join member ways into rings and write one feature per selecting table (`src/relations.rs`, `src/multipolygon.rs`)
+6. **Output**: Stream `FeatureRow` to sink, flush and finalize
 
 ### Key Abstractions
 

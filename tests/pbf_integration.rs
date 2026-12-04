@@ -17,7 +17,8 @@ fn fixture_path() -> PathBuf {
 
 fn write_temp_filters(contents: &str) -> NamedTempFile {
     let mut file = NamedTempFile::with_suffix(".yaml").expect("create temp filter file");
-    file.write_all(contents.as_bytes()).expect("write filters yaml");
+    file.write_all(contents.as_bytes())
+        .expect("write filters yaml");
     file
 }
 
@@ -949,4 +950,483 @@ table:
             category
         );
     }
+}
+
+// =============================================================================
+// Relations (type=multipolygon / type=boundary)
+// =============================================================================
+//
+// The fixture's area relations, as assembled:
+// - 19968225 amenity=parking: one outer way and one inner way (a hole).
+// - 13211139 natural=water: two outer ways joined into one ring.
+// - 17883918 landuse=residential: many outer ways joined into one ring.
+// - 19581309 solar panels: 15 separate outer rings.
+// - 3172265, 7702932: building multipolygons.
+// - 13211173 highway=pedestrian: its outer way is open, so it can't be
+//   assembled and is skipped.
+
+const PARKING: &str = "19968225";
+const WATER: &str = "13211139";
+const RESIDENTIAL: &str = "17883918";
+const SOLAR: &str = "19581309";
+const PEDESTRIAN: &str = "13211173";
+
+/// Run cosmo on the fixture writing geojsonl to stdout, with `args` added;
+/// returns the features and stderr.
+fn run_cosmo_with_args(filters_yaml: &str, args: &[&str]) -> (Vec<Value>, String) {
+    let filters_file = write_temp_filters(filters_yaml);
+    let output = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+        .arg("convert")
+        .arg("--input")
+        .arg(fixture_path())
+        .arg("--output")
+        .arg("-")
+        .arg("--format")
+        .arg("geojsonl")
+        .arg("--filters")
+        .arg(filters_file.path())
+        .args(args)
+        .output()
+        .expect("run cosmo");
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(output.status.success(), "cosmo failed: {stderr}");
+    let lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    (parse_features(&lines), stderr)
+}
+
+fn relation_table(filter: &str, closed_way: &str) -> String {
+    format!(
+        r#"
+table:
+  name: areas
+  filter: '{filter}'
+  geometry:
+    node: false
+    way: false
+    closed_way: {closed_way}
+    relation: true
+  columns:
+    - name: osm_id
+      source: meta:id
+    - name: name
+      source: tag:name
+"#
+    )
+}
+
+fn ids_of(features: &[Value]) -> Vec<String> {
+    let mut ids: Vec<String> = features
+        .iter()
+        .filter_map(get_osm_id)
+        .map(str::to_string)
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn feature_by_id<'a>(features: &'a [Value], id: &str) -> &'a Value {
+    features
+        .iter()
+        .find(|f| get_osm_id(f) == Some(id))
+        .unwrap_or_else(|| panic!("no feature with osm_id {id}"))
+}
+
+/// Polygons of a MultiPolygon feature, each a list of rings of [lon, lat].
+fn multipolygon_coords(feature: &Value) -> &Vec<Value> {
+    assert_eq!(geometry_type(feature), "MultiPolygon");
+    feature["geometry"]["coordinates"].as_array().unwrap()
+}
+
+/// Shoelace signed area of a ring of [lon, lat] pairs: positive when
+/// counter-clockwise.
+fn signed_area(ring: &Value) -> f64 {
+    let pts: Vec<(f64, f64)> = ring
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap()))
+        .collect();
+    pts.windows(2)
+        .map(|w| w[0].0 * w[1].1 - w[1].0 * w[0].1)
+        .sum::<f64>()
+        / 2.0
+}
+
+#[test]
+fn relation_with_inner_way_becomes_multipolygon_with_hole() {
+    let (features, stderr) = run_cosmo_with_args(
+        &relation_table("amenity=parking", "polygon"),
+        &["--node-cache-mode", "memory"],
+    );
+    assert_eq!(ids_of(&features), vec![PARKING]);
+    assert!(
+        !stderr.contains("Relations:"),
+        "no warning when all assembled: {stderr}"
+    );
+    let polygons = multipolygon_coords(&features[0]);
+    assert_eq!(polygons.len(), 1);
+    let rings = polygons[0].as_array().unwrap();
+    assert_eq!(rings.len(), 2, "outer ring and one hole");
+    for ring in rings {
+        let pts = ring.as_array().unwrap();
+        assert!(pts.len() >= 4);
+        assert_eq!(pts.first(), pts.last(), "rings are closed");
+    }
+    // RFC 7946: exterior counter-clockwise, holes clockwise.
+    assert!(signed_area(&rings[0]) > 0.0);
+    assert!(signed_area(&rings[1]) < 0.0);
+    assert!(signed_area(&rings[0]).abs() > signed_area(&rings[1]).abs());
+}
+
+#[test]
+fn relation_outer_split_over_several_ways_is_joined() {
+    let (features, _) = run_cosmo_with_args(
+        &relation_table("natural=water", "polygon"),
+        &["--node-cache-mode", "memory"],
+    );
+    assert_eq!(ids_of(&features), vec![WATER]);
+    let polygons = multipolygon_coords(&features[0]);
+    assert_eq!(polygons.len(), 1);
+    assert_eq!(polygons[0].as_array().unwrap().len(), 1);
+
+    let (features, _) = run_cosmo_with_args(
+        &relation_table("landuse", "polygon"),
+        &["--node-cache-mode", "memory"],
+    );
+    assert_eq!(ids_of(&features), vec![RESIDENTIAL]);
+    assert_eq!(multipolygon_coords(&features[0]).len(), 1);
+}
+
+#[test]
+fn relation_with_many_outer_rings_keeps_them_all() {
+    let (features, _) = run_cosmo_with_args(
+        &relation_table("generator:source=solar", "polygon"),
+        &["--node-cache-mode", "memory"],
+    );
+    assert_eq!(ids_of(&features), vec![SOLAR]);
+    assert_eq!(multipolygon_coords(&features[0]).len(), 15);
+}
+
+#[test]
+fn unassemblable_relation_is_skipped_and_reported() {
+    let (features, stderr) = run_cosmo_with_args(
+        &relation_table("highway=pedestrian", "polygon"),
+        &["--node-cache-mode", "memory"],
+    );
+    assert!(features.is_empty(), "the open outer way can't make a ring");
+    assert!(
+        stderr.contains("0 assembled, 1 skipped (unclosed ring: 1)"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn all_assemblable_multipolygons_are_output_once_each() {
+    let (features, stderr) = run_cosmo_with_args(
+        &relation_table("type=multipolygon", "polygon"),
+        &["--node-cache-mode", "memory"],
+    );
+    let ids = ids_of(&features);
+    assert_eq!(
+        ids,
+        vec!["13211139", "17883918", "19581309", "19968225", "3172265", "7702932"]
+    );
+    assert!(!ids.contains(&PEDESTRIAN.to_string()));
+    assert!(
+        stderr.contains("6 assembled, 1 skipped"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn non_area_relations_are_not_output() {
+    // Routes, restrictions, stop areas, networks: none are areas.
+    let (features, _) = run_cosmo_with_args(
+        &relation_table(
+            "type=route | type=restriction | type=public_transport",
+            "polygon",
+        ),
+        &["--node-cache-mode", "memory"],
+    );
+    assert!(features.is_empty());
+}
+
+#[test]
+fn relation_false_outputs_no_relations() {
+    let filters = r#"
+table:
+  name: areas
+  filter: 'type=multipolygon'
+  geometry:
+    node: false
+    way: false
+    relation: false
+  columns:
+    - name: osm_id
+      source: meta:id
+"#;
+    let (features, stderr) = run_cosmo_with_args(filters, &["--node-cache-mode", "memory"]);
+    assert!(features.is_empty());
+    assert!(!stderr.contains("Relations:"), "no relation work at all");
+}
+
+#[test]
+fn omitted_geometry_section_excludes_relations() {
+    let filters = r#"
+table:
+  name: parking
+  filter: 'amenity=parking'
+  columns:
+    - name: osm_id
+      source: meta:id
+"#;
+    let (features, _) = run_cosmo_with_args(filters, &["--node-cache-mode", "memory"]);
+    assert!(!features.is_empty(), "parking nodes and ways still match");
+    assert!(!ids_of(&features).contains(&PARKING.to_string()));
+    assert!(features.iter().all(|f| geometry_type(f) != "MultiPolygon"));
+}
+
+#[test]
+fn geometry_section_without_relation_key_includes_relations() {
+    // `relation` defaults to true once a geometry section is given.
+    let filters = r#"
+table:
+  name: parking
+  filter: 'amenity=parking'
+  geometry:
+    node: false
+    way: false
+  columns:
+    - name: osm_id
+      source: meta:id
+"#;
+    let (features, _) = run_cosmo_with_args(filters, &["--node-cache-mode", "memory"]);
+    assert_eq!(ids_of(&features), vec![PARKING]);
+}
+
+#[test]
+fn relation_centroid_mode_outputs_a_point_inside_the_relation_bbox() {
+    let (features, _) = run_cosmo_with_args(
+        &relation_table("amenity=parking", "centroid"),
+        &["--node-cache-mode", "memory"],
+    );
+    assert_eq!(features.len(), 1);
+    assert_eq!(geometry_type(&features[0]), "Point");
+    let c = &features[0]["geometry"]["coordinates"];
+    let (lon, lat) = (c[0].as_f64().unwrap(), c[1].as_f64().unwrap());
+    assert!((-111.8879788..=-111.8856126).contains(&lon), "lon {lon}");
+    assert!((40.7564873..=40.7583022).contains(&lat), "lat {lat}");
+}
+
+#[test]
+fn relation_linestring_mode_outputs_every_ring_as_a_line() {
+    let (features, _) = run_cosmo_with_args(
+        &relation_table("amenity=parking", "linestring"),
+        &["--node-cache-mode", "memory"],
+    );
+    assert_eq!(features.len(), 1);
+    assert_eq!(geometry_type(&features[0]), "MultiLineString");
+    let lines = features[0]["geometry"]["coordinates"].as_array().unwrap();
+    assert_eq!(lines.len(), 2, "outer ring and hole");
+}
+
+#[test]
+fn relation_columns_and_all_tags_are_filled() {
+    let (features, _) = run_cosmo_with_args(
+        &relation_table("amenity=parking", "polygon"),
+        &["--node-cache-mode", "memory", "--all-tags"],
+    );
+    let parking = feature_by_id(&features, PARKING);
+    let tags = get_property(parking, "tags")
+        .and_then(Value::as_object)
+        .unwrap();
+    assert_eq!(
+        tags.get("type").and_then(Value::as_str),
+        Some("multipolygon")
+    );
+    assert_eq!(tags.get("amenity").and_then(Value::as_str), Some("parking"));
+}
+
+#[test]
+fn relation_meta_columns_come_from_the_relation() {
+    let filters = r#"
+table:
+  name: water
+  filter: 'natural=water'
+  geometry:
+    node: false
+    way: false
+    relation: true
+  columns:
+    - name: osm_id
+      source: meta:id
+    - name: version
+      source: meta:version
+    - name: user
+      source: meta:user
+"#;
+    let (features, _) = run_cosmo_with_args(filters, &["--node-cache-mode", "memory"]);
+    let water = feature_by_id(&features, WATER);
+    assert_eq!(
+        get_property(water, "version").and_then(Value::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        get_property(water, "user").and_then(Value::as_str),
+        Some("mvexel")
+    );
+}
+
+#[test]
+fn relations_and_ways_share_a_table() {
+    let filters = r#"
+table:
+  name: buildings
+  filter: 'building'
+  geometry:
+    node: false
+    way: polygon
+    closed_way: polygon
+    relation: true
+  columns:
+    - name: osm_id
+      source: meta:id
+"#;
+    let (features, _) = run_cosmo_with_args(filters, &["--node-cache-mode", "memory"]);
+    let relation_ids: Vec<String> = ids_of(
+        &features
+            .iter()
+            .filter(|f| geometry_type(f) == "MultiPolygon")
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(relation_ids, vec!["3172265", "7702932"]);
+    assert!(
+        features.iter().any(|f| geometry_type(f) == "Polygon"),
+        "building ways are still output"
+    );
+}
+
+#[test]
+fn relations_go_to_each_table_that_selects_them() {
+    let filters = r#"
+tables:
+  parking:
+    filter: 'amenity=parking'
+    geometry: {node: false, way: false, relation: true}
+    columns:
+      - {name: osm_id, source: meta:id}
+  parking_points:
+    filter: 'amenity=parking'
+    geometry: {node: false, way: false, closed_way: centroid, relation: true}
+    columns:
+      - {name: osm_id, source: meta:id}
+  water:
+    filter: 'natural=water'
+    geometry: {node: false, way: false, relation: true}
+    columns:
+      - {name: osm_id, source: meta:id}
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    run_cosmo_to_file(filters, "geojsonl", dir.path());
+    let read = |table: &str| -> Vec<Value> {
+        let text = std::fs::read_to_string(dir.path().join(format!("{table}.geojsonl")))
+            .expect("table output");
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        parse_features(&lines)
+    };
+    let parking = read("parking");
+    assert_eq!(ids_of(&parking), vec![PARKING]);
+    assert_eq!(geometry_type(&parking[0]), "MultiPolygon");
+    let points = read("parking_points");
+    assert_eq!(ids_of(&points), vec![PARKING]);
+    assert_eq!(geometry_type(&points[0]), "Point");
+    assert_eq!(ids_of(&read("water")), vec![WATER]);
+}
+
+#[test]
+fn bbox_filters_relations() {
+    let table = relation_table("type=multipolygon", "polygon");
+    // A box around the water relation only.
+    let (features, _) = run_cosmo_with_args(
+        &table,
+        &[
+            "--node-cache-mode",
+            "memory",
+            "--bbox",
+            "-111.8849,40.7595,-111.8841,40.7599",
+        ],
+    );
+    let ids = ids_of(&features);
+    assert!(ids.contains(&WATER.to_string()), "ids: {ids:?}");
+    assert!(!ids.contains(&PARKING.to_string()), "ids: {ids:?}");
+    // A box far away: nothing.
+    let (features, _) = run_cosmo_with_args(
+        &table,
+        &["--node-cache-mode", "memory", "--bbox", "0,0,1,1"],
+    );
+    assert!(features.is_empty());
+}
+
+#[test]
+fn every_node_cache_mode_assembles_the_same_relations() {
+    let table = relation_table("type=multipolygon", "polygon");
+    let (memory, _) = run_cosmo_with_args(&table, &["--node-cache-mode", "memory"]);
+    for mode in ["sparse", "dense"] {
+        let (other, _) = run_cosmo_with_args(&table, &["--node-cache-mode", mode]);
+        assert_eq!(ids_of(&other), ids_of(&memory), "mode {mode}");
+        for f in &memory {
+            let id = get_osm_id(f).unwrap();
+            assert_eq!(
+                feature_by_id(&other, id)["geometry"],
+                f["geometry"],
+                "geometry of {id} in mode {mode}"
+            );
+        }
+    }
+}
+
+#[test]
+fn relation_output_order_is_stable() {
+    let table = relation_table("type=multipolygon", "polygon");
+    let (first, _) = run_cosmo_with_args(&table, &["--node-cache-mode", "memory"]);
+    let order = |fs: &[Value]| -> Vec<String> {
+        fs.iter()
+            .filter_map(get_osm_id)
+            .map(str::to_string)
+            .collect()
+    };
+    for _ in 0..3 {
+        let (again, _) = run_cosmo_with_args(&table, &["--node-cache-mode", "memory"]);
+        assert_eq!(order(&again), order(&first));
+    }
+}
+
+#[test]
+fn relations_are_written_by_every_output_format() {
+    let filters = relation_table("amenity=parking", "polygon");
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    let geojson = dir.path().join("out.geojson");
+    run_cosmo_to_file(&filters, "geojson", &geojson);
+    let fc: Value = serde_json::from_str(&std::fs::read_to_string(&geojson).unwrap()).unwrap();
+    let features = fc["features"].as_array().unwrap();
+    assert_eq!(features.len(), 1);
+    assert_eq!(features[0]["geometry"]["type"], "MultiPolygon");
+
+    let csv = dir.path().join("out.csv");
+    run_cosmo_to_file(&filters, "csv", &csv);
+    let text = std::fs::read_to_string(&csv).unwrap();
+    assert!(text.contains("MULTIPOLYGON"), "csv: {text}");
+    assert!(text.contains(PARKING));
+
+    let parquet = dir.path().join("out.parquet");
+    run_cosmo_to_file(&filters, "parquet", &parquet);
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    let reader = SerializedFileReader::new(std::fs::File::open(&parquet).unwrap()).unwrap();
+    assert_eq!(reader.metadata().file_metadata().num_rows(), 1);
 }

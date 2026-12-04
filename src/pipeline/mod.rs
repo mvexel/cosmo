@@ -17,13 +17,14 @@ use crate::mapping::evaluate_mapping;
 use crate::metadata::{
     build_metadata_from_dense_info, build_metadata_from_info, extract_meta_value, MetadataFields,
 };
+use crate::relations::WayCapture;
 use crate::sinks::{ColumnValue, FeatureRow};
 use crate::storage::{NodeLookup, NodeStoreReader};
 use crate::utils::build_tag_map;
 
 /// Check if a geometry intersects with a bounding box.
 /// Returns true if no bbox is set (no filtering), or if the geometry intersects the bbox.
-fn geometry_intersects_bbox(geometry: &Geometry<f64>, bbox: Option<[f64; 4]>) -> bool {
+pub fn geometry_intersects_bbox(geometry: &Geometry<f64>, bbox: Option<[f64; 4]>) -> bool {
     let Some([min_lon, min_lat, max_lon, max_lat]) = bbox else {
         return true; // No bbox filter, pass everything
     };
@@ -67,11 +68,20 @@ pub struct StandardProcessor {
     pub config: Arc<CompiledConfig>,
     pub runtime: Arc<RuntimeConfig>,
     pub node_store: Arc<NodeStoreReader>,
+    /// Where to keep the node refs of relation member ways, when any table
+    /// asks for relations.
+    pub way_capture: Option<Arc<WayCapture>>,
 }
 
 impl BlockProcessor for StandardProcessor {
     fn process_block(&self, block: PrimitiveBlock) -> Result<Vec<(String, FeatureRow)>> {
-        process_block_collect(block, &self.config, &self.runtime, &self.node_store)
+        process_block_collect(
+            block,
+            &self.config,
+            &self.runtime,
+            &self.node_store,
+            self.way_capture.as_deref(),
+        )
     }
 }
 
@@ -234,8 +244,10 @@ pub fn process_block_collect(
     config: &CompiledConfig,
     runtime: &RuntimeConfig,
     node_store: &NodeStoreReader,
+    way_capture: Option<&WayCapture>,
 ) -> Result<Vec<(String, FeatureRow)>> {
     let mut rows = Vec::new();
+    let mut captured_ways: Vec<(i64, Vec<i64>)> = Vec::new();
 
     for element in block.elements() {
         match element {
@@ -286,6 +298,11 @@ pub fn process_block_collect(
                 }
             }
             Element::Way(way) => {
+                if let Some(capture) = way_capture {
+                    if capture.wants(way.id()) {
+                        captured_ways.push((way.id(), way.refs().collect()));
+                    }
+                }
                 let tag_map = build_tag_map(way.tags());
 
                 for (table_name, table) in &config.tables {
@@ -317,9 +334,13 @@ pub fn process_block_collect(
                 }
             }
             Element::Relation(_) => {
-                // TODO: Relation support
+                // Collected in pass 1, assembled after pass 2: see `relations`.
             }
         }
+    }
+
+    if let Some(capture) = way_capture {
+        capture.store(captured_ways);
     }
 
     Ok(rows)

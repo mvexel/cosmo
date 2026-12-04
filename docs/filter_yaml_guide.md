@@ -751,12 +751,28 @@ geometry:
 
 ```yaml
 geometry:
-  relation: true   # Include relations (multipolygons, routes, etc.)
+  relation: true   # Include area relations (multipolygons and boundaries)
   # or
   relation: false  # Exclude relations
 ```
 
-**Note:** Relation geometry support is currently limited in Cosmo. Relations are often ignored even when set to `true`.
+With `relation: true`, relations tagged `type=multipolygon` or `type=boundary` that match the table's filter are assembled into areas. Their member ways are joined end to end into rings (in any order or direction), `inner` rings become holes in the `outer` ring that contains them, and the result is written as a `MultiPolygon`. The filter is matched against the relation's own tags.
+
+Relations are areas, so the table's `closed_way` setting applies to them too:
+
+| `closed_way` | Relation output |
+|--------------|-----------------|
+| `polygon` (default) | `MultiPolygon`, rings oriented per RFC 7946 |
+| `centroid` | `Point` at the area's centroid |
+| `linestring` | `MultiLineString` of all rings |
+
+`meta:*` columns come from the relation itself (`meta:id` is the relation id). The `refs` column is empty for relations.
+
+A relation that can't be assembled without guessing produces no feature: a member way that isn't in the input file (common at the edge of an extract), rings that don't close, three or more ways meeting at one node, a ring that touches itself, or an inner ring outside every outer ring. Cosmo prints a warning with the number of relations skipped and why; run with `RUST_LOG=cosmo=debug` to see each relation id and its problem.
+
+Other relation types (routes, restrictions, ...) are not output.
+
+**Defaults:** if you leave out the whole `geometry` section, relations are excluded. If you give a `geometry` section without a `relation` key, relations are included.
 
 ### Common Geometry Configurations
 
@@ -1046,6 +1062,6 @@ Only `id`, `version`, and `timestamp` are available in the CEL `meta` variable. 
 
 Cosmo uses `cel-rust` v0.11, which has limited standard library support compared to the full CEL specification. String methods like `.upperAscii()`, `.toLowerCase()`, `.contains()`, `.startsWith()`, etc. may not be available. I have not tested this much.
 
-### Relations Not Fully Supported
+### Only Area Relations
 
-Relation geometry processing is currently limited. Even when `relation: true` is set, relations are often skipped. Relation geometry construction (multipolygons, routes, boundaries) is not yet implemented.
+Only `type=multipolygon` and `type=boundary` relations are output. Route relations, and old-style multipolygons whose tags are on the outer way instead of the relation, are not. The member ways of selected relations are kept in memory between passes, which on very large inputs with many big relations (for example all boundaries of a continent) takes a lot of RAM.

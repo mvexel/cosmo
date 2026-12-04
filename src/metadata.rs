@@ -2,6 +2,7 @@ use osmpbf::{DenseNodeInfo, Info};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataFields {
     pub id: i64,
     pub visible: Option<bool>,

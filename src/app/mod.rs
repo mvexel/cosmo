@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use crossbeam_channel::bounded;
-use osmpbf::{BlobDecode, BlobReader, Element, HeaderBlock};
+use osmpbf::{BlobDecode, BlobReader, Element, HeaderBlock, PrimitiveBlock};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,10 +10,13 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::{CompiledConfig, CompiledTable, NodeCacheMode, RuntimeConfig};
 use crate::pipeline::{BlockProcessor, NodesOnlyProcessor, StandardProcessor};
+use crate::relations::{
+    assemble_features, collect_pbf_relation, wants_relations, RelationRecord, WayCapture,
+};
 use crate::sinks::{
     ColumnSpec, CsvWktSink, DataSink, FeatureRow, GeoJsonSink, GeoJsonlSink, GeoParquetSink,
 };
-use crate::storage::{NodeStoreReader, NodeStoreWriter};
+use crate::storage::{NodeLookup, NodeStoreReader, NodeStoreWriter};
 use crate::utils::ProgressCounter;
 
 pub type SinkMap = HashMap<String, Arc<Mutex<Box<dyn DataSink + Send>>>>;
@@ -371,11 +374,68 @@ pub fn needs_node_store_compiled(config: &CompiledConfig) -> bool {
         .any(|table| table.geometry.way.enabled() || table.geometry.relation)
 }
 
+/// Node positions and selected area relations found in one block in pass 1.
+/// Relations are only looked at when `relation_config` is given.
+pub fn scan_pass1_block(
+    block: &PrimitiveBlock,
+    relation_config: Option<&CompiledConfig>,
+) -> (Vec<(u64, f64, f64)>, Vec<RelationRecord>) {
+    let mut batch = Vec::new();
+    let mut relations = Vec::new();
+    for element in block.elements() {
+        match element {
+            Element::Node(node) => {
+                batch.push((node.id() as u64, node.lat(), node.lon()));
+            }
+            Element::DenseNode(node) => {
+                batch.push((node.id() as u64, node.lat(), node.lon()));
+            }
+            Element::Relation(rel) => {
+                if let Some(config) = relation_config {
+                    relations.extend(collect_pbf_relation(&rel, config));
+                }
+            }
+            Element::Way(_) => {}
+        }
+    }
+    (batch, relations)
+}
+
+/// Relations collected by pass 1 from any number of threads.
+#[derive(Default)]
+struct CollectedRelations(Mutex<Vec<RelationRecord>>);
+
+impl CollectedRelations {
+    fn store(&self, relations: Vec<RelationRecord>) {
+        if relations.is_empty() {
+            return;
+        }
+        // A poisoned lock means another block's thread panicked, which
+        // fails the pass anyway.
+        if let Ok(mut all) = self.0.lock() {
+            all.extend(relations);
+        }
+    }
+
+    /// The relations sorted by id, so output order doesn't depend on
+    /// thread scheduling.
+    fn into_sorted(self) -> Vec<RelationRecord> {
+        let mut all = self.0.into_inner().unwrap_or_default();
+        all.sort_by_key(|r| r.id);
+        all
+    }
+}
+
+/// Pass 1: index node positions into `node_store` and, when
+/// `relation_config` is given, collect the area relations its tables select.
 pub fn pass1_index_nodes(
     path: &Path,
     node_store: NodeStoreWriter,
     use_parallel: bool,
-) -> Result<(NodeStoreWriter, u64)> {
+    relation_config: Option<&CompiledConfig>,
+) -> Result<(NodeStoreWriter, u64, Vec<RelationRecord>)> {
+    let collected_owned = CollectedRelations::default();
+    let collected = &collected_owned;
     let mut reader = BlobReader::from_path(path)?;
     let (tx, rx) = bounded::<Vec<(u64, f64, f64)>>(64);
     let header_logged = Arc::new(AtomicBool::new(false));
@@ -415,18 +475,8 @@ pub fn pass1_index_nodes(
                         Ok(())
                     }
                     Ok(BlobDecode::OsmData(block)) => {
-                        let mut batch = Vec::new();
-                        for element in block.elements() {
-                            match element {
-                                Element::Node(node) => {
-                                    batch.push((node.id() as u64, node.lat(), node.lon()));
-                                }
-                                Element::DenseNode(node) => {
-                                    batch.push((node.id() as u64, node.lat(), node.lon()));
-                                }
-                                _ => {}
-                            }
-                        }
+                        let (batch, relations) = scan_pass1_block(&block, relation_config);
+                        collected.store(relations);
 
                         if !batch.is_empty() {
                             tx.send(batch).map_err(|err| {
@@ -452,18 +502,8 @@ pub fn pass1_index_nodes(
                     Ok(())
                 }
                 Ok(BlobDecode::OsmData(block)) => {
-                    let mut batch = Vec::new();
-                    for element in block.elements() {
-                        match element {
-                            Element::Node(node) => {
-                                batch.push((node.id() as u64, node.lat(), node.lon()));
-                            }
-                            Element::DenseNode(node) => {
-                                batch.push((node.id() as u64, node.lat(), node.lon()));
-                            }
-                            _ => {}
-                        }
-                    }
+                    let (batch, relations) = scan_pass1_block(&block, relation_config);
+                    collected.store(relations);
 
                     if !batch.is_empty() {
                         tx.send(batch).map_err(|err| {
@@ -514,7 +554,7 @@ pub fn pass1_index_nodes(
     // Only check decode_result if writer succeeded
     decode_result?;
 
-    Ok((node_store, node_count))
+    Ok((node_store, node_count, collected_owned.into_sorted()))
 }
 
 pub fn run_pass<P>(
@@ -620,13 +660,36 @@ pub fn pass2_process(
     runtime: Arc<RuntimeConfig>,
     node_store: Arc<NodeStoreReader>,
     sinks: SinkMap,
+    way_capture: Option<Arc<WayCapture>>,
 ) -> Result<HashMap<String, u64>> {
     let processor = Arc::new(StandardProcessor {
         config,
         runtime,
         node_store,
+        way_capture,
     });
     run_pass(path, processor, sinks, "Pass 2/2: blocks")
+}
+
+/// Hand assembled relation rows to their tables' sinks, adding to
+/// `match_counts`.
+pub fn write_rows(
+    rows: Vec<(String, FeatureRow)>,
+    sinks: &SinkMap,
+    match_counts: &mut HashMap<String, u64>,
+) -> Result<()> {
+    for (table_name, row) in rows {
+        let Some(sink_handle) = sinks.get(&table_name) else {
+            tracing::warn!("Unknown table name in relation features: {}", table_name);
+            continue;
+        };
+        let mut sink = sink_handle
+            .lock()
+            .map_err(|e| anyhow!("Sink lock poisoned: {}", e))?;
+        sink.add_feature(row)?;
+        *match_counts.entry(table_name).or_insert(0) += 1;
+    }
+    Ok(())
 }
 
 pub fn pass_nodes_only(
@@ -702,8 +765,13 @@ pub fn process_pbf(
             args.input,
             pass1_mode
         );
-        let (node_store, node_count) = pass1_index_nodes(&args.input, node_store, use_parallel)?;
+        let relation_config = wants_relations(&config).then_some(config.as_ref());
+        let (node_store, node_count, relations) =
+            pass1_index_nodes(&args.input, node_store, use_parallel, relation_config)?;
         tracing::info!("Indexed {} nodes.", node_count);
+        if relation_config.is_some() {
+            tracing::info!("Collected {} area relation(s).", relations.len());
+        }
 
         let finalize_step = match resolved_mode {
             NodeCacheMode::Sparse => "Finalizing node cache (flush + mmap)...",
@@ -715,8 +783,36 @@ pub fn process_pbf(
         let node_store = Arc::new(node_store.finalize()?);
         tracing::info!("Node cache ready.");
 
+        let way_capture = (!relations.is_empty()).then(|| Arc::new(WayCapture::new(&relations)));
+
         tracing::info!("Pass 2: Processing elements (parallel)...");
-        let result = pass2_process(&args.input, config, runtime, node_store, sinks)?;
+        let mut result = pass2_process(
+            &args.input,
+            Arc::clone(&config),
+            Arc::clone(&runtime),
+            Arc::clone(&node_store),
+            sinks.clone(),
+            way_capture.clone(),
+        )?;
+
+        if let Some(capture) = way_capture {
+            let way_refs = Arc::try_unwrap(capture)
+                .map_err(|_| anyhow!("Pipeline: way capture still shared after pass 2"))?
+                .into_refs();
+            tracing::info!("Assembling {} relation(s)...", relations.len());
+            let coord = |id: i64| {
+                u64::try_from(id)
+                    .ok()
+                    .and_then(|id| node_store.get_coord(id))
+            };
+            let (rows, stats) = assemble_features(&relations, &way_refs, &coord, &config, &runtime);
+            if stats.failed_total() > 0 {
+                tracing::warn!("{} (RUST_LOG=cosmo=debug lists them)", stats.summary());
+            } else {
+                tracing::info!("{}", stats.summary());
+            }
+            write_rows(rows, &sinks, &mut result)?;
+        }
 
         // Temp file (if any) is cleaned up when node_store is dropped
 
@@ -730,6 +826,50 @@ pub fn process_pbf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sink that remembers how many features it got.
+    struct CountingSink(Arc<Mutex<usize>>);
+
+    impl DataSink for CountingSink {
+        fn add_feature(&mut self, _row: FeatureRow) -> Result<()> {
+            *self.0.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn point_row() -> FeatureRow {
+        FeatureRow {
+            geometry: geo_types::Geometry::Point(geo_types::Point::new(0.0, 0.0)),
+            columns: HashMap::new(),
+            extras: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn write_rows_sends_rows_to_their_table_and_counts_them() {
+        let received = Arc::new(Mutex::new(0));
+        let mut sinks: SinkMap = HashMap::new();
+        sinks.insert(
+            "areas".to_string(),
+            Arc::new(Mutex::new(Box::new(CountingSink(received.clone())))),
+        );
+        let mut counts = HashMap::from([("areas".to_string(), 5u64)]);
+        let rows = vec![
+            ("areas".to_string(), point_row()),
+            ("unknown".to_string(), point_row()),
+            ("areas".to_string(), point_row()),
+        ];
+        write_rows(rows, &sinks, &mut counts).unwrap();
+        assert_eq!(*received.lock().unwrap(), 2);
+        assert_eq!(counts.get("areas"), Some(&7));
+        assert!(
+            !counts.contains_key("unknown"),
+            "unknown tables are skipped"
+        );
+    }
 
     #[test]
     fn parse_bbox_valid_utah() {
