@@ -248,6 +248,7 @@ pub(crate) fn extract_with_node_cache(
     pass2_process(
         ExtractionInput {
             path: &args.input,
+            sections: sections.as_ref(),
             data_blocks,
         },
         config,
