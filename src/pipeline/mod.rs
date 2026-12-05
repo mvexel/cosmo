@@ -29,7 +29,7 @@ use crate::utils::build_tag_map;
 
 mod prefilter;
 
-pub use prefilter::{BlockPrefilter, PrefilterScope};
+pub use prefilter::{BlockPrefilter, BlockStrings, PrefilterScope};
 
 /// In-memory store mapping way ID → node ref IDs, used for relation assembly.
 pub type WayStore = HashMap<i64, Vec<i64>>;

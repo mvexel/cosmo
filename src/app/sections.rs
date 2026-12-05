@@ -576,6 +576,8 @@ pub(crate) mod testpbf {
         NodeAt(i64, i64, i64),
         /// Way id and node refs.
         Way(i64, Vec<i64>),
+        /// A way with the tag `type=multipolygon` (the strings there are).
+        TaggedWay(i64, Vec<i64>),
         /// Multipolygon relation id and its `outer` member way ids.
         Relation(i64, Vec<i64>),
     }
@@ -637,7 +639,7 @@ pub(crate) mod testpbf {
             // Both node variants are plain nodes and share a group.
             let kind_of = |elem: &Elem| match elem {
                 Elem::Node(_) | Elem::NodeAt(..) => 0,
-                Elem::Way(..) => 1,
+                Elem::Way(..) | Elem::TaggedWay(..) => 1,
                 Elem::Relation(..) => 2,
             };
             let kind = kind_of(&elems[start]);
@@ -662,6 +664,13 @@ pub(crate) mod testpbf {
                     }
                     Elem::Way(id, refs) => {
                         field_varint(&mut msg, 1, *id as u64);
+                        field_bytes(&mut msg, 8, &deltas(refs));
+                        field_bytes(&mut group, 3, &msg);
+                    }
+                    Elem::TaggedWay(id, refs) => {
+                        field_varint(&mut msg, 1, *id as u64);
+                        field_bytes(&mut msg, 2, &packed([1]));
+                        field_bytes(&mut msg, 3, &packed([2]));
                         field_bytes(&mut msg, 8, &deltas(refs));
                         field_bytes(&mut group, 3, &msg);
                     }

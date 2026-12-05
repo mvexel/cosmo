@@ -45,7 +45,9 @@ use crate::storage::SubsetNodeStore;
 use crate::utils::{CounterKind, ProgressCounter};
 
 use super::cli::{ConvertArgs, SelectiveMode};
-use super::nodeblock::{par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable};
+use super::nodeblock::{
+    par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable, WayScan, WayScanRequest,
+};
 use super::passes::{for_each_blob_in_order, needs_way_store, BlockSkipper};
 use super::sections::{par_chunks, SectionIndex};
 use super::sink_setup::SinkMap;
@@ -487,6 +489,71 @@ impl Needed {
     }
 }
 
+/// When the scan (A) may take a way block through the minimal walk
+/// ([`RawBlob::scan_ways`]) instead of parsing it.
+///
+/// The walk picks the ways whose own strings satisfy what the way filters
+/// require ([`crate::pipeline::BlockStrings`]): every way a table selects,
+/// and possibly some it does not. Extraction (C) applies the filters
+/// themselves, so the features are the same; the extra ways cost the
+/// coordinates kept for their nodes (which the budget counts like any
+/// other) and, when a block holds no way a table selects after all, the
+/// extraction of a block that yields nothing.
+///
+/// It is not used where the parsed scan does something it cannot:
+/// - the way filters require no string (`meta:version>=2`, `!name`): every
+///   way would be a candidate, so the filters are evaluated instead;
+/// - a way filter tests metadata and the availability of metadata is still
+///   being established: the parsed scan observes every way for that.
+struct WayWalk<'a> {
+    request: Option<WayScanRequest<'a>>,
+    /// Set when the parsed scan would observe the metadata of ways.
+    observes: Option<&'a MetadataAvailability>,
+}
+
+impl<'a> WayWalk<'a> {
+    fn new(
+        config: &'a CompiledConfig,
+        member_ways: &'a HashSet<i64>,
+        metadata_availability: Option<&'a MetadataAvailability>,
+    ) -> Self {
+        let mut way_tables = config
+            .tables
+            .values()
+            .filter(|table| table.geometry.processes_ways())
+            .peekable();
+        let any_way_table = way_tables.peek().is_some();
+        let user_names = way_tables.any(|table| table.filter_uses_metadata);
+        let decidable = config.block_prefilter.can_rule_out(PrefilterScope::WayScan);
+        Self {
+            request: (!any_way_table || decidable).then_some(WayScanRequest {
+                tags: any_way_table.then_some(&config.block_prefilter),
+                user_names,
+                members: member_ways,
+                count_ways: false,
+            }),
+            observes: metadata_availability.filter(|_| user_names),
+        }
+    }
+
+    /// The walk's result for `blob`, or `None` when the block has to be
+    /// parsed: not a case for the walk (see the type), or a block the walk
+    /// declines.
+    fn scan(&self, blob: &NodeBlob) -> Option<WayScan> {
+        let request = self.request?;
+        if self
+            .observes
+            .is_some_and(|availability| !availability.is_saturated())
+        {
+            return None;
+        }
+        match blob {
+            NodeBlob::Raw(raw) if raw.is_data() => raw.scan_ways(request),
+            _ => None,
+        }
+    }
+}
+
 /// A: find the nodes that extraction will look up. `None` when they do not
 /// fit the budget.
 ///
@@ -520,6 +587,37 @@ fn scan_ways(
     let unparsed_skips = (any_way_table && member_ways.is_empty())
         .then(|| BlockSkipper::new(config, metadata_availability, PrefilterScope::WayScan));
 
+    // What one block adds to the result. `ids` is sorted and distinct.
+    let merge = |block_index: usize,
+                 mut ids: Vec<u64>,
+                 members: Vec<(i64, Vec<i64>)>,
+                 selected: bool|
+     -> Result<()> {
+        let mut state = state
+            .lock()
+            .map_err(|e| anyhow!("Needed-nodes scan: state lock poisoned: {e}"))?;
+        let _held = HoldsScanState::new();
+        state.reserve_ids(ids.len());
+        state.node_ids.append(&mut ids);
+        for (id, refs) in members {
+            state.way_store_refs += refs.len() as u64;
+            state.way_store.insert(id, refs);
+        }
+        if selected {
+            state.way_blocks.push(block_index);
+        }
+        let growth = state.node_ids.len() - state.distinct;
+        if growth >= state.distinct.max(MIN_DEDUP_GROWTH) {
+            state.dedup(false);
+        }
+        if state.budgeted_bytes() > budget_bytes {
+            exceeded.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    };
+
+    let walk = WayWalk::new(config, member_ways, metadata_availability);
+
     if any_way_table || !member_ways.is_empty() {
         par_node_blobs(index, std::slice::from_ref(&index.ways())).try_for_each(
             |entry| -> Result<()> {
@@ -527,6 +625,20 @@ fn scan_ways(
                 not_holding_scan_state("scanning another block");
                 if exceeded.load(Ordering::Relaxed) {
                     return Ok(());
+                }
+                if let Some(scan) = walk.scan(&blob) {
+                    let WayScan {
+                        candidates,
+                        node_ids: mut ids,
+                        members,
+                        ..
+                    } = scan;
+                    if ids.is_empty() && members.is_empty() && candidates == 0 {
+                        return Ok(());
+                    }
+                    ids.sort_unstable();
+                    ids.dedup();
+                    return merge(block_index, ids, members, candidates > 0);
                 }
                 let decoded = match &unparsed_skips {
                     Some(skipper) => skipper.decode(blob)?,
@@ -592,28 +704,7 @@ fn scan_ways(
                 }
                 ids.sort_unstable();
                 ids.dedup();
-
-                let mut state = state
-                    .lock()
-                    .map_err(|e| anyhow!("Needed-nodes scan: state lock poisoned: {e}"))?;
-                let _held = HoldsScanState::new();
-                state.reserve_ids(ids.len());
-                state.node_ids.append(&mut ids);
-                for (id, refs) in members {
-                    state.way_store_refs += refs.len() as u64;
-                    state.way_store.insert(id, refs);
-                }
-                if selected {
-                    state.way_blocks.push(block_index);
-                }
-                let growth = state.node_ids.len() - state.distinct;
-                if growth >= state.distinct.max(MIN_DEDUP_GROWTH) {
-                    state.dedup(false);
-                }
-                if state.budgeted_bytes() > budget_bytes {
-                    exceeded.store(true, Ordering::Relaxed);
-                }
-                Ok(())
+                merge(block_index, ids, members, selected)
             },
         )?;
     }
@@ -1291,6 +1382,94 @@ tables:
                     assert_eq!(counts, expected_counts, "{label}");
                     assert_eq!(sorted(&rows), expected, "{label}");
                 }
+            }
+        }
+    }
+
+    /// A filter on tags: the scan walks the way blocks instead of parsing
+    /// them, and extraction parses them without the ways the tags rule out.
+    /// The features must be those of a run that does neither (no block
+    /// prefilter: every block is parsed whole and every filter evaluated).
+    #[test]
+    fn a_tag_filter_takes_the_walk_and_matches_the_parsed_path() {
+        let runtime = Arc::new(RuntimeConfig {
+            node_cache_mode: NodeCacheMode::Memory,
+            ..RuntimeConfig::default()
+        });
+        for node_features in [false, true] {
+            let config = config_with("type=multipolygon", node_features);
+            let mut parsed = config_with("type=multipolygon", node_features);
+            Arc::get_mut(&mut parsed).unwrap().block_prefilter =
+                crate::pipeline::BlockPrefilter::default();
+            for (per_block, mixed) in [(16, false), (16, true), (7, true), (1000, true)] {
+                let label = format!("nodes={node_features} {per_block} mixed={mixed}");
+                // Every third way is tagged; the others are selected by no
+                // table, though some are member ways.
+                let blocks: Vec<Vec<Elem>> = blocks(per_block, mixed)
+                    .into_iter()
+                    .map(|block| {
+                        block
+                            .into_iter()
+                            .map(|elem| match elem {
+                                Elem::Way(id, refs) if id % 3 == 1 => Elem::TaggedWay(id, refs),
+                                other => other,
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let file = testpbf::file(true, &blocks);
+                let index = SectionIndex::build(file.path()).unwrap().unwrap();
+                let (expected_counts, expected) = normal(
+                    file.path(),
+                    &index,
+                    &parsed,
+                    &runtime,
+                    NodeCacheMode::Memory,
+                );
+                assert_eq!(expected_counts["lines"], 30, "{label}");
+                assert!(expected_counts["areas"] > 0, "{label}");
+
+                // The reduced extraction of the normal path.
+                let (counts, rows) = normal(
+                    file.path(),
+                    &index,
+                    &config,
+                    &runtime,
+                    NodeCacheMode::Memory,
+                );
+                assert_eq!(counts, expected_counts, "{label}: normal path");
+                assert_eq!(rows, expected, "{label}: normal path");
+
+                let (sinks, rows) = sinks(&config);
+                let Attempt::Completed(counts) =
+                    try_run(file.path(), &index, &config, &runtime, &sinks, u64::MAX)
+                else {
+                    panic!("{label}: not completed");
+                };
+                assert_eq!(counts, expected_counts, "{label}");
+                assert_eq!(sorted(&rows), expected, "{label}");
+
+                // The walk and the parsed scan need the same nodes here:
+                // key and value occur on no other tag.
+                let member_ways =
+                    pass0_scan_relations(file.path(), Some(&index), &config, None).unwrap();
+                let walked = scan_ways(&index, &config, &member_ways, None, u64::MAX)
+                    .unwrap()
+                    .unwrap();
+                let scanned = scan_ways(&index, &parsed, &member_ways, None, u64::MAX)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(walked.node_ids, scanned.node_ids, "{label}");
+                assert_eq!(walked.way_store, scanned.way_store, "{label}");
+                let in_order = |mut blocks: Vec<usize>| {
+                    blocks.sort_unstable();
+                    blocks
+                };
+                assert_eq!(
+                    in_order(walked.way_blocks),
+                    in_order(scanned.way_blocks),
+                    "{label}"
+                );
             }
         }
     }

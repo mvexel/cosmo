@@ -106,8 +106,21 @@ impl NodeBlob {
         self,
         skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
     ) -> osmpbf::Result<DecodedBlob> {
+        self.decode_reducing(skip, None)
+    }
+
+    /// [`NodeBlob::decode`] for extraction: with `reduce`, the ways of the
+    /// block that no way-processing table can select are left out of what
+    /// `osmpbf` parses (see [`WayReduction`]). The parsed block is otherwise
+    /// the same, element for element and in the same order. A block the
+    /// reduction declines is parsed whole.
+    pub(crate) fn decode_reducing(
+        self,
+        skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
+        reduce: Option<WayReduction<'_>>,
+    ) -> osmpbf::Result<DecodedBlob> {
         if let NodeBlob::Raw(raw) = &self {
-            match raw.decode_block(skip) {
+            match raw.decode_block(skip, reduce) {
                 BlockDecode::Block(block) => return Ok(DecodedBlob::Block(block)),
                 BlockDecode::Skipped => return Ok(DecodedBlob::Skipped),
                 BlockDecode::Declined => {}
@@ -349,7 +362,11 @@ impl RawBlob {
     /// [`BlockDecode::Declined`] means the block has to be decoded by
     /// `osmpbf` itself: that covers blobs that are not zlib-compressed and
     /// every kind of failure.
-    fn decode_block(&self, skip: Option<&dyn Fn(StringTable<'_>) -> bool>) -> BlockDecode {
+    fn decode_block(
+        &self,
+        skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
+        reduce: Option<WayReduction<'_>>,
+    ) -> BlockDecode {
         if !self.is_data {
             return BlockDecode::Declined;
         }
@@ -360,6 +377,20 @@ impl RawBlob {
         match blob_payload(&self.frame[self.body_start..]) {
             // Stored uncompressed: `osmpbf` parses these bytes directly.
             Some(Payload::Raw(bytes)) if ruled_out(bytes) => BlockDecode::Skipped,
+            // Otherwise only a block that loses ways is parsed here.
+            Some(Payload::Raw(bytes)) => match reduce {
+                Some(reduce) if bytes.len() < MAX_BLOB_MESSAGE_SIZE => INFLATE.with(|cell| {
+                    let reduced = cell
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut scratch| scratch.parse_reduced(bytes, reduce));
+                    match reduced {
+                        Some(block) => BlockDecode::Block(block),
+                        None => BlockDecode::Declined,
+                    }
+                }),
+                _ => BlockDecode::Declined,
+            },
             Some(Payload::Zlib { data, raw_size }) => INFLATE.with(|cell| {
                 let Ok(mut scratch) = cell.try_borrow_mut() else {
                     return BlockDecode::Declined;
@@ -370,7 +401,11 @@ impl RawBlob {
                 if scratch.block(len).is_some_and(ruled_out) {
                     return BlockDecode::Skipped;
                 }
-                match scratch.parse_block(len) {
+                let parsed = match reduce {
+                    Some(reduce) => scratch.parse_reduced_block(len, reduce),
+                    None => scratch.parse_block(len),
+                };
+                match parsed {
                     Some(block) => BlockDecode::Block(block),
                     None => BlockDecode::Declined,
                 }
@@ -554,6 +589,10 @@ pub(crate) struct InflateScratch {
     buffer: Vec<u8>,
     /// The start of a block, for [`RawBlob::first_node_id`].
     prefix: Vec<u8>,
+    /// A block without some of its ways, laid out like `buffer`, and one
+    /// group of it ([`InflateScratch::parse_reduced_block`]).
+    reduced: Vec<u8>,
+    reduced_group: Vec<u8>,
 }
 
 impl InflateScratch {
@@ -563,6 +602,8 @@ impl InflateScratch {
             streaming: Decompress::new(true),
             buffer: Vec::new(),
             prefix: Vec::new(),
+            reduced: Vec::new(),
+            reduced_group: Vec::new(),
         }
     }
 
@@ -580,8 +621,57 @@ impl InflateScratch {
     /// written into the headroom in front of the block, and `osmpbf` reads
     /// and parses that. `None` on any error.
     pub(crate) fn parse_block(&mut self, len: usize) -> Option<PrimitiveBlock> {
+        parse_framed(&mut self.buffer, len)
+    }
+
+    /// [`Self::parse_block`] without the ways `reduce` rules out
+    /// ([`wayblock::reduce_block`]). A block the reduction declines or
+    /// leaves unchanged is parsed as it is.
+    fn parse_reduced_block(
+        &mut self,
+        len: usize,
+        reduce: WayReduction<'_>,
+    ) -> Option<PrimitiveBlock> {
+        let block = self
+            .buffer
+            .get(FRAME_HEADROOM..FRAME_HEADROOM.checked_add(len)?)?;
+        if let Some(block) =
+            parse_reduced_into(block, reduce, &mut self.reduced, &mut self.reduced_group)
+        {
+            return Some(block);
+        }
+        parse_framed(&mut self.buffer, len)
+    }
+
+    /// Parse `block` without the ways `reduce` rules out; `None` when the
+    /// reduction declines it or leaves it unchanged, and on any error.
+    fn parse_reduced(&mut self, block: &[u8], reduce: WayReduction<'_>) -> Option<PrimitiveBlock> {
+        parse_reduced_into(block, reduce, &mut self.reduced, &mut self.reduced_group)
+    }
+}
+
+fn parse_reduced_into(
+    block: &[u8],
+    reduce: WayReduction<'_>,
+    reduced: &mut Vec<u8>,
+    group: &mut Vec<u8>,
+) -> Option<PrimitiveBlock> {
+    reduced.clear();
+    reduced.resize(FRAME_HEADROOM, 0);
+    if wayblock::reduce_block(block, reduce, reduced, group)? != wayblock::Reduced::Rewritten {
+        return None;
+    }
+    // What the reduced block cannot be parsed from, the whole one decides.
+    let len = reduced.len() - FRAME_HEADROOM;
+    parse_framed(reduced, len)
+}
+
+/// Parse with `osmpbf` the serialized block of `len` bytes that starts
+/// `FRAME_HEADROOM` bytes into `buffer`; the headroom is overwritten.
+fn parse_framed(buffer: &mut [u8], len: usize) -> Option<PrimitiveBlock> {
+    {
         let end = FRAME_HEADROOM.checked_add(len)?;
-        if end > self.buffer.len() || len >= MAX_BLOB_MESSAGE_SIZE {
+        if end > buffer.len() || len >= MAX_BLOB_MESSAGE_SIZE {
             return None;
         }
         let mut prefix = [0u8; FRAME_HEADROOM];
@@ -603,8 +693,8 @@ impl InflateScratch {
         at += blob_framing_len;
 
         let start = FRAME_HEADROOM - at;
-        self.buffer[start..FRAME_HEADROOM].copy_from_slice(&prefix[..at]);
-        let frame = &self.buffer[start..end];
+        buffer[start..FRAME_HEADROOM].copy_from_slice(&prefix[..at]);
+        let frame = &buffer[start..end];
         let blob = BlobReader::new(Cursor::new(frame)).next()?.ok()?;
         blob.to_primitiveblock().ok()
     }
@@ -1383,7 +1473,7 @@ impl Iterator for NodeBlobs {
 #[path = "wayblock.rs"]
 mod wayblock;
 
-pub(crate) use wayblock::collect_member_ways;
+pub(crate) use wayblock::{collect_member_ways, WayReduction, WayScan, WayScanRequest};
 
 #[cfg(test)]
 #[path = "nodeblock_tests.rs"]
