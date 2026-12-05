@@ -4,8 +4,6 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::{ffi::CString, os::unix::ffi::OsStrExt};
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 
 // 8 bytes per node: 4 bytes lon (i32), 4 bytes lat (i32)
@@ -150,12 +148,10 @@ impl NodeStoreWriter {
     /// The file is NOT automatically deleted - caller is responsible for cleanup.
     pub fn new_dense<P: AsRef<Path>>(path: P, max_nodes: u64) -> Result<Self> {
         let path = path.as_ref();
-        let file_size = dense_cache_file_size(max_nodes, "Dense cache")?;
-        let cache_dir = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        ensure_dense_cache_space(cache_dir, file_size)?;
+        // No free-space check up front: the file holds only the blocks that
+        // receive nodes, so its size is not known here. Running out of space
+        // is a write error (class `environment`), not a bus error.
+        dense_cache_file_size(max_nodes, "Dense cache")?;
 
         // Open or create the file
         let file = OpenOptions::new()
@@ -184,8 +180,7 @@ impl NodeStoreWriter {
     /// Create a dense node store backed by a temporary file in `dir`.
     pub fn new_dense_temp_in<P: AsRef<Path>>(dir: P, max_nodes: u64) -> Result<Self> {
         let dir = dir.as_ref();
-        let file_size = dense_cache_file_size(max_nodes, "Temporary dense cache")?;
-        ensure_dense_cache_space(dir, file_size)?;
+        dense_cache_file_size(max_nodes, "Temporary dense cache")?;
 
         // Create temp file
         let temp_file = TempFileBuilder::new()
@@ -268,56 +263,6 @@ fn default_dense_temp_dir_for_env(explicit_tmpdir: Option<&Path>) -> PathBuf {
     }
 
     std::env::temp_dir()
-}
-
-fn ensure_dense_cache_space(dir: &Path, file_size: u64) -> Result<()> {
-    #[cfg(unix)]
-    {
-        let available = available_bytes(dir)?;
-        if available < file_size {
-            return Err(crate::failure::environment(anyhow!(
-                "NodeStore: not enough free space for dense cache in {}: need {:.1} GiB, available {:.1} GiB; set --node-cache to a path on a larger filesystem or use --node-cache-mode sparse",
-                dir.display(),
-                bytes_to_gib(file_size),
-                bytes_to_gib(available)
-            )));
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = (dir, file_size);
-    }
-
-    Ok(())
-}
-
-#[cfg(unix)]
-fn available_bytes(path: &Path) -> Result<u64> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).with_context(|| {
-        format!(
-            "NodeStore: Failed to inspect free space for {} because path contains NUL",
-            path.display()
-        )
-    })?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| {
-            format!(
-                "NodeStore: Failed to inspect free space for {}",
-                path.display()
-            )
-        });
-    }
-
-    let stat = unsafe { stat.assume_init() };
-    let bytes = (stat.f_bavail as u128).saturating_mul(stat.f_frsize as u128);
-    Ok(bytes.min(u64::MAX as u128) as u64)
-}
-
-fn bytes_to_gib(bytes: u64) -> f64 {
-    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
 impl NodeStoreReader {
@@ -925,25 +870,18 @@ mod tests {
         assert_eq!(default_dense_temp_dir_for_env(Some(explicit)), explicit);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn dense_temp_store_rejects_cache_larger_than_available_space() {
-        let temp_dir = tempfile::tempdir_in(default_dense_temp_dir()).unwrap();
-        let available = available_bytes(temp_dir.path()).unwrap();
-        // Ask for double the free space: the constructor re-measures free
-        // space, so a margin of a single node races with disk churn from
-        // concurrent tests.
-        let too_many_nodes = (available / NODE_SIZE as u64) * 2 + 1;
-
-        let err = match NodeStoreWriter::new_dense_temp_in(temp_dir.path(), too_many_nodes) {
-            Ok(_) => panic!("dense cache larger than available space unexpectedly succeeded"),
-            Err(err) => err,
-        };
-
-        assert!(
-            err.to_string().contains("not enough free space"),
-            "unexpected error: {err}"
-        );
+    fn dense_temp_store_needs_no_free_space_for_untouched_ids() {
+        // 16 billion node IDs would be 128 GB as a flat file; only touched
+        // blocks are stored, so creating the store must not ask for that.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut writer =
+            NodeStoreWriter::new_dense_temp_in(temp_dir.path(), 16_000_000_000).unwrap();
+        writer.put(15_999_999_999, 1.5, 2.5).unwrap();
+        let reader = writer.finalize().unwrap();
+        // `get` returns (lon, lat).
+        assert_eq!(reader.get(15_999_999_999), Some((2.5, 1.5)));
+        assert_eq!(reader.get(1), None);
     }
 
     #[test]

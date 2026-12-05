@@ -504,7 +504,6 @@ dependencies = [
  "geo-types",
  "geojson",
  "geozero",
- "libc",
  "memmap2 0.9.9",
  "osmpbf",
  "parquet",

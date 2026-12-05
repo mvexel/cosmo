@@ -75,6 +75,11 @@ the selected relations (which otherwise happens during `indexing_nodes`).
 | `scanned_way_blocks` | `blocks` | `scanning_relations` | only with `--node-cache-file`, and only when a relation was selected: data blocks read to collect the member ways of selected relations | number of blocks in the way section when the input is sorted by type (`Sort.Type_then_ID`), else `null` |
 | `processed_blocks` | `blocks` | `extracting_features` | decoded PBF data blocks handed to extraction | data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; else `null` |
 
+On a type-sorted input, extraction reads only the sections its tables can emit
+features from, so damage in a section a job skips is not detected by that job.
+Validate a snapshot once at ingest (an `index-nodes` build plus one conversion
+that reads every element type) rather than relying on each job to notice.
+
 Each counter emits a record at `count: 0`, at counter-specific intervals, and a
 final record when its phase ends. Parallel updates may arrive out of count
 order; take the maximum. `count / total` is a fraction of that phase's work, not
@@ -215,8 +220,7 @@ file next to the `index-nodes` output) and partial outputs. The
 caller owns scratch cleanup: give each attempt its own output directory and
 `TMPDIR`, and remove both after a failed attempt.
 
-Process termination by signal (including the bus error an operating system
-raises when a memory-mapped node cache runs out of disk), aborts, or a closed
+Process termination by signal, aborts, or a closed
 stderr pipe may prevent a terminal record. Always inspect the exit status; event
 delivery alone is not proof of success. The worker should map signals, timeouts,
 and missing manifests to its own job errors.

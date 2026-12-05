@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- The dense node cache stores only the blocks of node IDs that receive nodes, written sequentially. Indexing is much faster on extracts, the cache file is smaller, a node that was never stored is reported as missing (as in sparse and memory mode) instead of being placed at 0,0, and running out of disk is a write error instead of a bus error. The up-front free-space check for the full ID range is gone.
 - Configurations with more than one table now reject table names that cannot be distinct output files: empty names, `.`, `..`, names containing `/`, `\`, or NUL, and names that differ only by case. Single-table configurations are unaffected.
 - Duplicate column names within a table are now a configuration error for every output format and are reported by `validate`. Previously only GeoParquet rejected them, when the output was created.
 - When several tables are invalid, the error reported is for the first table in sorted name order rather than an arbitrary one.
