@@ -381,8 +381,9 @@ What a consumer can rely on, and what it cannot:
 - **It is preceded by a newline**, so a line another thread had only partly
   written does not run into it. Expect an empty line, or one truncated line,
   directly before the record. The Rust runtime's own plain-text line
-  (`memory allocation of N bytes failed`) and, on some platforms, lines from
-  the C allocator are written before it as well. Skip lines that do not
+  (`memory allocation of N bytes failed`, followed on some platforms by a
+  `note: run with RUST_BACKTRACE=1 ...` line) and, on some platforms, lines
+  from the C allocator are written before it as well. Skip lines that do not
   parse, as for any other stray output.
 - It is normally the last line of stderr. A record that another thread was
   already writing at that instant can land after it; when the process died by
