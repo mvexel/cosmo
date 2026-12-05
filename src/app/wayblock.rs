@@ -1,5 +1,14 @@
-//! Minimal decoding of way blocks for relation member-way collection: the
-//! IDs of the ways in a block and, for the wanted ones only, their node refs.
+//! Minimal decoding of way blocks: what can be known of the ways of a block
+//! without parsing it.
+//!
+//! - Relation member-way collection ([`RawBlob::member_ways`]): the IDs of
+//!   the ways and, for the wanted ones only, their node refs.
+//! - The needed-nodes scan ([`RawBlob::scan_ways`]): that, and the node refs
+//!   of the ways a way-processing table can select, judged by the string
+//!   table indexes of each way's keys, values and user name
+//!   ([`Candidates`]).
+//! - Extraction ([`reduce_block`]): the block without the ways no table can
+//!   select by that same test, for `osmpbf` to parse.
 //!
 //! A child of [`super`] (the node block decoder) and built the same way: the
 //! blob is inflated into the per-thread buffer and the `PrimitiveBlock` wire
