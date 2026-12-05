@@ -39,3 +39,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 cel = "0.11"
 sha2 = "0.10"
+# One-shot inflate of node blocks (src/app/nodeblock.rs): bundled C source
+# built with `cc`, so it needs a C compiler, as zstd-sys already does.
+libdeflater = "1.27"

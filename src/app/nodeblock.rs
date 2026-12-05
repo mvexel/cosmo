@@ -140,41 +140,80 @@ impl RawBlob {
                 // Re-entrancy cannot happen (`f` never inflates), but a
                 // failed borrow must not panic: fall back instead.
                 let mut scratch = cell.try_borrow_mut().ok()?;
-                let scratch = &mut *scratch;
-                inflate(data, raw_size, &mut scratch.inflater, &mut scratch.buffer)?;
-                f(&scratch.buffer)
+                let len = inflate_zlib(data, raw_size, &mut scratch)?;
+                f(scratch.buffer.get(..len)?)
             }),
         }
     }
 }
 
-struct InflateScratch {
-    inflater: Decompress,
+/// Inflate state and output buffer, reused across blocks.
+pub(crate) struct InflateScratch {
+    one_shot: libdeflater::Decompressor,
+    streaming: Decompress,
     buffer: Vec<u8>,
+}
+
+impl InflateScratch {
+    fn new() -> Self {
+        Self {
+            one_shot: libdeflater::Decompressor::new(),
+            streaming: Decompress::new(true),
+            buffer: Vec::new(),
+        }
+    }
 }
 
 thread_local! {
     /// Per-thread inflate state and output buffer, reused across blocks.
-    static INFLATE: RefCell<InflateScratch> = RefCell::new(InflateScratch {
-        inflater: Decompress::new(true),
-        buffer: Vec::new(),
-    });
+    static INFLATE: RefCell<InflateScratch> = RefCell::new(InflateScratch::new());
 }
 
-/// Inflate a zlib stream into `out`. `None` on any error, on a stream that
-/// does not end, and on output at or beyond `osmpbf`'s message size limit.
-fn inflate(
+/// Inflate a zlib stream into `scratch.buffer` and return how many bytes of
+/// it are the result. `None` on any error and on output at or beyond
+/// `osmpbf`'s message size limit.
+///
+/// This is the one place that chooses the inflate backend. A blob that
+/// states its uncompressed size (they all do in practice) is inflated in one
+/// shot by libdeflate, which is markedly faster than a streaming inflater
+/// and verifies the stream's checksum just the same. Without a usable size,
+/// or if that attempt fails for any reason (including a size that turns out
+/// too small), the stream goes through flate2 as before.
+pub(crate) fn inflate_zlib(
     data: &[u8],
     raw_size: Option<u64>,
+    scratch: &mut InflateScratch,
+) -> Option<usize> {
+    let size = raw_size
+        .and_then(|size| usize::try_from(size).ok())
+        .filter(|size| (1..MAX_BLOB_MESSAGE_SIZE).contains(size));
+    if let Some(size) = size {
+        if scratch.buffer.len() < size {
+            scratch.buffer.resize(size, 0);
+        }
+        if let Ok(len) = scratch
+            .one_shot
+            .zlib_decompress(data, &mut scratch.buffer[..size])
+        {
+            return Some(len);
+        }
+    }
+    inflate_streaming(data, size, &mut scratch.streaming, &mut scratch.buffer)?;
+    Some(scratch.buffer.len())
+}
+
+/// Inflate a zlib stream of unknown size into `out` with flate2. `None` on
+/// any error, on a stream that does not end, and on output at or beyond
+/// `osmpbf`'s message size limit.
+fn inflate_streaming(
+    data: &[u8],
+    size_hint: Option<usize>,
     inflater: &mut Decompress,
     out: &mut Vec<u8>,
 ) -> Option<()> {
     inflater.reset(true);
     out.clear();
-    let hint = raw_size
-        .and_then(|size| usize::try_from(size).ok())
-        .filter(|size| *size < MAX_BLOB_MESSAGE_SIZE)
-        .unwrap_or(0);
+    let hint = size_hint.unwrap_or(0);
     // A little slack lets the stream trailer be consumed in the same call.
     out.reserve(hint.max(64 * 1024) + 64);
     loop {
