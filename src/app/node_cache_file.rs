@@ -13,8 +13,9 @@ use std::sync::Arc;
 use crate::config::{CompiledConfig, RuntimeConfig};
 use crate::metadata::MetadataAvailability;
 use crate::pipeline::WayStore;
+use crate::storage::compressed::NodeCacheBuilder;
 use crate::storage::persisted::{
-    hex, pack_entry_coords, sha256_file, InputIdentity, NodeCacheInfo, PersistedNodeCacheWriter,
+    hex, pack_entry_coords, sha256_file, InputIdentity, NodeCacheInfo, NodeCacheLayout,
 };
 use crate::storage::NodeStoreReader;
 use crate::utils::{CounterKind, ProgressCounter};
@@ -48,8 +49,13 @@ pub fn verify_node_cache(cache: &Path, input: &Path) -> Result<NodeCacheInfo> {
         .context("Node cache: opened store is not a persisted cache")
 }
 
-/// Build a node cache file for `input` and publish it at `output`.
-pub fn index_nodes(input: &Path, output: &Path, input_sha256: bool) -> Result<NodeCacheInfo> {
+/// Build a node cache file for `input` in `layout` and publish it at `output`.
+pub fn index_nodes(
+    input: &Path,
+    output: &Path,
+    input_sha256: bool,
+    layout: NodeCacheLayout,
+) -> Result<NodeCacheInfo> {
     require_input(input)?;
     if output == Path::new("-") {
         return Err(crate::failure::input(anyhow!(
@@ -68,7 +74,7 @@ pub fn index_nodes(input: &Path, output: &Path, input_sha256: bool) -> Result<No
     // Taken before the nodes are read: the identity describes the file the
     // cache is about to be built from.
     let identity = InputIdentity::of_file(input)?;
-    let mut writer = PersistedNodeCacheWriter::create(output)?;
+    let mut writer = NodeCacheBuilder::create(output, layout)?;
 
     // The whole-input digest is independent sequential I/O; run it alongside.
     let digest_thread = input_sha256.then(|| {
@@ -118,7 +124,7 @@ pub fn index_nodes(input: &Path, output: &Path, input_sha256: bool) -> Result<No
 /// Decode node blocks in parallel and append their nodes in file order.
 fn write_nodes(
     mut blobs: BlobIter,
-    writer: &mut PersistedNodeCacheWriter,
+    writer: &mut NodeCacheBuilder,
     progress: &ProgressCounter,
 ) -> Result<()> {
     let batch_size = rayon::current_num_threads().max(1) * 8;
@@ -173,6 +179,8 @@ pub fn node_cache_report(path: &Path, info: &NodeCacheInfo) -> serde_json::Value
         "bytes": info.file_len,
         "format_version": info.format_version,
         "layout": info.layout(),
+        "codec": info.codec(),
+        "block_size": info.block_size(),
         "node_count": info.node_count,
         "max_node_id": info.max_node_id,
         "input_bytes": info.input.len,
@@ -245,7 +253,8 @@ pub(crate) fn extract_with_node_cache(
 
     tracing::info!("Pass 2: Processing elements (parallel)...");
     crate::events::phase("extracting_features");
-    pass2_process(
+    let node_store = Arc::new(node_store);
+    let counts = pass2_process(
         ExtractionInput {
             path: &args.input,
             sections: sections.as_ref(),
@@ -253,11 +262,15 @@ pub(crate) fn extract_with_node_cache(
         },
         config,
         runtime,
-        Arc::new(node_store),
+        Arc::clone(&node_store),
         Arc::new(way_store),
         sinks,
         metadata_availability,
-    )
+    )?;
+    // A block found corrupt during a lookup answered "not found"; the output
+    // would silently miss coordinates, so the run must not succeed.
+    node_store.check_integrity()?;
+    Ok(counts)
 }
 
 /// Node refs of the ways in `way_ids`, plus the number of data blocks read.
@@ -341,7 +354,7 @@ mod tests {
             assert_eq!(sections.is_some(), declared, "{label}");
 
             let cache = dir.path().join(format!("{case}.nodecache"));
-            let info = index_nodes(path, &cache, false).unwrap();
+            let info = index_nodes(path, &cache, false, NodeCacheLayout::Sparse).unwrap();
             assert_eq!(verify_node_cache(&cache, path).unwrap(), info, "{label}");
             assert_eq!(info.node_count, 200, "{label}");
             let persisted = NodeStoreReader::open_persisted(&cache, path).unwrap();
@@ -378,7 +391,8 @@ mod tests {
         let blocks = testpbf::sorted_blocks(20, 9, 3, 16, false);
         let file = testpbf::file(true, &blocks);
         let before = std::fs::read(file.path()).unwrap();
-        let error = index_nodes(file.path(), file.path(), false).unwrap_err();
+        let error =
+            index_nodes(file.path(), file.path(), false, NodeCacheLayout::Sparse).unwrap_err();
         assert!(format!("{error:#}").contains("must not overwrite the input"));
         assert_eq!(std::fs::read(file.path()).unwrap(), before);
     }

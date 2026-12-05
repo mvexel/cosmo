@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use crate::config::NodeCacheMode;
 use crate::sinks::{GeoParquetVersion, OutputFormat};
+use crate::storage::compressed::{Codec, DEFAULT_BLOCK_SIZE};
+use crate::storage::persisted::NodeCacheLayout;
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -51,6 +53,57 @@ pub struct IndexNodesArgs {
     /// Also record the SHA-256 of the whole input in the cache file (reads the input once more)
     #[arg(long)]
     pub input_sha256: bool,
+
+    /// File layout: `sparse` is 16 bytes per node; `compressed` packs nodes in blocks
+    /// (about a third of the size, same lookups results)
+    #[arg(long, value_enum, default_value = "sparse", conflicts_with = "verify")]
+    pub layout: NodeCacheLayoutArg,
+
+    /// Block codec of the compressed layout: `for` (frame of reference, direct access)
+    /// or `delta` (smaller, slower lookups) [default: for]
+    #[arg(long, value_enum, conflicts_with = "verify")]
+    pub codec: Option<NodeCacheCodecArg>,
+
+    /// Nodes per block of the compressed layout [default: 64]
+    #[arg(long, value_name = "NODES", conflicts_with = "verify")]
+    pub block_size: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum NodeCacheLayoutArg {
+    Sparse,
+    Compressed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum NodeCacheCodecArg {
+    For,
+    Delta,
+}
+
+impl IndexNodesArgs {
+    /// The layout to build. `--codec` and `--block-size` describe the
+    /// compressed layout only, so with `--layout sparse` they are refused
+    /// rather than ignored.
+    pub fn build_layout(&self) -> anyhow::Result<NodeCacheLayout> {
+        match self.layout {
+            NodeCacheLayoutArg::Sparse => {
+                if self.codec.is_some() || self.block_size.is_some() {
+                    return Err(crate::failure::input(anyhow::anyhow!(
+                        "CLI: --codec and --block-size need --layout compressed"
+                    )));
+                }
+                Ok(NodeCacheLayout::Sparse)
+            }
+            NodeCacheLayoutArg::Compressed => Ok(NodeCacheLayout::Compressed {
+                codec: match self.codec {
+                    Some(NodeCacheCodecArg::Delta) => Codec::Delta,
+                    Some(NodeCacheCodecArg::For) | None => Codec::For,
+                },
+                block_size: self.block_size.unwrap_or(DEFAULT_BLOCK_SIZE),
+            }),
+        }
+    }
 }
 
 #[derive(Args)]

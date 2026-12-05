@@ -14,6 +14,9 @@ const SPARSE_ENTRY_SIZE: usize = 16;
 const SCALE_FACTOR: f64 = 10_000_000.0;
 const DENSE_TEMP_PREFIX: &str = "cosmo-dense-node-cache-";
 
+pub mod compressed;
+#[cfg(test)]
+mod compressed_realdata;
 pub mod persisted;
 
 // Dense cache layout
@@ -281,6 +284,15 @@ impl NodeStoreReader {
         match &self.inner {
             NodeStoreReaderImpl::Persisted(store) => Some(store.info()),
             _ => None,
+        }
+    }
+
+    /// An error (`node_cache_unusable`) if any lookup so far found the
+    /// persisted cache file corrupt. Other stores have nothing to report.
+    pub fn check_integrity(&self) -> Result<()> {
+        match &self.inner {
+            NodeStoreReaderImpl::Persisted(store) => store.check_integrity(),
+            _ => Ok(()),
         }
     }
 

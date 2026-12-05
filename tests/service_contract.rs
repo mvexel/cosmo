@@ -1279,3 +1279,173 @@ fn index_nodes_verify_runs_the_job_check_and_writes_nothing() {
         .unwrap();
     assert_eq!(failure(&neither, 2)["code"], "invalid_arguments");
 }
+
+#[test]
+fn compressed_node_cache_layouts_are_reported_and_give_identical_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = fixture();
+    let sparse = dir.path().join("sparse.nodecache");
+    let built = index_nodes(&fixture, &sparse).output().unwrap();
+    let sparse_report = events(&built).last().unwrap()["node_cache"].clone();
+    assert_eq!(sparse_report["layout"], "sparse");
+    assert!(sparse_report["codec"].is_null() && sparse_report["block_size"].is_null());
+
+    let references: Vec<_> = [("ways", WAYS), ("relations", RELATIONS)]
+        .into_iter()
+        .map(|(name, yaml)| {
+            let work = dir.path().join(name);
+            fs::create_dir(&work).unwrap();
+            let filters = filters_in(&work, yaml);
+            let reference = work.join("reference.geojsonl");
+            let output = convert_plain(&fixture, &filters, &reference)
+                .arg("--node-cache-file")
+                .arg(&sparse)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", events(&output));
+            (work, filters, sorted_lines(&reference))
+        })
+        .collect();
+
+    let variants: [(&str, &[&str], &str, u64); 4] = [
+        ("default", &[], "for", 64),
+        ("for", &["--codec", "for"], "for", 64),
+        ("delta", &["--codec", "delta"], "delta", 64),
+        (
+            "delta32",
+            &["--codec", "delta", "--block-size", "32"],
+            "delta",
+            32,
+        ),
+    ];
+    for (name, options, codec, block_size) in variants {
+        let cache = dir.path().join(format!("{name}.nodecache"));
+        let build = || {
+            index_nodes(&fixture, &cache)
+                .args(["--layout", "compressed"])
+                .args(options)
+                .output()
+                .unwrap()
+        };
+        let built = build();
+        assert!(built.status.success(), "{name}: {:?}", events(&built));
+        let build_events = events(&built);
+        assert_eq!(phases(&build_events), ["indexing_nodes"], "{name}");
+        let report = build_events.last().unwrap()["node_cache"].clone();
+        assert_eq!(
+            (&report["format_version"], &report["layout"]),
+            (&1.into(), &"compressed".into()),
+            "{name}"
+        );
+        assert_eq!(report["codec"], codec, "{name}");
+        assert_eq!(report["block_size"], block_size, "{name}");
+        assert_eq!(report["bytes"], fs::metadata(&cache).unwrap().len());
+        assert!(
+            report["bytes"].as_u64().unwrap() < sparse_report["bytes"].as_u64().unwrap(),
+            "{name}: {report}"
+        );
+        for key in [
+            "node_count",
+            "max_node_id",
+            "input_bytes",
+            "input_sample_digest",
+        ] {
+            assert_eq!(report[key], sparse_report[key], "{name} {key}");
+        }
+        // Deterministic, atomic replacement.
+        let bytes = fs::read(&cache).unwrap();
+        assert!(build().status.success());
+        assert_eq!(bytes, fs::read(&cache).unwrap(), "{name}");
+
+        // --verify reports the same object, read from the file.
+        let verified = index_nodes_verify(&fixture, &cache).output().unwrap();
+        assert!(verified.status.success(), "{name}");
+        assert_eq!(events(&verified).last().unwrap()["node_cache"], report);
+
+        for (work, filters, reference) in &references {
+            let out = work.join(format!("{name}.geojsonl"));
+            let output = convert_plain(&fixture, filters, &out)
+                .arg("--node-cache-file")
+                .arg(&cache)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{name}: {:?}", events(&output));
+            assert_eq!(&sorted_lines(&out), reference, "{name}");
+        }
+
+        // Truncation is caught at open, like the sparse layout.
+        let truncated = dir.path().join("truncated.nodecache");
+        fs::write(&truncated, &bytes[..bytes.len() - 8]).unwrap();
+        let verified = index_nodes_verify(&fixture, &truncated).output().unwrap();
+        let failed = failure(&verified, 1);
+        assert_eq!(failed["code"], "node_cache_unusable", "{name}");
+        assert!(failed["message"].as_str().unwrap().contains("truncated"));
+
+        // A block index entry damaged where the O(1) open check does not
+        // look: the job fails after extraction instead of dropping vertices.
+        let index_offset = u64::from_le_bytes(bytes[192..200].try_into().unwrap()) as usize;
+        let mut damaged = bytes.clone();
+        let entry = index_offset + 20 * 16 + 8;
+        damaged[entry..entry + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let damaged_cache = dir.path().join("damaged.nodecache");
+        fs::write(&damaged_cache, damaged).unwrap();
+        assert!(index_nodes_verify(&fixture, &damaged_cache)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let (work, filters, _) = &references[0];
+        let manifest = work.join(format!("{name}-damaged.json"));
+        let output = convert_plain(&fixture, filters, &work.join("damaged.geojsonl"))
+            .arg("--node-cache-file")
+            .arg(&damaged_cache)
+            .arg("--manifest")
+            .arg(&manifest)
+            .output()
+            .unwrap();
+        let failed = failure(&output, 1);
+        assert_eq!(
+            (&failed["code"], &failed["class"]),
+            (&"node_cache_unusable".into(), &"environment".into()),
+            "{name}"
+        );
+        assert!(failed["message"].as_str().unwrap().contains("corrupt"));
+        assert!(!manifest.exists(), "{name}");
+        assert!(!phases(&events(&output)).contains(&"finalizing_outputs"));
+    }
+
+    // Codec options describe the compressed layout only.
+    for options in [vec!["--codec", "delta"], vec!["--block-size", "32"]] {
+        let target = dir.path().join("never.nodecache");
+        let output = index_nodes(&fixture, &target)
+            .args(&options)
+            .output()
+            .unwrap();
+        let failed = failure(&output, 1);
+        assert_eq!(
+            (&failed["code"], &failed["class"]),
+            (&"indexing_failed".into(), &"input".into()),
+            "{options:?}"
+        );
+        assert!(!target.exists());
+    }
+    let target = dir.path().join("never.nodecache");
+    let output = index_nodes(&fixture, &target)
+        .args(["--layout", "compressed", "--block-size", "5000"])
+        .output()
+        .unwrap();
+    assert_eq!(failure(&output, 1)["class"], "input");
+    assert!(!target.exists());
+    for options in [vec!["--layout", "dense"], vec!["--codec", "zstd"]] {
+        let output = index_nodes(&fixture, &target)
+            .args(&options)
+            .output()
+            .unwrap();
+        assert_eq!(failure(&output, 2)["code"], "invalid_arguments");
+    }
+    let output = index_nodes_verify(&fixture, &sparse)
+        .args(["--layout", "compressed"])
+        .output()
+        .unwrap();
+    assert_eq!(failure(&output, 2)["code"], "invalid_arguments");
+}

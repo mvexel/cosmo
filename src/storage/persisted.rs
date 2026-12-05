@@ -14,9 +14,9 @@
 //! |---|---|---|
 //! | 0 | 8 | magic `COSMONC\0` |
 //! | 8 | 4 | format version (`1`) |
-//! | 12 | 4 | layout kind (`1` = sparse sorted array; `2` dense and `3` compressed blocks are reserved) |
+//! | 12 | 4 | layout kind (`1` = sparse sorted array, `3` = compressed blocks; `2` dense is reserved) |
 //! | 16 | 4 | header length in bytes = payload offset (`4096`) |
-//! | 20 | 4 | entry size in bytes (`16` for the sparse layout) |
+//! | 20 | 4 | entry size in bytes (`16` for the sparse layout, `0` for compressed blocks) |
 //! | 24 | 8 | node count |
 //! | 32 | 8 | max node ID (`0` when there are no nodes) |
 //! | 40 | 8 | payload length in bytes |
@@ -26,12 +26,16 @@
 //! | 64 | 32 | input sample digest |
 //! | 96 | 32 | SHA-256 of the whole input (zero unless flag bit 0) |
 //! | 128 | 32 | SHA-256 of header bytes 0..128 |
-//! | 160 | 3936 | zero padding |
+//! | 160 | 3936 | zero padding (sparse layout); the compressed layout stores its geometry and a second checksum in bytes 160..288, see [`super::compressed`] |
 //!
 //! Sparse payload: `node count` entries of 16 bytes, sorted by node ID: node
 //! ID (`u64`), then packed coordinates (`i64`: longitude × 10^7 in the high 32
 //! bits, latitude × 10^7 in the low 32 bits). This is byte-for-byte the
 //! per-run sparse cache, so lookups return identical coordinates.
+//!
+//! The compressed block layout (kind `3`) is documented in
+//! [`super::compressed`]. It keeps format version 1: a reader that predates it
+//! rejects the file by its layout kind, before interpreting anything else.
 //!
 //! The file contains no timestamps or paths: building twice from the same
 //! input with the same options yields identical bytes.
@@ -62,13 +66,14 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
+use super::compressed::{self, Codec, CompressedReader};
 use super::{pack_coords, unpack_coords, SPARSE_ENTRY_SIZE};
 use crate::failure;
 
 const MAGIC: [u8; 8] = *b"COSMONC\0";
 pub const FORMAT_VERSION: u32 = 1;
 const LAYOUT_SPARSE: u32 = 1;
-const HEADER_LEN: usize = 4096;
+pub(super) const HEADER_LEN: usize = 4096;
 /// Header bytes covered by the header checksum.
 const HEADER_CHECKED_LEN: usize = 128;
 const IDENTITY_SCHEME: u32 = 1;
@@ -169,6 +174,15 @@ pub fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// How a cache file stores its nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeCacheLayout {
+    /// Sorted array of 16-byte entries, binary search.
+    Sparse,
+    /// Blocks of `block_size` nodes, bit-packed by `codec`, behind a block index.
+    Compressed { codec: Codec, block_size: u32 },
+}
+
 /// What a cache file says about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeCacheInfo {
@@ -177,6 +191,7 @@ pub struct NodeCacheInfo {
     pub max_node_id: u64,
     /// Size of the whole cache file.
     pub file_len: u64,
+    pub layout: NodeCacheLayout,
     pub input: InputIdentity,
     /// SHA-256 of the whole input, when it was recorded at build time.
     pub input_sha256: Option<[u8; 32]>,
@@ -184,16 +199,37 @@ pub struct NodeCacheInfo {
 
 impl NodeCacheInfo {
     pub fn layout(&self) -> &'static str {
-        "sparse"
+        match self.layout {
+            NodeCacheLayout::Sparse => "sparse",
+            NodeCacheLayout::Compressed { .. } => "compressed",
+        }
+    }
+
+    /// Block codec of the compressed layout.
+    pub fn codec(&self) -> Option<&'static str> {
+        match self.layout {
+            NodeCacheLayout::Sparse => None,
+            NodeCacheLayout::Compressed { codec, .. } => Some(codec.name()),
+        }
+    }
+
+    /// Nodes per block of the compressed layout.
+    pub fn block_size(&self) -> Option<u32> {
+        match self.layout {
+            NodeCacheLayout::Sparse => None,
+            NodeCacheLayout::Compressed { block_size, .. } => Some(block_size),
+        }
     }
 }
 
-struct Header {
-    node_count: u64,
-    max_node_id: u64,
-    payload_len: u64,
-    input: InputIdentity,
-    input_sha256: Option<[u8; 32]>,
+pub(super) struct Header {
+    pub(super) node_count: u64,
+    pub(super) max_node_id: u64,
+    pub(super) payload_len: u64,
+    pub(super) input: InputIdentity,
+    pub(super) input_sha256: Option<[u8; 32]>,
+    /// Present for the compressed block layout, absent for sparse.
+    pub(super) compressed: Option<compressed::Geometry>,
 }
 
 impl Header {
@@ -201,9 +237,13 @@ impl Header {
         let mut out = [0u8; HEADER_LEN];
         out[0..8].copy_from_slice(&MAGIC);
         out[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-        out[12..16].copy_from_slice(&LAYOUT_SPARSE.to_le_bytes());
+        let (layout, entry_size) = match self.compressed {
+            None => (LAYOUT_SPARSE, SPARSE_ENTRY_SIZE as u32),
+            Some(_) => (compressed::LAYOUT_COMPRESSED, 0),
+        };
+        out[12..16].copy_from_slice(&layout.to_le_bytes());
         out[16..20].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&(SPARSE_ENTRY_SIZE as u32).to_le_bytes());
+        out[20..24].copy_from_slice(&entry_size.to_le_bytes());
         out[24..32].copy_from_slice(&self.node_count.to_le_bytes());
         out[32..40].copy_from_slice(&self.max_node_id.to_le_bytes());
         out[40..48].copy_from_slice(&self.payload_len.to_le_bytes());
@@ -221,6 +261,9 @@ impl Header {
         }
         let checksum: [u8; 32] = Sha256::digest(&out[..HEADER_CHECKED_LEN]).into();
         out[128..160].copy_from_slice(&checksum);
+        if let Some(geometry) = &self.compressed {
+            geometry.encode_into(&mut out);
+        }
         out
     }
 
@@ -241,12 +284,14 @@ impl Header {
             return Err(anyhow!("header checksum mismatch (corrupt header)"));
         }
         let layout = u32_at(bytes, 12);
-        if layout != LAYOUT_SPARSE {
-            return Err(anyhow!("unsupported node cache layout kind {layout}"));
-        }
+        let expected_entry_size = match layout {
+            LAYOUT_SPARSE => SPARSE_ENTRY_SIZE,
+            compressed::LAYOUT_COMPRESSED => 0,
+            _ => return Err(anyhow!("unsupported node cache layout kind {layout}")),
+        };
         let header_len = u32_at(bytes, 16);
         let entry_size = u32_at(bytes, 20);
-        if header_len as usize != HEADER_LEN || entry_size as usize != SPARSE_ENTRY_SIZE {
+        if header_len as usize != HEADER_LEN || entry_size as usize != expected_entry_size {
             return Err(anyhow!(
                 "unsupported node cache geometry (header {header_len} bytes, entry {entry_size} bytes)"
             ));
@@ -257,11 +302,20 @@ impl Header {
         }
         let node_count = u64_at(bytes, 24);
         let payload_len = u64_at(bytes, 40);
-        if node_count.checked_mul(SPARSE_ENTRY_SIZE as u64) != Some(payload_len) {
-            return Err(anyhow!(
-                "inconsistent header: {node_count} nodes do not fill a {payload_len}-byte payload"
-            ));
-        }
+        let compressed = if layout == LAYOUT_SPARSE {
+            if node_count.checked_mul(SPARSE_ENTRY_SIZE as u64) != Some(payload_len) {
+                return Err(anyhow!(
+                    "inconsistent header: {node_count} nodes do not fill a {payload_len}-byte payload"
+                ));
+            }
+            None
+        } else {
+            Some(compressed::Geometry::decode(
+                bytes,
+                node_count,
+                payload_len,
+            )?)
+        };
         let flags = u32_at(bytes, 60);
         Ok(Self {
             node_count,
@@ -272,6 +326,7 @@ impl Header {
                 sample_digest: array_at(bytes, 64),
             },
             input_sha256: (flags & FLAG_FULL_DIGEST != 0).then(|| array_at(bytes, 96)),
+            compressed,
         })
     }
 
@@ -281,21 +336,28 @@ impl Header {
             node_count: self.node_count,
             max_node_id: self.max_node_id,
             file_len: HEADER_LEN as u64 + self.payload_len,
+            layout: match &self.compressed {
+                None => NodeCacheLayout::Sparse,
+                Some(geometry) => NodeCacheLayout::Compressed {
+                    codec: geometry.codec,
+                    block_size: geometry.block_size,
+                },
+            },
             input: self.input,
             input_sha256: self.input_sha256,
         }
     }
 }
 
-fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+pub(super) fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(array_at(bytes, offset))
 }
 
-fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+pub(super) fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(array_at(bytes, offset))
 }
 
-fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
+pub(super) fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
     let mut out = [0u8; N];
     out.copy_from_slice(&bytes[offset..offset + N]);
     out
@@ -305,6 +367,72 @@ fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
 /// packing before handing entries to the single writer.
 pub fn pack_entry_coords(lat: f64, lon: f64) -> i64 {
     pack_coords(lat, lon)
+}
+
+/// The directory a cache file's temporary siblings are created in.
+pub(super) fn sibling_dir(destination: &Path) -> &Path {
+    destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// A temporary file next to `destination`, positioned after a zeroed header.
+pub(super) fn create_temp_sibling(destination: &Path) -> Result<BufWriter<NamedTempFile>> {
+    let parent = sibling_dir(destination);
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(TEMP_PREFIX);
+    // NamedTempFile defaults to 0600; the cache is read by other processes
+    // (and users), so ask for an ordinary umask-filtered mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let temp = builder
+        .tempfile_in(parent)
+        .with_context(|| {
+            format!(
+                "Cannot create node cache temporary file in {} (the directory must exist and be writable)",
+                parent.display()
+            )
+        })
+        .map_err(failure::environment)?;
+    let mut writer = BufWriter::with_capacity(1 << 20, temp);
+    // Placeholder: a file abandoned at any point before `finish` has no magic.
+    writer
+        .write_all(&[0u8; HEADER_LEN])
+        .context("Cannot write node cache file")
+        .map_err(failure::environment)?;
+    Ok(writer)
+}
+
+/// Write `header` over the placeholder, sync, and publish the temporary file
+/// under the destination name.
+pub(super) fn publish(
+    writer: BufWriter<NamedTempFile>,
+    header: &Header,
+    destination: &Path,
+) -> Result<NodeCacheInfo> {
+    let publish = move || -> Result<()> {
+        let mut temp = writer
+            .into_inner()
+            .map_err(|error| error.into_error())
+            .context("Cannot write node cache file")?;
+        temp.seek(SeekFrom::Start(0))
+            .context("Cannot write node cache header")?;
+        temp.write_all(&header.encode())
+            .context("Cannot write node cache header")?;
+        temp.as_file()
+            .sync_all()
+            .context("Cannot sync node cache file")?;
+        temp.persist(destination)
+            .map_err(|error| error.error)
+            .with_context(|| format!("Cannot publish node cache {}", destination.display()))?;
+        Ok(())
+    };
+    publish().map_err(failure::environment)?;
+    Ok(header.info())
 }
 
 /// Writes a cache file next to its destination and publishes it atomically.
@@ -321,36 +449,8 @@ pub struct PersistedNodeCacheWriter {
 
 impl PersistedNodeCacheWriter {
     pub fn create(destination: &Path) -> Result<Self> {
-        let parent = destination
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(TEMP_PREFIX);
-        // NamedTempFile defaults to 0600; the cache is read by other processes
-        // (and users), so ask for an ordinary umask-filtered mode.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o666));
-        }
-        let temp = builder
-            .tempfile_in(parent)
-            .with_context(|| {
-                format!(
-                    "Cannot create node cache temporary file in {} (the directory must exist and be writable)",
-                    parent.display()
-                )
-            })
-            .map_err(failure::environment)?;
-        let mut writer = BufWriter::with_capacity(1 << 20, temp);
-        // Placeholder: a file abandoned at any point before `finish` has no magic.
-        writer
-            .write_all(&[0u8; HEADER_LEN])
-            .context("Cannot write node cache file")
-            .map_err(failure::environment)?;
         Ok(Self {
-            writer,
+            writer: create_temp_sibling(destination)?,
             destination: destination.to_path_buf(),
             count: 0,
             last_id: None,
@@ -387,29 +487,9 @@ impl PersistedNodeCacheWriter {
             payload_len: self.count * SPARSE_ENTRY_SIZE as u64,
             input,
             input_sha256,
+            compressed: None,
         };
-        let info = header.info();
-        let destination = self.destination;
-        let publish = move || -> Result<()> {
-            let mut temp = self
-                .writer
-                .into_inner()
-                .map_err(|error| error.into_error())
-                .context("Cannot write node cache file")?;
-            temp.seek(SeekFrom::Start(0))
-                .context("Cannot write node cache header")?;
-            temp.write_all(&header.encode())
-                .context("Cannot write node cache header")?;
-            temp.as_file()
-                .sync_all()
-                .context("Cannot sync node cache file")?;
-            temp.persist(&destination)
-                .map_err(|error| error.error)
-                .with_context(|| format!("Cannot publish node cache {}", destination.display()))?;
-            Ok(())
-        };
-        publish().map_err(failure::environment)?;
-        Ok(info)
+        publish(self.writer, &header, &self.destination)
     }
 }
 
@@ -419,6 +499,8 @@ pub(super) struct PersistedNodeStore {
     mmap: Mmap,
     count: u64,
     info: NodeCacheInfo,
+    /// Present for the compressed block layout.
+    compressed: Option<CompressedReader>,
 }
 
 impl PersistedNodeStore {
@@ -478,12 +560,22 @@ impl PersistedNodeStore {
         if mmap.len() as u64 != file_len {
             return Err(anyhow!("changed size while being opened"));
         }
+        let compressed = match &header.compressed {
+            Some(geometry) => Some(CompressedReader::open(
+                &mmap,
+                geometry,
+                header.node_count,
+                header.max_node_id,
+            )?),
+            None => None,
+        };
         let store = Self {
             mmap,
             count: header.node_count,
             info: header.info(),
+            compressed,
         };
-        if store.count > 0 {
+        if store.compressed.is_none() && store.count > 0 {
             let first = store.entry(0).0;
             let last = store.entry(store.count - 1).0;
             if first > last || last != header.max_node_id {
@@ -508,7 +600,24 @@ impl PersistedNodeStore {
         (u64_at(data, 0), i64::from_le_bytes(array_at(data, 8)))
     }
 
+    /// An error if a lookup met a block that contradicts the index or itself
+    /// (compressed layout only; such a lookup answered "not found").
+    pub(super) fn check_integrity(&self) -> Result<()> {
+        match &self.compressed {
+            Some(reader) if reader.is_corrupt() => Err(failure::node_cache_unusable(anyhow!(
+                "Node cache file is corrupt: a lookup met a block that contradicts the block index, so node coordinates may be missing from the output; rebuild it with `cosmo index-nodes`"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    #[inline]
     pub(super) fn get(&self, id: u64) -> Option<(f64, f64)> {
+        if let Some(reader) = &self.compressed {
+            return reader
+                .get(&self.mmap, id)
+                .map(|(lon, lat)| unpack_coords(compressed::pack_fixed(lon, lat)));
+        }
         let mut low = 0u64;
         let mut high = self.count;
         while low < high {
@@ -694,11 +803,11 @@ mod tests {
         let cache = dir.path().join("in.nodecache");
         build(&cache, &input, false);
         let mut bytes = std::fs::read(&cache).unwrap();
-        bytes[12..16].copy_from_slice(&3u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&2u32.to_le_bytes());
         let checksum: [u8; 32] = Sha256::digest(&bytes[..HEADER_CHECKED_LEN]).into();
         bytes[128..160].copy_from_slice(&checksum);
         std::fs::write(&cache, bytes).unwrap();
-        assert!(rejected(&cache, &input).contains("unsupported node cache layout kind 3"));
+        assert!(rejected(&cache, &input).contains("unsupported node cache layout kind 2"));
     }
 
     #[test]

@@ -136,7 +136,7 @@ fn run_index_nodes(args: IndexNodesArgs) -> Result<()> {
     let info = if args.verify.is_some() {
         verify_node_cache(path, &args.input)?
     } else {
-        index_nodes(&args.input, path, args.input_sha256)?
+        index_nodes(&args.input, path, args.input_sha256, args.build_layout()?)?
     };
     let elapsed = start.elapsed();
     let report = node_cache_report(path, &info);
