@@ -1,0 +1,803 @@
+//! Minimal decoding of node blocks for the passes that only need node IDs
+//! (pre-scan) or node IDs and coordinates (node indexing).
+//!
+//! `osmpbf` inflates a block and then parses all of it: the string table, the
+//! tags of every node and five metadata arrays per dense group. These passes
+//! use none of that, so this module reads blobs as raw bytes, inflates them
+//! into a reused buffer and walks the `PrimitiveBlock` wire format by hand,
+//! decoding only `granularity`, `lat_offset`, `lon_offset` and the `id`,
+//! `lat`, `lon` of dense and plain nodes. Every other field is skipped by
+//! length.
+//!
+//! The fast path is strict. Anything it does not expect (a compression other
+//! than zlib, an unusual but legal encoding, malformed data) makes it step
+//! aside: [`RawBlob::decode_nodes`] and [`RawBlob::node_ids`] return `None`,
+//! and [`NodeBlobs`] hands the rest of the file to `osmpbf`'s own reader.
+//! The caller then takes the `osmpbf` path, so odd inputs behave and fail the
+//! way they always did. The one thing the fast path cannot notice is damage
+//! inside a field it skips (string table, node tags, node metadata).
+
+use anyhow::{Context, Result};
+use flate2::{Decompress, FlushDecompress, Status};
+use osmpbf::{Blob, BlobReader};
+use rayon::iter::Either;
+use rayon::prelude::*;
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::path::Path;
+
+use super::sections::{par_chunks, SectionIndex};
+
+/// Same limits as `osmpbf`. Anything at or above them is left to `osmpbf`.
+const MAX_BLOB_HEADER_SIZE: u64 = 64 * 1024;
+const MAX_BLOB_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
+/// Largest blob body the raw reader buffers itself (the format allows 32 MiB).
+const MAX_RAW_BLOB_SIZE: u64 = 64 * 1024 * 1024;
+
+const WIRE_VARINT: u64 = 0;
+const WIRE_FIXED64: u64 = 1;
+const WIRE_LEN: u64 = 2;
+const WIRE_FIXED32: u64 = 5;
+
+/// A blob read from the file without parsing or inflating it.
+pub(crate) struct RawBlob {
+    /// The whole frame: 4-byte header length, `BlobHeader`, `Blob`.
+    frame: Vec<u8>,
+    /// Where the `Blob` message starts in `frame`.
+    body_start: usize,
+    is_data: bool,
+}
+
+/// One item of [`NodeBlobs`].
+pub(crate) enum NodeBlob {
+    /// Read by this module; try the fast path, fall back with
+    /// [`RawBlob::to_osmpbf`].
+    Raw(RawBlob),
+    /// Read by `osmpbf` after the raw reader stepped aside.
+    Osmpbf(Blob),
+}
+
+impl NodeBlob {
+    /// The blob as `osmpbf` would have read it.
+    pub(crate) fn into_osmpbf(self) -> osmpbf::Result<Blob> {
+        match self {
+            NodeBlob::Raw(raw) => raw.to_osmpbf(),
+            NodeBlob::Osmpbf(blob) => Ok(blob),
+        }
+    }
+}
+
+/// What a decoded block contained besides the nodes handed to the callback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlockSummary {
+    pub nodes: u64,
+    pub has_ways: bool,
+}
+
+impl RawBlob {
+    /// True for an `OSMData` blob, false for the `OSMHeader` blob.
+    pub(crate) fn is_data(&self) -> bool {
+        self.is_data
+    }
+
+    /// Parse the frame with `osmpbf`, for the fallback path.
+    pub(crate) fn to_osmpbf(&self) -> osmpbf::Result<Blob> {
+        match BlobReader::new(Cursor::new(self.frame.as_slice())).next() {
+            Some(result) => result,
+            None => Err(osmpbf::Error::from(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "no blob at this stream position",
+            ))),
+        }
+    }
+
+    /// Call `visit(id, lat, lon)` for every node of this data block, in the
+    /// order and with exactly the values `osmpbf`'s `elements()` yields.
+    ///
+    /// Returns `None` when the block has to go through `osmpbf` instead:
+    /// nothing reliable was produced and whatever `visit` has seen must be
+    /// discarded. With `need_ways` that includes any block holding a way.
+    pub(crate) fn decode_nodes(
+        &self,
+        need_ways: bool,
+        mut visit: impl FnMut(i64, f64, f64),
+    ) -> Option<BlockSummary> {
+        self.with_block(|block| {
+            walk_block(
+                block,
+                need_ways,
+                &mut Coordinates {
+                    visit: &mut visit,
+                    granularity: 0,
+                    lat_offset: 0,
+                    lon_offset: 0,
+                },
+            )
+        })
+    }
+
+    /// Like [`RawBlob::decode_nodes`] for callers that need only the IDs;
+    /// coordinates are not decoded.
+    pub(crate) fn node_ids(&self, mut visit: impl FnMut(i64)) -> Option<BlockSummary> {
+        self.with_block(|block| walk_block(block, false, &mut IdsOnly { visit: &mut visit }))
+    }
+
+    /// Run `f` on the serialized `PrimitiveBlock` of this blob.
+    fn with_block<T>(&self, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+        if !self.is_data {
+            return None;
+        }
+        match blob_payload(&self.frame[self.body_start..])? {
+            Payload::Raw(bytes) => {
+                if bytes.len() >= MAX_BLOB_MESSAGE_SIZE {
+                    return None;
+                }
+                f(bytes)
+            }
+            Payload::Zlib { data, raw_size } => INFLATE.with(|cell| {
+                // Re-entrancy cannot happen (`f` never inflates), but a
+                // failed borrow must not panic: fall back instead.
+                let mut scratch = cell.try_borrow_mut().ok()?;
+                let scratch = &mut *scratch;
+                inflate(data, raw_size, &mut scratch.inflater, &mut scratch.buffer)?;
+                f(&scratch.buffer)
+            }),
+        }
+    }
+}
+
+struct InflateScratch {
+    inflater: Decompress,
+    buffer: Vec<u8>,
+}
+
+thread_local! {
+    /// Per-thread inflate state and output buffer, reused across blocks.
+    static INFLATE: RefCell<InflateScratch> = RefCell::new(InflateScratch {
+        inflater: Decompress::new(true),
+        buffer: Vec::new(),
+    });
+}
+
+/// Inflate a zlib stream into `out`. `None` on any error, on a stream that
+/// does not end, and on output at or beyond `osmpbf`'s message size limit.
+fn inflate(
+    data: &[u8],
+    raw_size: Option<u64>,
+    inflater: &mut Decompress,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    inflater.reset(true);
+    out.clear();
+    let hint = raw_size
+        .and_then(|size| usize::try_from(size).ok())
+        .filter(|size| *size < MAX_BLOB_MESSAGE_SIZE)
+        .unwrap_or(0);
+    // A little slack lets the stream trailer be consumed in the same call.
+    out.reserve(hint.max(64 * 1024) + 64);
+    loop {
+        let consumed = usize::try_from(inflater.total_in()).ok()?;
+        let produced = out.len();
+        let input = data.get(consumed..)?;
+        match inflater
+            .decompress_vec(input, out, FlushDecompress::None)
+            .ok()?
+        {
+            Status::StreamEnd => break,
+            Status::Ok | Status::BufError => {
+                if out.len() >= MAX_BLOB_MESSAGE_SIZE {
+                    return None;
+                }
+                if out.len() == out.capacity() {
+                    out.reserve(out.capacity().max(64 * 1024));
+                } else if out.len() == produced
+                    && usize::try_from(inflater.total_in()).ok()? == consumed
+                {
+                    // No progress with room to spare: truncated stream.
+                    return None;
+                }
+            }
+        }
+    }
+    if out.len() >= MAX_BLOB_MESSAGE_SIZE {
+        return None;
+    }
+    Some(())
+}
+
+enum Payload<'a> {
+    Raw(&'a [u8]),
+    Zlib {
+        data: &'a [u8],
+        raw_size: Option<u64>,
+    },
+}
+
+/// Parse a `Blob` message that holds exactly one `raw` or `zlib_data` field.
+fn blob_payload(body: &[u8]) -> Option<Payload<'_>> {
+    let mut cursor = Wire::new(body);
+    let mut raw = None;
+    let mut zlib = None;
+    let mut raw_size = None;
+    let mut data_fields = 0;
+    while !cursor.is_empty() {
+        match cursor.varint()? {
+            0x0A => {
+                raw = Some(cursor.bytes()?);
+                data_fields += 1;
+            }
+            0x10 => {
+                let size = cursor.varint()?;
+                // int32: a negative or oversized value is osmpbf's business.
+                if size > i32::MAX as u64 {
+                    return None;
+                }
+                raw_size = Some(size);
+            }
+            0x1A => {
+                zlib = Some(cursor.bytes()?);
+                data_fields += 1;
+            }
+            // lzma, bzip2, lz4, zstd, unknown fields.
+            _ => return None,
+        }
+    }
+    if data_fields != 1 {
+        return None;
+    }
+    match (raw, zlib) {
+        (Some(bytes), None) => Some(Payload::Raw(bytes)),
+        (None, Some(data)) => Some(Payload::Zlib { data, raw_size }),
+        _ => None,
+    }
+}
+
+/// Forward-only reader over protobuf wire data. `None` always means "leave
+/// this to osmpbf".
+struct Wire<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Wire<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    #[inline(always)]
+    fn varint(&mut self) -> Option<u64> {
+        let first = *self.buf.get(self.pos)?;
+        if first < 0x80 {
+            self.pos += 1;
+            return Some(u64::from(first));
+        }
+        self.varint_slow()
+    }
+
+    #[inline]
+    fn varint_slow(&mut self) -> Option<u64> {
+        let mut value = 0u64;
+        for index in 0..10 {
+            let byte = *self.buf.get(self.pos + index)?;
+            if index == 9 && byte > 1 {
+                // Does not fit 64 bits.
+                return None;
+            }
+            value |= u64::from(byte & 0x7f) << (7 * index);
+            if byte < 0x80 {
+                self.pos += index + 1;
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn sint64(&mut self) -> Option<i64> {
+        self.varint().map(unzigzag)
+    }
+
+    #[inline]
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let len = usize::try_from(self.varint()?).ok()?;
+        let end = self.pos.checked_add(len)?;
+        let bytes = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(bytes)
+    }
+
+    /// Skip the value of a field this module does not read. `known` lists
+    /// the field numbers the caller reads itself: seeing one of them here
+    /// means it arrived with an unexpected wire type.
+    #[inline]
+    fn skip(&mut self, tag: u64, known: &[u64]) -> Option<()> {
+        let field = tag >> 3;
+        if field == 0 || tag > u64::from(u32::MAX) || known.contains(&field) {
+            return None;
+        }
+        match tag & 7 {
+            WIRE_VARINT => {
+                self.varint()?;
+            }
+            WIRE_FIXED64 => self.advance(8)?,
+            WIRE_LEN => {
+                self.bytes()?;
+            }
+            WIRE_FIXED32 => self.advance(4)?,
+            // Groups and invalid wire types.
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn advance(&mut self, len: usize) -> Option<()> {
+        let end = self.pos.checked_add(len)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        self.pos = end;
+        Some(())
+    }
+}
+
+#[inline(always)]
+fn unzigzag(value: u64) -> i64 {
+    ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+/// What a pass wants out of a block.
+trait NodeVisitor {
+    /// Whether `lat`/`lon` have to be decoded at all.
+    const COORDINATES: bool;
+    fn start(&mut self, granularity: i64, lat_offset: i64, lon_offset: i64);
+    /// `lat`/`lon` are the block's raw (granularity-scaled) values.
+    fn node(&mut self, id: i64, lat: i64, lon: i64);
+}
+
+struct Coordinates<'f, F> {
+    visit: &'f mut F,
+    granularity: i64,
+    lat_offset: i64,
+    lon_offset: i64,
+}
+
+impl<F: FnMut(i64, f64, f64)> NodeVisitor for Coordinates<'_, F> {
+    const COORDINATES: bool = true;
+
+    fn start(&mut self, granularity: i64, lat_offset: i64, lon_offset: i64) {
+        self.granularity = granularity;
+        self.lat_offset = lat_offset;
+        self.lon_offset = lon_offset;
+    }
+
+    #[inline(always)]
+    fn node(&mut self, id: i64, lat: i64, lon: i64) {
+        // Exactly osmpbf's `lat()`/`lon()`: integer nanodegrees first (its
+        // release build wraps on overflow), then one multiplication by 1e-9.
+        let nano_lat = self
+            .lat_offset
+            .wrapping_add(self.granularity.wrapping_mul(lat));
+        let nano_lon = self
+            .lon_offset
+            .wrapping_add(self.granularity.wrapping_mul(lon));
+        (self.visit)(id, 1e-9 * nano_lat as f64, 1e-9 * nano_lon as f64);
+    }
+}
+
+struct IdsOnly<'f, F> {
+    visit: &'f mut F,
+}
+
+impl<F: FnMut(i64)> NodeVisitor for IdsOnly<'_, F> {
+    const COORDINATES: bool = false;
+
+    fn start(&mut self, _granularity: i64, _lat_offset: i64, _lon_offset: i64) {}
+
+    #[inline(always)]
+    fn node(&mut self, id: i64, _lat: i64, _lon: i64) {
+        (self.visit)(id);
+    }
+}
+
+/// Walk a serialized `PrimitiveBlock`.
+fn walk_block<V: NodeVisitor>(
+    block: &[u8],
+    need_ways: bool,
+    visitor: &mut V,
+) -> Option<BlockSummary> {
+    // The scalar fields usually follow the groups, so find them first. This
+    // only hops over the top-level fields.
+    let mut granularity = 100i64;
+    let mut lat_offset = 0i64;
+    let mut lon_offset = 0i64;
+    let mut has_stringtable = false;
+    let mut cursor = Wire::new(block);
+    while !cursor.is_empty() {
+        match cursor.varint()? {
+            0x0A => {
+                cursor.bytes()?;
+                has_stringtable = true;
+            }
+            0x12 => {
+                cursor.bytes()?;
+            }
+            // granularity and date_granularity are int32: osmpbf rejects
+            // values outside that range.
+            0x88 => granularity = i64::from(i32::try_from(cursor.varint()? as i64).ok()?),
+            0x90 => {
+                i32::try_from(cursor.varint()? as i64).ok()?;
+            }
+            0x98 => lat_offset = cursor.varint()? as i64,
+            0xA0 => lon_offset = cursor.varint()? as i64,
+            tag => cursor.skip(tag, &[1, 2, 17, 18, 19, 20])?,
+        }
+    }
+    if !has_stringtable {
+        // A required field: osmpbf reports the block as invalid.
+        return None;
+    }
+    visitor.start(granularity, lat_offset, lon_offset);
+
+    let mut summary = BlockSummary::default();
+    let mut cursor = Wire::new(block);
+    while !cursor.is_empty() {
+        let tag = cursor.varint()?;
+        if tag == 0x12 {
+            walk_group(cursor.bytes()?, need_ways, visitor, &mut summary)?;
+        } else {
+            cursor.skip(tag, &[])?;
+        }
+    }
+    Some(summary)
+}
+
+fn walk_group<V: NodeVisitor>(
+    group: &[u8],
+    need_ways: bool,
+    visitor: &mut V,
+    summary: &mut BlockSummary,
+) -> Option<()> {
+    let mut dense: Option<&[u8]> = None;
+    let mut plain_nodes = false;
+    let mut cursor = Wire::new(group);
+    while !cursor.is_empty() {
+        match cursor.varint()? {
+            0x0A => {
+                if dense.is_some() {
+                    // Plain and dense nodes in one group: osmpbf's two
+                    // iteration APIs order them differently, so the caller's
+                    // own osmpbf path has to decide.
+                    return None;
+                }
+                plain_nodes = true;
+                plain_node(cursor.bytes()?, visitor)?;
+                summary.nodes += 1;
+            }
+            0x12 => {
+                if dense.is_some() || plain_nodes {
+                    // Two DenseNodes messages are merged by protobuf; for
+                    // dense after plain nodes see above.
+                    return None;
+                }
+                dense = Some(cursor.bytes()?);
+            }
+            0x1A => {
+                if need_ways {
+                    return None;
+                }
+                summary.has_ways = true;
+                cursor.bytes()?;
+            }
+            0x22 | 0x2A => {
+                cursor.bytes()?;
+            }
+            tag => cursor.skip(tag, &[1, 2, 3, 4, 5])?,
+        }
+    }
+    if let Some(dense) = dense {
+        summary.nodes += dense_nodes(dense, visitor)?;
+    }
+    Some(())
+}
+
+fn plain_node<V: NodeVisitor>(node: &[u8], visitor: &mut V) -> Option<()> {
+    let (mut id, mut lat, mut lon) = (None, None, None);
+    let mut cursor = Wire::new(node);
+    while !cursor.is_empty() {
+        match cursor.varint()? {
+            0x08 => id = Some(cursor.sint64()?),
+            0x40 => lat = Some(cursor.sint64()?),
+            0x48 => lon = Some(cursor.sint64()?),
+            tag => cursor.skip(tag, &[1, 8, 9])?,
+        }
+    }
+    // All three are required fields.
+    visitor.node(id?, lat?, lon?);
+    Some(())
+}
+
+/// Decode a `DenseNodes` message; returns the number of nodes.
+fn dense_nodes<V: NodeVisitor>(dense: &[u8], visitor: &mut V) -> Option<u64> {
+    let (mut ids, mut lats, mut lons) = (None, None, None);
+    let mut cursor = Wire::new(dense);
+    while !cursor.is_empty() {
+        let tag = cursor.varint()?;
+        let slot = match tag {
+            0x0A => &mut ids,
+            0x42 => &mut lats,
+            0x4A => &mut lons,
+            // DenseInfo, keys_vals, and anything unpacked or unknown.
+            _ => {
+                cursor.skip(tag, &[1, 8, 9])?;
+                continue;
+            }
+        };
+        if slot.is_some() {
+            // A repeated packed field: protobuf concatenates the parts.
+            return None;
+        }
+        *slot = Some(cursor.bytes()?);
+    }
+    let ids = ids.unwrap_or(&[]);
+    let lats = lats.unwrap_or(&[]);
+    let lons = lons.unwrap_or(&[]);
+
+    let mut count = 0u64;
+    let mut id = 0i64;
+    let mut id_cursor = Wire::new(ids);
+    if V::COORDINATES {
+        let (mut lat, mut lon) = (0i64, 0i64);
+        let mut lat_cursor = Wire::new(lats);
+        let mut lon_cursor = Wire::new(lons);
+        while !id_cursor.is_empty() {
+            id = id.wrapping_add(id_cursor.sint64()?);
+            lat = lat.wrapping_add(lat_cursor.sint64()?);
+            lon = lon.wrapping_add(lon_cursor.sint64()?);
+            visitor.node(id, lat, lon);
+            count += 1;
+        }
+        // osmpbf stops at the shortest array; arrays of different lengths
+        // are odd enough to leave to it.
+        if !lat_cursor.is_empty() || !lon_cursor.is_empty() {
+            return None;
+        }
+    } else {
+        while !id_cursor.is_empty() {
+            id = id.wrapping_add(id_cursor.sint64()?);
+            visitor.node(id, 0, 0);
+            count += 1;
+        }
+        if varint_count(lats)? != count || varint_count(lons)? != count {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+/// Number of varints in a packed field, without decoding them. `None` when
+/// the data ends inside a varint.
+fn varint_count(packed: &[u8]) -> Option<u64> {
+    if packed.last().is_some_and(|last| *last >= 0x80) {
+        return None;
+    }
+    Some(packed.iter().filter(|byte| **byte < 0x80).count() as u64)
+}
+
+enum Source {
+    Raw {
+        reader: BufReader<File>,
+        /// File offset of the next frame.
+        position: u64,
+    },
+    /// The raw reader met something it does not handle; `osmpbf` reads the
+    /// rest of the file from the start of that frame.
+    Osmpbf(BlobReader<BufReader<File>>),
+    Done,
+}
+
+/// The blobs of a file or of a block range of it, in file order, as raw
+/// frames. Stands in for `osmpbf::BlobReader` in the node passes; `Send`, so
+/// usable with `par_bridge()`.
+pub(crate) struct NodeBlobs {
+    source: Source,
+    /// Number of blobs still to yield, when reading a block range.
+    remaining: Option<usize>,
+}
+
+impl NodeBlobs {
+    /// Every blob of the file.
+    pub(crate) fn from_path(path: &Path) -> osmpbf::Result<Self> {
+        let file = File::open(path)?;
+        Ok(Self {
+            source: Source::Raw {
+                reader: BufReader::new(file),
+                position: 0,
+            },
+            remaining: None,
+        })
+    }
+
+    /// The blobs of the given data blocks of an indexed file.
+    pub(crate) fn from_section(index: &SectionIndex, blocks: Range<usize>) -> Result<Self> {
+        let bytes = index.byte_range(&blocks)?;
+        let path = index.path();
+        let mut file = File::open(path)
+            .with_context(|| format!("Section index: failed to open {}", path.display()))?;
+        file.seek(SeekFrom::Start(bytes.start))
+            .context("Section index: failed to seek to section start")?;
+        Ok(Self {
+            source: Source::Raw {
+                reader: BufReader::new(file),
+                position: bytes.start,
+            },
+            remaining: Some(blocks.len()),
+        })
+    }
+
+    /// The given block range of an indexed file, or the whole file.
+    pub(crate) fn open(
+        path: &Path,
+        section: Option<(&SectionIndex, Range<usize>)>,
+    ) -> Result<Self> {
+        match section {
+            Some((index, blocks)) => Self::from_section(index, blocks),
+            None => Ok(Self::from_path(path)?),
+        }
+    }
+}
+
+/// The blobs of the given block ranges of an indexed file, each with its
+/// data block index, read by the workers themselves: every task opens the
+/// file and reads a short run of consecutive blocks, so no single thread
+/// feeds the others. The raw-frame counterpart of [`SectionIndex::par_blobs`];
+/// blobs arrive in no particular order.
+pub(crate) fn par_node_blobs<'a>(
+    index: &'a SectionIndex,
+    ranges: &[Range<usize>],
+) -> impl ParallelIterator<Item = Result<(usize, NodeBlob)>> + 'a {
+    par_chunks(ranges)
+        .into_par_iter()
+        .flat_map_iter(move |chunk| {
+            let first = chunk.start;
+            match NodeBlobs::from_section(index, chunk) {
+                Ok(blobs) => Either::Left(
+                    blobs
+                        .enumerate()
+                        .map(move |(i, blob)| Ok((first + i, blob?))),
+                ),
+                Err(error) => Either::Right(std::iter::once(Err(error))),
+            }
+        })
+}
+
+enum Frame {
+    Blob(RawBlob),
+    /// Clean end of input (also a file ending inside the 4-byte length,
+    /// which `osmpbf` treats the same way).
+    End,
+    /// Not something the raw reader handles.
+    Unexpected,
+}
+
+fn read_frame(reader: &mut BufReader<File>) -> Frame {
+    let mut prefix = [0u8; 4];
+    if let Err(error) = reader.read_exact(&mut prefix) {
+        return if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            Frame::End
+        } else {
+            Frame::Unexpected
+        };
+    }
+    let header_size = u64::from(u32::from_be_bytes(prefix));
+    if header_size >= MAX_BLOB_HEADER_SIZE {
+        return Frame::Unexpected;
+    }
+    let header_size = header_size as usize;
+    let mut frame = Vec::with_capacity(4 + header_size + 64 * 1024);
+    frame.extend_from_slice(&prefix);
+    frame.resize(4 + header_size, 0);
+    if reader.read_exact(&mut frame[4..]).is_err() {
+        return Frame::Unexpected;
+    }
+    let Some((is_data, data_size)) = blob_header(&frame[4..]) else {
+        return Frame::Unexpected;
+    };
+    let body_start = frame.len();
+    frame.resize(body_start + data_size, 0);
+    if reader.read_exact(&mut frame[body_start..]).is_err() {
+        return Frame::Unexpected;
+    }
+    Frame::Blob(RawBlob {
+        frame,
+        body_start,
+        is_data,
+    })
+}
+
+/// Parse a `BlobHeader`: whether it announces a data (not header) blob, and
+/// the size of the blob that follows.
+fn blob_header(header: &[u8]) -> Option<(bool, usize)> {
+    let mut cursor = Wire::new(header);
+    let mut is_data = None;
+    let mut data_size = None;
+    while !cursor.is_empty() {
+        match cursor.varint()? {
+            0x0A => {
+                is_data = Some(match cursor.bytes()? {
+                    b"OSMData" => true,
+                    b"OSMHeader" => false,
+                    _ => return None,
+                })
+            }
+            0x12 => {
+                cursor.bytes()?;
+            }
+            0x18 => {
+                let size = cursor.varint()?;
+                if size > MAX_RAW_BLOB_SIZE {
+                    // Includes negative int32 values.
+                    return None;
+                }
+                data_size = Some(size as usize);
+            }
+            _ => return None,
+        }
+    }
+    Some((is_data?, data_size?))
+}
+
+impl Iterator for NodeBlobs {
+    type Item = osmpbf::Result<NodeBlob>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == Some(0) {
+            return None;
+        }
+        let item = loop {
+            match std::mem::replace(&mut self.source, Source::Done) {
+                Source::Done => return None,
+                Source::Osmpbf(mut reader) => {
+                    let item = reader.next();
+                    self.source = Source::Osmpbf(reader);
+                    break item?.map(NodeBlob::Osmpbf);
+                }
+                Source::Raw {
+                    mut reader,
+                    position,
+                } => match read_frame(&mut reader) {
+                    Frame::End => return None,
+                    Frame::Blob(blob) => {
+                        self.source = Source::Raw {
+                            reader,
+                            position: position + blob.frame.len() as u64,
+                        };
+                        break Ok(NodeBlob::Raw(blob));
+                    }
+                    Frame::Unexpected => {
+                        // Replay this frame, and everything after it,
+                        // through osmpbf so it decides what is an error.
+                        if let Err(error) = reader.seek(SeekFrom::Start(position)) {
+                            return Some(Err(error.into()));
+                        }
+                        self.source = Source::Osmpbf(BlobReader::new(reader));
+                    }
+                },
+            }
+        };
+        if let Some(remaining) = &mut self.remaining {
+            *remaining -= 1;
+        }
+        Some(item)
+    }
+}
+
+#[cfg(test)]
+#[path = "nodeblock_tests.rs"]
+mod tests;

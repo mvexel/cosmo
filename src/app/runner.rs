@@ -114,7 +114,7 @@ pub fn process_pbf(
         let pass1_mode = if use_parallel {
             "parallel"
         } else {
-            "sequential"
+            "parallel decode, ordered writes"
         };
         tracing::info!(
             "Pass 1: Indexing nodes from {:?} ({})...",

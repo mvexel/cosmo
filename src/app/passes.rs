@@ -1,12 +1,13 @@
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::bounded;
 use osmpbf::{Blob, BlobDecode, BlobReader, BlobType, Element, PrimitiveBlock, RelMemberType};
+use rayon::iter::Either;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::app::cache::{NodeCacheStats, NodeIdRun, NodeSample};
 use crate::config::{CompiledConfig, RuntimeConfig};
@@ -19,6 +20,7 @@ use crate::sinks::FeatureRow;
 use crate::storage::{NodeStoreReader, NodeStoreWriter};
 use crate::utils::{CounterKind, ProgressCounter};
 
+use super::nodeblock::{par_node_blobs, NodeBlob, NodeBlobs};
 use super::reporting::log_sorted_header;
 use super::sections::{Kinds, SectionIndex};
 use super::sink_setup::SinkMap;
@@ -54,11 +56,12 @@ pub(crate) fn prescan_node_cache_stats(
 ) -> Result<NodeCacheStats> {
     match sections {
         // Workers read their own blobs of the node section.
-        Some(index) => prescan_node_cache_stats_from_indexed_blobs(
-            index.par_blobs(std::slice::from_ref(&index.nodes())),
-        ),
+        Some(index) => prescan_node_cache_stats_from_indexed_blobs(par_node_blobs(
+            index,
+            std::slice::from_ref(&index.nodes()),
+        )),
         None => {
-            let reader = BlobReader::from_path(path)
+            let reader = NodeBlobs::from_path(path)
                 .with_context(|| format!("Pre-scan: failed to open {}", path.display()))?;
             prescan_node_cache_stats_from_blobs(reader)
         }
@@ -75,7 +78,7 @@ pub(crate) fn prescan_node_cache_stats(
 /// block is summarized on a worker and the summaries are combined by position.
 fn prescan_node_cache_stats_from_blobs<I>(blobs: I) -> Result<NodeCacheStats>
 where
-    I: Iterator<Item = osmpbf::Result<Blob>> + Send,
+    I: Iterator<Item = osmpbf::Result<NodeBlob>> + Send,
 {
     prescan_node_cache_stats_from_indexed_blobs(
         blobs
@@ -89,7 +92,7 @@ where
 /// order (any strictly increasing numbering works).
 fn prescan_node_cache_stats_from_indexed_blobs<I>(blobs: I) -> Result<NodeCacheStats>
 where
-    I: ParallelIterator<Item = Result<(usize, Blob)>>,
+    I: ParallelIterator<Item = Result<(usize, NodeBlob)>>,
 {
     let progress = ProgressCounter::new(
         "Pre-scan: nodes",
@@ -101,13 +104,9 @@ where
     let runs = blobs
         .try_fold(Vec::new, |mut runs, entry| -> Result<_> {
             let (index, blob) = entry.context("Pre-scan: failed to read blob")?;
-            if blob.get_type() != BlobType::OsmData {
+            let Some(run) = prescan_blob(blob, "Pre-scan: failed to decode block")? else {
                 return Ok(runs);
-            }
-            let block = blob
-                .to_primitiveblock()
-                .context("Pre-scan: failed to decode block")?;
-            let run = prescan_block(&block);
+            };
             if run.count > 0 {
                 progress.inc(run.count);
                 runs.push((index, run));
@@ -163,15 +162,13 @@ pub(crate) fn sample_node_section(
         .map(|&block_index| -> Result<(usize, NodeIdRun, u64)> {
             let blocks = block_index..block_index + 1;
             let bytes = index.byte_range(&blocks)?;
-            let blob = index
-                .blobs(blocks)?
+            let blob = NodeBlobs::from_section(index, blocks)?
                 .next()
                 .ok_or_else(|| anyhow!("Pre-scan: node block {block_index} is missing"))?
                 .context("Pre-scan: failed to read sampled block")?;
-            let block = blob
-                .to_primitiveblock()
-                .context("Pre-scan: failed to decode sampled block")?;
-            Ok((block_index, prescan_block(&block), bytes.end - bytes.start))
+            let run = prescan_blob(blob, "Pre-scan: failed to decode sampled block")?
+                .ok_or_else(|| anyhow!("Pre-scan: node block {block_index} is not a data block"))?;
+            Ok((block_index, run, bytes.end - bytes.start))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -209,6 +206,26 @@ pub(crate) fn sample_node_section(
     }
     sample.max_node_id = observed.max_node_id;
     Ok(Some(sample))
+}
+
+/// Summarize the node IDs of one blob: with the minimal decoder, which reads
+/// nothing but the IDs, or through osmpbf when the blob is not a plain node
+/// block that decoder handles. `None` for a blob that is not a data block.
+fn prescan_blob(blob: NodeBlob, decode_context: &'static str) -> Result<Option<NodeIdRun>> {
+    if let NodeBlob::Raw(raw) = &blob {
+        let mut run = NodeIdRun::new();
+        if raw.node_ids(|id| run.observe_node_id(id as u64)).is_some() {
+            return Ok(Some(run));
+        }
+    }
+    let blob = blob
+        .into_osmpbf()
+        .context("Pre-scan: failed to read blob")?;
+    if blob.get_type() != BlobType::OsmData {
+        return Ok(None);
+    }
+    let block = blob.to_primitiveblock().context(decode_context)?;
+    Ok(Some(prescan_block(&block)))
 }
 
 /// Summarize the node IDs of one block. Ways and relations are never iterated.
@@ -331,8 +348,91 @@ pub(crate) struct IndexedInput {
     pub data_blocks: u64,
 }
 
+/// A decoded block's nodes: `(id, lat, lon)` in block order.
+type NodeBatch = Vec<(u64, f64, f64)>;
+
+/// Typical number of nodes in a block written by osmium/osmosis.
+const NODE_BATCH_CAPACITY: usize = 8_000;
+
+/// Keeps parallel decoding from running far ahead of an in-order writer.
+///
+/// With ordered commits the writer can only take block `n` after block
+/// `n - 1`, so every block decoded early has to be held in memory. Workers
+/// therefore wait before decoding a block more than `window` blocks past the
+/// last committed one. The worker holding the next block to commit is never
+/// made to wait, so the pass always makes progress.
+struct CommitGate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+    window: u64,
+}
+
+struct GateState {
+    /// Number of blobs committed so far, i.e. the next sequence number due.
+    committed: u64,
+    /// A worker failed: the pass is ending, nobody needs to wait any more.
+    released: bool,
+    /// The writer is gone: nothing sent from now on will be written.
+    writer_gone: bool,
+}
+
+impl CommitGate {
+    fn new(window: u64) -> Self {
+        Self {
+            state: Mutex::new(GateState {
+                committed: 0,
+                released: false,
+                writer_gone: false,
+            }),
+            changed: Condvar::new(),
+            window,
+        }
+    }
+
+    /// Block until blob `seq` is within the window. An error means the
+    /// writer stopped, like a failed send.
+    fn wait_turn(&self, seq: u64) -> Result<()> {
+        let poisoned = || anyhow!("Pipeline: node commit gate lock poisoned");
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        while !state.released
+            && !state.writer_gone
+            && seq >= state.committed.saturating_add(self.window)
+        {
+            state = self.changed.wait(state).map_err(|_| poisoned())?;
+        }
+        if state.writer_gone {
+            return Err(anyhow!(
+                "Pipeline: Failed to send node batch: node writer stopped"
+            ));
+        }
+        Ok(())
+    }
+
+    fn update(&self, change: impl FnOnce(&mut GateState)) {
+        if let Ok(mut state) = self.state.lock() {
+            change(&mut state);
+        }
+        self.changed.notify_all();
+    }
+}
+
+/// Tells the gate when the writer thread ends, however it ends.
+struct WriterGuard(Arc<CommitGate>);
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        self.0.update(|state| state.writer_gone = true);
+    }
+}
+
 /// With a section index only the node blocks are read, plus the way blocks
 /// when `way_filter` is set.
+///
+/// Blocks are always decoded in parallel. With `use_parallel` the node store
+/// receives them in whatever order they finish. Without it (the sparse cache,
+/// which needs ascending IDs) blobs are numbered in file order and the
+/// writer commits them in exactly that order, so the store sees the same
+/// sequence of nodes as a sequential read of the file.
 pub(crate) fn pass1_index_nodes(
     path: &Path,
     sections: Option<&SectionIndex>,
@@ -351,12 +451,26 @@ pub(crate) fn pass1_index_nodes(
         };
         (index, blocks)
     });
-    let mut reader = open_blobs(path, section)?;
+    let ordered = !use_parallel;
+    // (position, blob) pairs. An ordered commit needs the blobs in file
+    // order, which one reader feeding the workers gives; otherwise, with a
+    // section index, the workers read their own blobs.
+    let blobs = match &section {
+        Some((index, blocks)) if !ordered => {
+            Either::Left(par_node_blobs(index, std::slice::from_ref(blocks)))
+        }
+        _ => Either::Right(
+            NodeBlobs::open(path, section.clone())?
+                .enumerate()
+                .par_bridge()
+                .map(|(position, blob)| Ok((position, blob?))),
+        ),
+    };
     // Counted for free here so the extraction pass can report a real block
     // total. Only meaningful without a section index: with one, this pass
     // does not see every block.
     let data_blocks = Arc::new(AtomicU64::new(0));
-    let (tx, rx) = bounded::<Vec<(u64, f64, f64)>>(64);
+    let (tx, rx) = bounded::<(u64, NodeBatch)>(64);
     let way_store: Arc<Mutex<WayStore>> = Arc::new(Mutex::new(HashMap::new()));
     let header_logged = Arc::new(AtomicBool::new(false));
     if let Some(index) = sections {
@@ -364,7 +478,12 @@ pub(crate) fn pass1_index_nodes(
         log_sorted_header(index.header(), &header_logged);
     }
 
-    let writer = std::thread::spawn(move || -> Result<(NodeStoreWriter, u64)> {
+    let window = (rayon::current_num_threads() as u64 * 4).max(64);
+    let gate = Arc::new(CommitGate::new(window));
+
+    let writer_gate = Arc::clone(&gate);
+    let writer = std::thread::spawn(move || -> Result<(NodeStoreWriter, u64, usize)> {
+        let _guard = WriterGuard(Arc::clone(&writer_gate));
         let mut node_store = node_store;
         let mut node_count = 0u64;
         let progress = ProgressCounter::new(
@@ -373,132 +492,83 @@ pub(crate) fn pass1_index_nodes(
             expected_nodes,
             100_000,
         );
+        let mut commit = |batch: NodeBatch| -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            node_store.put_batch(&batch).map_err(|failed| {
+                failed
+                    .error
+                    .context(format!("Pipeline: Failed writing node {}", failed.id))
+            })?;
+            node_count += batch.len() as u64;
+            progress.inc(batch.len() as u64);
+            Ok(())
+        };
 
-        for batch in rx {
-            let batch_len = batch.len() as u64;
-            for (id, lat, lon) in batch {
-                node_store
-                    .put(id, lat, lon)
-                    .with_context(|| format!("Pipeline: Failed writing node {id}"))?;
-                node_count += 1;
+        // Blocks that arrived before their turn, by sequence number.
+        let mut early: HashMap<u64, NodeBatch> = HashMap::new();
+        let mut next = 0u64;
+        for (seq, batch) in rx {
+            if !ordered {
+                commit(batch)?;
+                continue;
             }
-            if batch_len > 0 {
-                progress.inc(batch_len);
+            if seq != next {
+                early.insert(seq, batch);
+                continue;
             }
+            commit(batch)?;
+            next += 1;
+            while let Some(batch) = early.remove(&next) {
+                commit(batch)?;
+                next += 1;
+            }
+            writer_gate.update(|state| state.committed = next);
         }
 
         progress.finish();
-        Ok((node_store, node_count))
+        Ok((node_store, node_count, early.len()))
     });
 
-    let decode_result = if use_parallel {
+    let decode_result = {
         let header_logged = Arc::clone(&header_logged);
-        let tx = tx.clone();
         let way_store = Arc::clone(&way_store);
-        let way_filter = way_filter.clone();
         let data_blocks = Arc::clone(&data_blocks);
-        reader
-            .par_bridge()
-            .try_for_each(move |blob_result| -> Result<()> {
-                let blob = blob_result?;
-                match blob.decode() {
-                    Ok(BlobDecode::OsmHeader(header)) => {
-                        log_sorted_header(&header, &header_logged);
-                        Ok(())
-                    }
-                    Ok(BlobDecode::OsmData(block)) => {
-                        data_blocks.fetch_add(1, Ordering::Relaxed);
-                        let mut node_batch = Vec::new();
-                        let mut way_batch: Vec<(i64, Vec<i64>)> = Vec::new();
-                        for element in block.elements() {
-                            match element {
-                                Element::Node(node) => {
-                                    node_batch.push((node.id() as u64, node.lat(), node.lon()));
-                                }
-                                Element::DenseNode(node) => {
-                                    node_batch.push((node.id() as u64, node.lat(), node.lon()));
-                                }
-                                Element::Way(way) if way_filter.is_some() => {
-                                    let id = way.id();
-                                    if way_filter.as_ref().unwrap().contains(&id) {
-                                        way_batch.push((id, way.refs().collect()));
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        if !node_batch.is_empty() {
-                            tx.send(node_batch).map_err(|err| {
-                                anyhow!("Pipeline: Failed to send node batch: {err}")
-                            })?;
-                        }
-                        if !way_batch.is_empty() {
-                            let mut ws = way_store.lock().unwrap();
-                            for (id, refs) in way_batch {
-                                ws.insert(id, refs);
-                            }
-                        }
-                        Ok(())
-                    }
-                    Ok(BlobDecode::Unknown(unknown)) => {
-                        tracing::info!("Unknown blob: {}", unknown);
-                        Ok(())
-                    }
-                    Err(error) => Err(error.into()),
+        let gate = Arc::clone(&gate);
+        blobs.try_for_each(move |entry: Result<(usize, NodeBlob)>| -> Result<()> {
+            let result = (|| -> Result<()> {
+                let (seq, blob) = entry?;
+                let seq = seq as u64;
+                if ordered {
+                    gate.wait_turn(seq)?;
                 }
-            })
-    } else {
-        // Sequential processing to preserve node ID order (for sparse mode)
-        reader.try_for_each(|blob_result| -> Result<()> {
-            let blob = blob_result?;
-            match blob.decode() {
-                Ok(BlobDecode::OsmHeader(header)) => {
-                    log_sorted_header(&header, &header_logged);
-                    Ok(())
+                let node_batch = index_blob(
+                    blob,
+                    way_filter.as_deref(),
+                    &way_store,
+                    &data_blocks,
+                    &header_logged,
+                )?;
+                // An ordered writer needs every sequence number, even
+                // for a blob without nodes.
+                if ordered || !node_batch.is_empty() {
+                    tx.send((seq, node_batch))
+                        .map_err(|err| anyhow!("Pipeline: Failed to send node batch: {err}"))?;
                 }
-                Ok(BlobDecode::OsmData(block)) => {
-                    data_blocks.fetch_add(1, Ordering::Relaxed);
-                    let mut node_batch = Vec::new();
-                    for element in block.elements() {
-                        match element {
-                            Element::Node(node) => {
-                                node_batch.push((node.id() as u64, node.lat(), node.lon()));
-                            }
-                            Element::DenseNode(node) => {
-                                node_batch.push((node.id() as u64, node.lat(), node.lon()));
-                            }
-                            Element::Way(way) if way_filter.is_some() => {
-                                let id = way.id();
-                                if way_filter.as_ref().unwrap().contains(&id) {
-                                    let mut ws = way_store.lock().unwrap();
-                                    ws.insert(id, way.refs().collect());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    if !node_batch.is_empty() {
-                        tx.send(node_batch)
-                            .map_err(|err| anyhow!("Pipeline: Failed to send node batch: {err}"))?;
-                    }
-                    Ok(())
-                }
-                Ok(BlobDecode::Unknown(unknown)) => {
-                    tracing::info!("Unknown blob: {}", unknown);
-                    Ok(())
-                }
-                Err(error) => Err(error.into()),
+                Ok(())
+            })();
+            if result.is_err() {
+                // Let waiting workers go so the pass can end.
+                gate.update(|state| state.released = true);
             }
+            result
         })
     };
 
-    drop(tx);
-
     let writer_join = writer.join();
 
-    let (node_store, node_count) = match writer_join {
+    let (node_store, node_count, uncommitted) = match writer_join {
         Ok(Ok(result)) => result,
         Ok(Err(writer_err)) => {
             return if decode_result.is_err() {
@@ -520,6 +590,11 @@ pub(crate) fn pass1_index_nodes(
     };
 
     decode_result?;
+    if uncommitted > 0 {
+        return Err(anyhow!(
+            "Pipeline: {uncommitted} node blocks were left uncommitted by the ordered writer"
+        ));
+    }
 
     let way_store = Arc::try_unwrap(way_store)
         .expect("way_store Arc should have single owner after decode")
@@ -534,6 +609,78 @@ pub(crate) fn pass1_index_nodes(
             None => data_blocks.load(Ordering::Relaxed),
         },
     })
+}
+
+/// Decode one blob for node indexing: returns its nodes in block order and
+/// stores the ways named by `way_filter`.
+///
+/// Node blocks go through the minimal decoder. Everything else (the header,
+/// blocks holding ways that are needed, anything unusual) is decoded by
+/// osmpbf as before.
+fn index_blob(
+    blob: NodeBlob,
+    way_filter: Option<&HashSet<i64>>,
+    way_store: &Mutex<WayStore>,
+    data_blocks: &AtomicU64,
+    header_logged: &Arc<AtomicBool>,
+) -> Result<NodeBatch> {
+    let mut node_batch = NodeBatch::new();
+    if let NodeBlob::Raw(raw) = &blob {
+        if raw.is_data() {
+            node_batch.reserve(NODE_BATCH_CAPACITY);
+            let decoded = raw.decode_nodes(way_filter.is_some(), |id, lat, lon| {
+                node_batch.push((id as u64, lat, lon));
+            });
+            if decoded.is_some() {
+                data_blocks.fetch_add(1, Ordering::Relaxed);
+                return Ok(node_batch);
+            }
+            node_batch.clear();
+        }
+    }
+
+    let blob = blob.into_osmpbf()?;
+    match blob.decode() {
+        Ok(BlobDecode::OsmHeader(header)) => {
+            log_sorted_header(&header, header_logged);
+        }
+        Ok(BlobDecode::OsmData(block)) => {
+            data_blocks.fetch_add(1, Ordering::Relaxed);
+            let mut way_batch: Vec<(i64, Vec<i64>)> = Vec::new();
+            for element in block.elements() {
+                match element {
+                    Element::Node(node) => {
+                        node_batch.push((node.id() as u64, node.lat(), node.lon()));
+                    }
+                    Element::DenseNode(node) => {
+                        node_batch.push((node.id() as u64, node.lat(), node.lon()));
+                    }
+                    Element::Way(way) => {
+                        if let Some(filter) = way_filter {
+                            let id = way.id();
+                            if filter.contains(&id) {
+                                way_batch.push((id, way.refs().collect()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !way_batch.is_empty() {
+                let mut ws = way_store
+                    .lock()
+                    .map_err(|_| anyhow!("Pipeline: way store lock poisoned"))?;
+                for (id, refs) in way_batch {
+                    ws.insert(id, refs);
+                }
+            }
+        }
+        Ok(BlobDecode::Unknown(unknown)) => {
+            tracing::info!("Unknown blob: {}", unknown);
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(node_batch)
 }
 
 /// Element types an extraction pass can emit features from: a type no table
@@ -837,7 +984,10 @@ tables:
         assert!(expected.node_count > 0);
 
         assert_eq!(prescan_node_cache_stats(&path, None).unwrap(), expected);
-        let blobs = BlobReader::from_path(&path).unwrap();
+        // The same blobs handed over as osmpbf blobs take the osmpbf path.
+        let blobs = BlobReader::from_path(&path)
+            .unwrap()
+            .map(|blob| blob.map(NodeBlob::Osmpbf));
         assert_eq!(
             prescan_node_cache_stats_from_blobs(blobs).unwrap(),
             expected
@@ -867,7 +1017,7 @@ tables:
 
     #[test]
     fn prescan_of_no_blobs_is_empty() {
-        let blobs = std::iter::empty::<osmpbf::Result<Blob>>();
+        let blobs = std::iter::empty::<osmpbf::Result<NodeBlob>>();
         let stats = prescan_node_cache_stats_from_blobs(blobs).unwrap();
         assert_eq!(stats, NodeCacheStats::new());
     }
@@ -1166,6 +1316,123 @@ tables:
                 results.push(sorted_rows(&recorded));
             }
             assert_eq!(results[0], results[1], "mixed={mixed}");
+        }
+    }
+
+    /// Sparse-mode indexing decodes in parallel but must hand the store the
+    /// nodes in file order. Far more blocks than the commit window, so workers
+    /// do get held back and blocks do arrive early.
+    #[test]
+    fn ordered_indexing_commits_blocks_in_file_order() {
+        use crate::app::sections::testpbf;
+        let blocks = testpbf::sorted_blocks(6000, 40, 5, 3, false);
+        let file = testpbf::file(true, &blocks);
+        let path = file.path();
+        let index = SectionIndex::build(path).unwrap().unwrap();
+
+        let expected =
+            pass1_index_nodes(path, None, NodeStoreWriter::new_memory(), true, None, None).unwrap();
+        assert_eq!(expected.node_count, 6000);
+        let expected = expected.node_store.finalize().unwrap();
+
+        for sections in [None, Some(&index)] {
+            let sparse = pass1_index_nodes(
+                path,
+                sections,
+                NodeStoreWriter::new_sparse().unwrap(),
+                false,
+                None,
+                Some(6000),
+            )
+            .unwrap();
+            assert_eq!(sparse.node_count, 6000);
+            assert_eq!(sparse.data_blocks, blocks.len() as u64);
+            // An out-of-order commit would have failed the pass; check the
+            // contents all the same.
+            let sparse = sparse.node_store.finalize().unwrap();
+            for id in 0..=6001u64 {
+                assert_eq!(sparse.get(id), expected.get(id), "node {id}");
+            }
+        }
+    }
+
+    /// An input whose node IDs go backwards must fail sparse-mode indexing
+    /// as an input error, exactly as when the pass read it sequentially.
+    #[test]
+    fn ordered_indexing_rejects_descending_node_ids() {
+        use crate::app::sections::testpbf::{self, Elem};
+        // Hundreds of blocks; one block near the end steps back.
+        let mut blocks: Vec<Vec<Elem>> = (0..900i64)
+            .map(|block| (1..=3).map(|i| Elem::Node(block * 3 + i)).collect())
+            .collect();
+        blocks.swap(700, 701);
+        let file = testpbf::file(false, &blocks);
+
+        let Err(error) = pass1_index_nodes(
+            file.path(),
+            None,
+            NodeStoreWriter::new_sparse().unwrap(),
+            false,
+            None,
+            None,
+        ) else {
+            panic!("descending node IDs must fail sparse indexing");
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("out of order for sparse cache"),
+            "{message}"
+        );
+        // The first node of the block that moved forward is the one reported.
+        assert!(message.contains("Failed writing node 2101"), "{message}");
+        assert_eq!(
+            crate::failure::classify(&error),
+            crate::failure::FailureClass::Input
+        );
+
+        // The same file is fine for a store that does not need order.
+        let unordered = pass1_index_nodes(
+            file.path(),
+            None,
+            NodeStoreWriter::new_memory(),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unordered.node_count, 2700);
+    }
+
+    /// A blob that cannot be read ends ordered indexing with that error;
+    /// workers waiting for their turn must not keep the pass alive.
+    #[test]
+    fn ordered_indexing_stops_on_a_damaged_file() {
+        use crate::app::sections::testpbf;
+        let blocks = testpbf::sorted_blocks(3000, 0, 0, 3, false);
+        let bytes = testpbf::bytes(false, &blocks);
+        for cut in [bytes.len() / 3, bytes.len() - 5] {
+            let file = testpbf::file_from_bytes(&bytes[..cut]);
+            for parallel in [false, true] {
+                let store = if parallel {
+                    NodeStoreWriter::new_memory()
+                } else {
+                    NodeStoreWriter::new_sparse().unwrap()
+                };
+                let reference: Option<String> = BlobReader::from_path(file.path())
+                    .unwrap()
+                    .find_map(|blob| blob.err().map(|error| error.to_string()));
+                let result = pass1_index_nodes(file.path(), None, store, parallel, None, None);
+                match (result, reference) {
+                    (Err(error), Some(reference)) => {
+                        assert_eq!(error.to_string(), reference, "cut {cut}")
+                    }
+                    (Ok(_), None) => {}
+                    (result, reference) => panic!(
+                        "cut {cut}: pass {:?}, osmpbf reader {reference:?}",
+                        result.map(|indexed| indexed.node_count)
+                    ),
+                }
+            }
         }
     }
 

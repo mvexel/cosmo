@@ -500,6 +500,7 @@ dependencies = [
  "clap",
  "crossbeam-channel",
  "csv",
+ "flate2",
  "geo",
  "geo-types",
  "geojson",

@@ -89,6 +89,8 @@ struct SparseNodeStoreWriter {
     count: u64,
     last_id: Option<u64>,
     is_sorted: bool,
+    /// Scratch buffer of `put_batch`, kept to avoid reallocating it.
+    batch: Vec<u8>,
 }
 
 struct SparseNodeStoreReader {
@@ -143,6 +145,7 @@ impl NodeStoreWriter {
                 count: 0,
                 last_id: None,
                 is_sorted: true,
+                batch: Vec::new(),
             }),
         })
     }
@@ -218,11 +221,30 @@ impl NodeStoreWriter {
         }
     }
 
+    /// Insert one node. The indexing pass uses [`NodeStoreWriter::put_batch`].
+    #[cfg(test)]
     pub fn put(&mut self, id: u64, lat: f64, lon: f64) -> Result<()> {
         match &mut self.inner {
-            NodeStoreWriterImpl::Sparse(store) => store.put(id, lat, lon),
+            NodeStoreWriterImpl::Sparse(store) => store
+                .put_batch(&[(id, lat, lon)])
+                .map_err(|failed| failed.error),
             NodeStoreWriterImpl::Dense(store) => store.put(id, lat, lon),
             NodeStoreWriterImpl::Memory(store) => store.put(id, lat, lon),
+        }
+    }
+
+    /// Insert a run of `(id, lat, lon)` nodes; equivalent to calling
+    /// [`NodeStoreWriter::put`] for each in order, stopping at the first
+    /// failure, which is reported with the ID of the node that failed.
+    pub fn put_batch(&mut self, nodes: &[(u64, f64, f64)]) -> Result<(), NodePutError> {
+        match &mut self.inner {
+            NodeStoreWriterImpl::Sparse(store) => store.put_batch(nodes),
+            NodeStoreWriterImpl::Dense(store) => {
+                each_put(nodes, |id, lat, lon| store.put(id, lat, lon))
+            }
+            NodeStoreWriterImpl::Memory(store) => {
+                each_put(nodes, |id, lat, lon| store.put(id, lat, lon))
+            }
         }
     }
 
@@ -236,6 +258,24 @@ impl NodeStoreWriter {
         }
     }
 }
+
+/// A failed [`NodeStoreWriter::put_batch`]: the node that could not be
+/// stored and why.
+pub struct NodePutError {
+    pub id: u64,
+    pub error: anyhow::Error,
+}
+
+fn each_put(
+    nodes: &[(u64, f64, f64)],
+    mut put: impl FnMut(u64, f64, f64) -> Result<()>,
+) -> Result<(), NodePutError> {
+    for &(id, lat, lon) in nodes {
+        put(id, lat, lon).map_err(|error| NodePutError { id, error })?;
+    }
+    Ok(())
+}
+
 fn dense_cache_file_size(max_nodes: u64, label: &str) -> Result<u64> {
     max_nodes
         .checked_mul(NODE_SIZE as u64)
@@ -323,22 +363,16 @@ fn unpack_coords(packed: i64) -> (f64, f64) {
     )
 }
 
-fn write_sparse_entry<W: Write>(writer: &mut W, id: u64, packed: i64) -> Result<()> {
-    writer.write_all(&id.to_le_bytes())?;
-    writer.write_all(&packed.to_le_bytes())?;
-    Ok(())
-}
-
 /// Implements methods for writing and finalizing a sparse node store.
 ///
 /// # Methods
 ///
-/// - `put(&mut self, id: u64, lat: f64, lon: f64) -> Result<()>`
-///   Inserts a node with the given `id`, latitude (`lat`), and longitude (`lon`) into the store.
+/// - `put_batch(&mut self, nodes: &[(u64, f64, f64)]) -> Result<(), NodePutError>`
+///   Appends a run of `(id, lat, lon)` nodes to the store.
 ///   The coordinates are packed for storage efficiency.
-///   Maintains a flag to track if the inserted IDs are sorted.
+///   IDs must not decrease; the first node that does fails the call.
 ///   Increments the internal count of stored nodes.
-///   Returns an error if writing the entry fails.
+///   Returns an error if writing the entries fails.
 ///
 /// - `finalize(self) -> Result<NodeStoreReader>`
 ///   Finalizes the writing process and returns a `NodeStoreReader` for reading the stored nodes.
@@ -356,19 +390,42 @@ fn write_sparse_entry<W: Write>(writer: &mut W, id: u64, packed: i64) -> Result<
 ///
 /// The `finalize` method uses `unsafe` code to memory-map the file, which is required for efficient access but must be used with care.
 impl SparseNodeStoreWriter {
-    fn put(&mut self, id: u64, lat: f64, lon: f64) -> Result<()> {
-        let packed = pack_coords(lat, lon);
-        if let Some(last_id) = self.last_id {
-            if id < last_id {
+    /// Append a run of nodes: one ordering check per node, one write for the
+    /// whole run. Stops at the first node whose ID is below its predecessor's.
+    fn put_batch(&mut self, nodes: &[(u64, f64, f64)]) -> Result<(), NodePutError> {
+        let mut entries = std::mem::take(&mut self.batch);
+        entries.clear();
+        entries.reserve(nodes.len() * SPARSE_ENTRY_SIZE);
+        let mut failed = None;
+        for &(id, lat, lon) in nodes {
+            if self.last_id.is_some_and(|last_id| id < last_id) {
                 self.is_sorted = false;
-                return Err(crate::failure::input(anyhow!(
-                    "NodeStore: Node IDs are out of order for sparse cache; run `osmium sort` to sort by type then id"
-                )));
+                failed = Some(NodePutError {
+                    id,
+                    error: crate::failure::input(anyhow!(
+                        "NodeStore: Node IDs are out of order for sparse cache; run `osmium sort` to sort by type then id"
+                    )),
+                });
+                break;
             }
+            self.last_id = Some(id);
+            entries.extend_from_slice(&id.to_le_bytes());
+            entries.extend_from_slice(&pack_coords(lat, lon).to_le_bytes());
         }
-        self.last_id = Some(id);
-        self.count = self.count.saturating_add(1);
-        write_sparse_entry(&mut self.writer, id, packed)
+        let written = (entries.len() / SPARSE_ENTRY_SIZE) as u64;
+        let write = self.writer.write_all(&entries);
+        self.batch = entries;
+        if let Err(error) = write {
+            return Err(NodePutError {
+                id: nodes.first().map_or(0, |node| node.0),
+                error: error.into(),
+            });
+        }
+        self.count = self.count.saturating_add(written);
+        match failed {
+            Some(failed) => Err(failed),
+            None => Ok(()),
+        }
     }
 
     fn finalize(mut self) -> Result<NodeStoreReader> {
@@ -846,6 +903,62 @@ mod tests {
         writer.put(5, 51.5, -0.1).unwrap();
         let err = writer.put(1, 40.7, -74.0).unwrap_err();
         assert!(err.to_string().contains("osmium sort"));
+    }
+
+    #[test]
+    fn put_batch_matches_single_puts_for_every_store() {
+        let nodes: Vec<(u64, f64, f64)> = (0..5000u64)
+            .map(|i| (i * 7 + 1, -80.0 + i as f64 * 0.03, 179.9 - i as f64 * 0.07))
+            .collect();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let writers = || {
+            [
+                NodeStoreWriter::new_sparse().unwrap(),
+                NodeStoreWriter::new_dense_temp_in(temp_dir.path(), 40_000).unwrap(),
+                NodeStoreWriter::new_memory(),
+            ]
+        };
+        for (mut single, mut batched) in writers().into_iter().zip(writers()) {
+            for &(id, lat, lon) in &nodes {
+                single.put(id, lat, lon).unwrap();
+            }
+            // Uneven chunks, including an empty one.
+            assert!(batched.put_batch(&[]).is_ok());
+            for chunk in nodes.chunks(777) {
+                assert!(batched.put_batch(chunk).is_ok());
+            }
+            let single = single.finalize().unwrap();
+            let batched = batched.finalize().unwrap();
+            for id in 0..=35_001u64 {
+                assert_eq!(batched.get(id), single.get(id), "node {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_put_batch_reports_the_first_descending_id() {
+        let mut writer = NodeStoreWriter::new_sparse().unwrap();
+        assert!(writer
+            .put_batch(&[(5, 1.0, 2.0), (5, 1.0, 2.0), (9, 3.0, 4.0)])
+            .is_ok());
+        let Err(failed) =
+            writer.put_batch(&[(9, 0.0, 0.0), (12, 0.0, 0.0), (11, 0.0, 0.0), (3, 0.0, 0.0)])
+        else {
+            panic!("a descending ID must fail");
+        };
+        assert_eq!(failed.id, 11);
+        assert!(failed.error.to_string().contains("osmium sort"));
+        assert_eq!(
+            crate::failure::classify(&failed.error),
+            crate::failure::FailureClass::Input
+        );
+        // Across batches too.
+        let mut writer = NodeStoreWriter::new_sparse().unwrap();
+        assert!(writer.put_batch(&[(10, 0.0, 0.0)]).is_ok());
+        let Err(failed) = writer.put_batch(&[(4, 0.0, 0.0)]) else {
+            panic!("a descending ID must fail");
+        };
+        assert_eq!(failed.id, 4);
     }
 
     #[test]

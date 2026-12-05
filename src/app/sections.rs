@@ -310,6 +310,11 @@ impl SectionIndex {
         Ok(Some(index))
     }
 
+    /// The indexed file.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The file's header block.
     pub(crate) fn header(&self) -> &HeaderBlock {
         &self.header
@@ -381,26 +386,19 @@ impl SectionIndex {
         &'a self,
         ranges: &[Range<usize>],
     ) -> impl ParallelIterator<Item = Result<(usize, Blob)>> + 'a {
-        let chunks: Vec<Range<usize>> = ranges
-            .iter()
-            .flat_map(|range| {
-                range
-                    .clone()
-                    .step_by(PAR_CHUNK_BLOCKS)
-                    .map(move |start| start..(start + PAR_CHUNK_BLOCKS).min(range.end))
+        par_chunks(ranges)
+            .into_par_iter()
+            .flat_map_iter(move |chunk| {
+                let first = chunk.start;
+                match self.blobs(chunk) {
+                    Ok(blobs) => Either::Left(
+                        blobs
+                            .enumerate()
+                            .map(move |(i, blob)| Ok((first + i, blob?))),
+                    ),
+                    Err(error) => Either::Right(std::iter::once(Err(error))),
+                }
             })
-            .collect();
-        chunks.into_par_iter().flat_map_iter(move |chunk| {
-            let first = chunk.start;
-            match self.blobs(chunk) {
-                Ok(blobs) => Either::Left(
-                    blobs
-                        .enumerate()
-                        .map(move |(i, blob)| Ok((first + i, blob?))),
-                ),
-                Err(error) => Either::Right(std::iter::once(Err(error))),
-            }
-        })
     }
 
     fn check(&self, blocks: &Range<usize>) -> Result<()> {
@@ -429,6 +427,20 @@ fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
         }
     }
     merged
+}
+
+/// Split block ranges into the runs of consecutive blocks that one parallel
+/// task reads through its own file handle.
+pub(crate) fn par_chunks(ranges: &[Range<usize>]) -> Vec<Range<usize>> {
+    ranges
+        .iter()
+        .flat_map(|range| {
+            range
+                .clone()
+                .step_by(PAR_CHUNK_BLOCKS)
+                .map(move |start| start..(start + PAR_CHUNK_BLOCKS).min(range.end))
+        })
+        .collect()
 }
 
 /// Iterator over the blobs of a block range; `Send`, so usable with
@@ -494,7 +506,7 @@ pub(crate) mod testpbf {
         Relation(i64, Vec<i64>),
     }
 
-    fn varint(out: &mut Vec<u8>, mut value: u64) {
+    pub(crate) fn varint(out: &mut Vec<u8>, mut value: u64) {
         while value >= 0x80 {
             out.push((value as u8 & 0x7f) | 0x80);
             value >>= 7;
@@ -502,22 +514,22 @@ pub(crate) mod testpbf {
         out.push(value as u8);
     }
 
-    fn zigzag(value: i64) -> u64 {
+    pub(crate) fn zigzag(value: i64) -> u64 {
         ((value << 1) ^ (value >> 63)) as u64
     }
 
-    fn field_varint(out: &mut Vec<u8>, field: u32, value: u64) {
+    pub(crate) fn field_varint(out: &mut Vec<u8>, field: u32, value: u64) {
         varint(out, u64::from(field << 3));
         varint(out, value);
     }
 
-    fn field_bytes(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+    pub(crate) fn field_bytes(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
         varint(out, u64::from(field << 3 | 2));
         varint(out, bytes.len() as u64);
         out.extend_from_slice(bytes);
     }
 
-    fn packed(values: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    pub(crate) fn packed(values: impl IntoIterator<Item = u64>) -> Vec<u8> {
         let mut out = Vec::new();
         for value in values {
             varint(&mut out, value);
@@ -525,7 +537,7 @@ pub(crate) mod testpbf {
         out
     }
 
-    fn deltas(values: &[i64]) -> Vec<u8> {
+    pub(crate) fn deltas(values: &[i64]) -> Vec<u8> {
         let mut previous = 0i64;
         packed(values.iter().map(|&value| {
             let delta = value - previous;
@@ -601,16 +613,22 @@ pub(crate) mod testpbf {
     fn write_blob(out: &mut Vec<u8>, blob_type: &str, payload: &[u8]) {
         let mut blob = Vec::new();
         field_bytes(&mut blob, 1, payload); // raw
+        write_blob_message(out, blob_type, &blob);
+    }
+
+    /// Append one blob frame whose `Blob` message is given already
+    /// serialised, so tests can choose its fields (compression, sizes).
+    pub(crate) fn write_blob_message(out: &mut Vec<u8>, blob_type: &str, blob: &[u8]) {
         let mut header = Vec::new();
         field_bytes(&mut header, 1, blob_type.as_bytes());
         field_varint(&mut header, 3, blob.len() as u64);
         out.extend_from_slice(&(header.len() as u32).to_be_bytes());
         out.extend_from_slice(&header);
-        out.extend_from_slice(&blob);
+        out.extend_from_slice(blob);
     }
 
-    /// Serialise a PBF: one header blob, then one data blob per `blocks` entry.
-    pub(crate) fn bytes(declare_sorted: bool, blocks: &[Vec<Elem>]) -> Vec<u8> {
+    /// The header blob every test file starts with.
+    pub(crate) fn header_blob(declare_sorted: bool) -> Vec<u8> {
         let mut header = Vec::new();
         field_bytes(&mut header, 4, b"OsmSchema-V0.6");
         if declare_sorted {
@@ -618,6 +636,12 @@ pub(crate) mod testpbf {
         }
         let mut out = Vec::new();
         write_blob(&mut out, "OSMHeader", &header);
+        out
+    }
+
+    /// Serialise a PBF: one header blob, then one data blob per `blocks` entry.
+    pub(crate) fn bytes(declare_sorted: bool, blocks: &[Vec<Elem>]) -> Vec<u8> {
+        let mut out = header_blob(declare_sorted);
         for block in blocks {
             write_blob(&mut out, "OSMData", &primitive_block(block));
         }
