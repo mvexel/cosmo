@@ -261,8 +261,13 @@ Terminal record of an unsuccessful run.
 - `code`: which stage reported the failure (table below).
 - `class`: why it failed, for retry decisions.
 - `retryable`: `true` exactly when `class` is `environment`. It says the cause
-  is a condition of the machine, not that an unchanged retry will succeed: see
-  `node_cache_unusable` and `out_of_memory`.
+  is a condition of the machine, not that an unchanged retry will succeed.
+  **Codes that must not be retried unchanged**, although `retryable` is
+  `true`: `node_cache_unusable` (rebuild or drop the cache file first) and
+  `out_of_memory` (raise the memory limit, lower `--jobs`, or change the node
+  cache mode first). This list is complete for schema version 1; a code added
+  to it later is announced in the changelog. Key retry policy for these on
+  `code`, not on `retryable`.
 - `message`: human-readable. Not an API; may contain local paths. Do not relay
   it to end users of a hosted service.
 - `diagnostics`: present only when the filter configuration is invalid; see
@@ -422,7 +427,9 @@ and missing manifests to its own job errors.
 Known limitation: Cosmo routes its own output through the event stream, but does
 not audit third-party libraries. A dependency that writes directly to stderr
 would produce a non-JSON line. Consumers should skip lines that do not parse
-rather than fail the job on them.
+rather than fail the job on them. One case is known and deliberate: an
+`out_of_memory` abort is always preceded by the Rust runtime's plain-text line
+`memory allocation of N bytes failed` (see [Out of memory](#out-of-memory)).
 
 ## Manifest
 
