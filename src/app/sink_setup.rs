@@ -3,11 +3,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use crate::config::{CompiledConfig, CompiledTable};
+use crate::config::{ColumnSource, CompiledConfig, CompiledTable};
 use crate::failure;
+use crate::metadata::MetadataField;
 use crate::sinks::{
-    ColumnSpec, CsvWktSink, DataSink, GeoJsonSink, GeoJsonlSink, GeoParquetSink, GeoParquetVersion,
-    MapRouletteSink, OutputFormat, ParquetCompression,
+    Cardinality, ColumnSpec, CsvWktSink, DataSink, GeoJsonSink, GeoJsonlSink, GeoParquetSink,
+    GeoParquetVersion, MapRouletteSink, OutputFormat, ParquetCompression,
 };
 
 use super::reporting::output_format_label;
@@ -182,6 +183,7 @@ fn collect_columns_for_table(table: &CompiledTable) -> Result<Vec<ColumnSpec>> {
         .map(|col| ColumnSpec {
             name: col.name.clone(),
             col_type: col.col_type,
+            cardinality: source_cardinality(&col.source),
         })
         .collect();
 
@@ -189,9 +191,72 @@ fn collect_columns_for_table(table: &CompiledTable) -> Result<Vec<ColumnSpec>> {
     Ok(columns)
 }
 
+/// How often the values of a column with this source repeat, as far as the
+/// source alone says. Only what is distinct by construction counts: an
+/// element ID, the metadata object that contains it, a way's node list.
+/// Timestamps, changesets and free text such as names repeat more or less,
+/// depending on the input, and are left to the sink.
+fn source_cardinality(source: &ColumnSource) -> Cardinality {
+    match source {
+        ColumnSource::Meta(field) if field.parse() == Ok(MetadataField::Id) => {
+            Cardinality::Distinct
+        }
+        ColumnSource::AllMeta | ColumnSource::Refs => Cardinality::Distinct,
+        ColumnSource::Meta(_)
+        | ColumnSource::Tag(_)
+        | ColumnSource::AllTags
+        | ColumnSource::Mapping(_)
+        | ColumnSource::ConstString(_)
+        | ColumnSource::ConstInteger(_)
+        | ColumnSource::ConstFloat(_)
+        | ColumnSource::ConstJson(_)
+        | ColumnSource::Cel(_) => Cardinality::Repeating,
+    }
+}
+
 pub fn needs_node_store_compiled(config: &CompiledConfig) -> bool {
     config
         .tables
         .values()
         .any(|table| table.geometry.processes_ways() || table.geometry.relation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_sources_distinct_by_construction_are_distinct() {
+        let meta = |field: &str| ColumnSource::Meta(field.to_string());
+        for source in [meta("id"), ColumnSource::AllMeta, ColumnSource::Refs] {
+            assert_eq!(
+                source_cardinality(&source),
+                Cardinality::Distinct,
+                "{source:?}"
+            );
+        }
+        for source in [
+            meta("version"),
+            meta("timestamp"),
+            meta("changeset"),
+            meta("uid"),
+            meta("user"),
+            meta("type"),
+            meta("no such field"),
+            ColumnSource::Tag("name".to_string()),
+            ColumnSource::Tag("highway".to_string()),
+            ColumnSource::AllTags,
+            ColumnSource::Mapping("class".to_string()),
+            ColumnSource::ConstString("x".to_string()),
+            ColumnSource::ConstInteger(1),
+            ColumnSource::ConstFloat(1.0),
+            ColumnSource::ConstJson(serde_json::json!({})),
+        ] {
+            assert_eq!(
+                source_cardinality(&source),
+                Cardinality::Repeating,
+                "{source:?}"
+            );
+        }
+    }
 }

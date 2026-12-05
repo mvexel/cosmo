@@ -267,7 +267,11 @@ Terminal record of a successful `convert`; nothing is emitted after it.
   too: with the default, the output bytes of a table with more than 131,072
   rows differ from that version's, while its rows, their order and their
   values are identical. `--parquet-row-group-rows 1048576` restores the
-  earlier layout.
+  earlier layout. It does not restore that version's bytes: in the version
+  that added this field the column encodings changed as well (the geometry
+  and ID columns are stored without a dictionary), so every GeoParquet file
+  differs in its bytes from earlier versions' for any row group size, with
+  identical rows.
 
 ```json
 {"event":"completed","schema_version":1,"cosmo_version":"0.3.0","format":"geoparquet","elapsed_seconds":12.8,"artifacts":[{"table":"roads","path":"out/roads.parquet","features":39850,"bytes":4521984}],"missing_node_refs":0,"ways_with_missing_nodes":0,"missing_nodes":"drop","ways_dropped_missing_nodes":0,"parquet_compression":"none","parquet_row_group_rows":131072,"resources":{"peak_rss_bytes":63438848,"peak_rss_anon_bytes":41943040,"peak_rss_file_bytes":20971520,"peak_rss_shmem_bytes":0}}

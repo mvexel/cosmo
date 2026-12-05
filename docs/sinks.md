@@ -94,6 +94,20 @@ calls `ArrowWriter::write` would make, so the file is byte for byte what a
 single `ArrowWriter` produces, whatever the number of threads (see
 `row_groups_encoded_side_by_side_match_a_serial_arrow_writer`).
 
+Column encodings are part of the writer properties (`writer_properties`) and
+depend only on the columns of the table, so they are the same for every row
+group and every thread. The geometry column and the columns declared
+`Cardinality::Distinct` in their `ColumnSpec` are written plain, without a
+dictionary; every other column keeps the Parquet writer's default, a
+dictionary per column chunk that falls back to plain values when its page
+reaches 1 MiB. `Cardinality` is derived from the column's source in
+`source_cardinality` (`src/app/sink_setup.rs`): `Distinct` is only for what
+is different in every row by construction (`meta:id`, `meta`, `refs`). A new
+column source belongs there only if that holds for every input; when in
+doubt leave it `Repeating`, which costs a distinct column a few percent and
+costs a repeating column nothing. Do not decide by looking at the data: the
+bytes of a file must follow from its rows and the configuration.
+
 Bounds, in `src/sinks/geoparquet.rs`:
 
 - at most `--jobs / 2` row groups of a file are not yet in the file, never more than 4
