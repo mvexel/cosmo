@@ -151,24 +151,6 @@ impl SinkSender {
     }
 }
 
-impl SinkSender {
-    /// Encode a block's rows and queue them to be written on arrival, outside
-    /// the ordered sequence. Only for a pass that does not number its blocks;
-    /// not to be mixed with [`SinkSender::commit_block`] in one pass.
-    pub(crate) fn send_block(&self, rows: Vec<(String, FeatureRow)>) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let tables = encode_block(rows, &self.encoders)?;
-        self.tx
-            .send((UNORDERED, BlockBatch { tables, bytes: 0 }))
-            .map_err(|err| anyhow!("Pipeline: Failed to send feature batch: {err}"))
-    }
-}
-
-/// Sequence number of a block written in arrival order.
-const UNORDERED: u64 = u64::MAX;
-
 /// The writer thread of one extraction pass.
 pub(crate) struct SinkWriter {
     sender: SinkSender,
@@ -234,10 +216,6 @@ impl SinkWriter {
             let mut held: BTreeMap<u64, BlockBatch> = BTreeMap::new();
             let mut next = 0u64;
             for (seq, batch) in rx {
-                if seq == UNORDERED {
-                    write(batch)?;
-                    continue;
-                }
                 held.insert(seq, batch);
                 while let Some(batch) = held.remove(&next) {
                     let bytes = batch.bytes;

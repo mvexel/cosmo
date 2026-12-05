@@ -46,7 +46,7 @@ use crate::utils::{CounterKind, ProgressCounter};
 
 use super::cli::{ConvertArgs, SelectiveMode};
 use super::nodeblock::{par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable};
-use super::passes::{needs_way_store, BlockSkipper};
+use super::passes::{for_each_blob_in_order, needs_way_store, BlockSkipper};
 use super::sections::{par_chunks, SectionIndex};
 use super::sink_setup::SinkMap;
 use super::sink_writer::{SinkSender, SinkWriter};
@@ -367,7 +367,14 @@ fn run(
             way_store: Arc::new(way_store),
             metadata_availability: metadata_availability.cloned(),
         };
-        extract(index, &blocks, &processor, output)?;
+        // The node read numbered its blocks when it emitted their features;
+        // extraction continues from there.
+        let first_seq = if has_node_tables {
+            nodes.len() as u64
+        } else {
+            0
+        };
+        extract(index, &blocks, &processor, output, first_seq)?;
         super::passes::log_extraction_summaries(&processor)
     })();
     let counts = writer.finish(work.is_err())?;
@@ -566,6 +573,10 @@ fn scan_ways(
 /// B: one read of the node section. Stores the coordinates of the nodes
 /// `coords` has a slot for and, when `node_tables` is given, sends the node
 /// features of every block outside `shared_blocks` to the sinks.
+///
+/// Output order: with `node_tables` the read commits every block of the node
+/// section, numbered from 0 in section order, and must then run exactly once.
+/// Without it the read commits nothing (and may skip blocks or run twice).
 struct NodeRead<'a> {
     index: &'a SectionIndex,
     coords: &'a SubsetNodeStore,
@@ -584,6 +595,7 @@ struct NodeRead<'a> {
 const HEARTBEAT_SKIPPED_BLOCKS: u64 = 256;
 
 type BlockRuns = Vec<(usize, NodeIdRun)>;
+type Rows = Vec<(String, crate::sinks::FeatureRow)>;
 
 impl NodeRead<'_> {
     /// Read the node section and return its node ID statistics.
@@ -612,11 +624,37 @@ impl NodeRead<'_> {
                 .into_par_iter()
                 .map(|chunk| self.read_chunk(chunk, nodes.end))
                 .try_reduce(Vec::new, merge)?
+        } else if self.node_tables.is_some() {
+            // Node features are emitted: blocks are taken and committed in
+            // section order, so that they are written in that order.
+            let runs = Mutex::new(Vec::new());
+            for_each_blob_in_order(
+                self.index,
+                std::slice::from_ref(&nodes),
+                0,
+                |seq, blob| -> Result<()> {
+                    let block_index = nodes.start + seq as usize;
+                    let mut run = NodeIdRun::new();
+                    self.output.commit_block(seq, || {
+                        let (block_run, rows) = self.read_block(block_index, blob?)?;
+                        run = block_run;
+                        Ok(rows)
+                    })?;
+                    if run.count > 0 {
+                        runs.lock()
+                            .map_err(|e| anyhow!("Needed-nodes read: lock poisoned: {e}"))?
+                            .push((block_index, run));
+                    }
+                    Ok(())
+                },
+            )?;
+            runs.into_inner()
+                .map_err(|e| anyhow!("Needed-nodes read: lock poisoned: {e}"))?
         } else {
             par_node_blobs(self.index, std::slice::from_ref(&nodes))
                 .try_fold(Vec::new, |mut runs, entry| -> Result<BlockRuns> {
                     let (block_index, blob) = entry?;
-                    let run = self.read_block(block_index, blob)?;
+                    let run = self.read_without_features(block_index, blob)?;
                     if run.count > 0 {
                         runs.push((block_index, run));
                     }
@@ -653,7 +691,7 @@ impl NodeRead<'_> {
                 None if bound_only => None,
                 None => {
                     let run = match blob.take() {
-                        Some(blob) => self.read_block(block_index, blob)?,
+                        Some(blob) => self.read_without_features(block_index, blob)?,
                         None => NodeIdRun::new(),
                     };
                     decoded = Some(run);
@@ -702,7 +740,7 @@ impl NodeRead<'_> {
             }
         };
         if needed {
-            return self.read_block(block_index, blob);
+            return self.read_without_features(block_index, blob);
         }
         let skipped = self.skipped_blocks.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped % HEARTBEAT_SKIPPED_BLOCKS == 0 {
@@ -713,9 +751,20 @@ impl NodeRead<'_> {
         Ok(run)
     }
 
-    /// Decode one block: keep the coordinates of its needed nodes, emit its
-    /// node features if they are wanted, and return its ID statistics.
-    fn read_block(&self, block_index: usize, blob: NodeBlob) -> Result<NodeIdRun> {
+    /// [`Self::read_block`] for a read that emits no node features.
+    fn read_without_features(&self, block_index: usize, blob: NodeBlob) -> Result<NodeIdRun> {
+        let (run, rows) = self.read_block(block_index, blob)?;
+        debug_assert!(
+            rows.is_empty(),
+            "a node read without node tables has no rows"
+        );
+        Ok(run)
+    }
+
+    /// Decode one block: keep the coordinates of its needed nodes and return
+    /// its ID statistics and, if node features are wanted, their rows.
+    fn read_block(&self, block_index: usize, blob: NodeBlob) -> Result<(NodeIdRun, Rows)> {
+        let mut rows = Rows::new();
         let coords = self.coords;
         let emit_nodes = self
             .node_tables
@@ -742,13 +791,12 @@ impl NodeRead<'_> {
                 {
                     Some((_, block)) => {
                         if let Some(block) = block {
-                            let rows = process_block_nodes_only_collect(
+                            rows = process_block_nodes_only_collect(
                                 block,
                                 config,
                                 runtime,
                                 self.metadata_availability,
                             )?;
-                            self.output.send_block(rows)?;
                         }
                         true
                     }
@@ -761,7 +809,7 @@ impl NodeRead<'_> {
             // Whatever the raw decoder produced before giving up is void.
             nodes = BlockNodes::new(coords.ids());
             let DecodedBlob::Block(block) = blob.decode(None)? else {
-                return Ok(nodes.run);
+                return Ok((nodes.run, rows));
             };
             for group in block.groups() {
                 for node in group.nodes() {
@@ -772,13 +820,12 @@ impl NodeRead<'_> {
                 }
             }
             if let Some((config, runtime)) = emit_nodes {
-                let rows = process_block_nodes_only_collect(
+                rows = process_block_nodes_only_collect(
                     block,
                     config,
                     runtime,
                     self.metadata_availability,
                 )?;
-                self.output.send_block(rows)?;
             }
         }
 
@@ -790,7 +837,7 @@ impl NodeRead<'_> {
             self.progress.inc(kept);
             self.kept.fetch_add(kept, Ordering::Relaxed);
         }
-        Ok(nodes.run)
+        Ok((nodes.run, rows))
     }
 }
 
@@ -818,12 +865,14 @@ fn cache_would_accept(cache: &ResolvedNodeCacheMode, stats: &NodeCacheStats) -> 
     }
 }
 
-/// C: ordinary extraction over `blocks` only.
+/// C: ordinary extraction over `blocks` only, committed in block order from
+/// sequence number `first_seq`.
 fn extract(
     index: &SectionIndex,
     blocks: &BTreeSet<usize>,
     processor: &StandardProcessor,
     output: &SinkSender,
+    first_seq: u64,
 ) -> Result<()> {
     let progress = ProgressCounter::new(
         "Needed nodes: blocks",
@@ -836,23 +885,24 @@ fn extract(
         processor.metadata_availability.as_deref(),
         PrefilterScope::Extraction,
     );
-    par_node_blobs(index, &contiguous_runs(blocks)).try_for_each(|entry| -> Result<()> {
-        let (_, blob) = entry?;
-        let block = match skipper.decode(blob)? {
-            DecodedBlob::Block(block) => Some(block),
-            // What the processor would have returned for it: no rows.
-            DecodedBlob::Skipped => None,
-            _ => return Err(anyhow!("Needed-nodes extraction: expected an OSMData blob")),
-        };
-        progress.inc(1);
-        #[cfg(debug_assertions)]
-        crate::events::debug_panic_trigger();
-        #[cfg(debug_assertions)]
-        crate::oom::debug_trigger();
-        match block {
-            Some(block) => output.send_block(processor.process_block(block)?),
-            None => Ok(()),
-        }
+    for_each_blob_in_order(index, &contiguous_runs(blocks), first_seq, |seq, blob| {
+        output.commit_block(seq, || {
+            let block = match skipper.decode(blob?)? {
+                DecodedBlob::Block(block) => Some(block),
+                // What the processor would have returned for it: no rows.
+                DecodedBlob::Skipped => None,
+                _ => return Err(anyhow!("Needed-nodes extraction: expected an OSMData blob")),
+            };
+            progress.inc(1);
+            #[cfg(debug_assertions)]
+            crate::events::debug_panic_trigger();
+            #[cfg(debug_assertions)]
+            crate::oom::debug_trigger();
+            match block {
+                Some(block) => processor.process_block(block),
+                None => Ok(Vec::new()),
+            }
+        })
     })?;
     progress.finish();
     Ok(())
