@@ -19,10 +19,15 @@ use crate::mapping::evaluate_mapping;
 use crate::metadata::{
     build_metadata_from_dense_info, build_metadata_from_info, extract_meta_value,
     format_timestamp_millis, ElementType, MetadataAvailability, MetadataFields,
+    MetadataObservations,
 };
 use crate::sinks::{ColumnType, ColumnValue, FeatureRow};
 use crate::storage::NodeStoreReader;
 use crate::utils::build_tag_map;
+
+mod prefilter;
+
+pub use prefilter::{BlockPrefilter, PrefilterScope};
 
 /// In-memory store mapping way ID → node ref IDs, used for relation assembly.
 pub type WayStore = HashMap<i64, Vec<i64>>;
@@ -319,6 +324,81 @@ fn get_or_insert_observed_metadata<'a>(
     metadata.as_ref().expect("metadata was just inserted")
 }
 
+/// Which element types a pass evaluates table filters against.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ObservedElements {
+    pub nodes: bool,
+    pub ways: bool,
+    pub relations: bool,
+}
+
+/// Keep `MetadataAvailability` as it would be had a block the prefilter
+/// ruled out been processed.
+///
+/// A table whose filter uses metadata builds (and records) the metadata of
+/// every element it is evaluated against, matching or not, so skipping a
+/// block would lose those observations and with them the "user names
+/// stripped" style warnings. This records exactly the same elements without
+/// evaluating any filter. Once every kind of metadata has been seen the
+/// warnings are decided and the block is not iterated at all.
+pub(crate) fn observe_skipped_block(
+    block: &PrimitiveBlock,
+    config: &CompiledConfig,
+    metadata_availability: Option<&MetadataAvailability>,
+    scope: ObservedElements,
+) {
+    let Some(availability) = metadata_availability else {
+        return;
+    };
+    if availability.is_saturated() {
+        return;
+    }
+    let metadata_tables = || {
+        config
+            .tables
+            .values()
+            .filter(|table| table.filter.uses_metadata())
+    };
+    let nodes = scope.nodes && metadata_tables().any(|table| table.geometry.node);
+    let ways = scope.ways && metadata_tables().any(|table| table.geometry.processes_ways());
+    let relations = scope.relations && metadata_tables().any(|table| table.geometry.relation);
+    if !nodes && !ways && !relations {
+        return;
+    }
+
+    // Counted locally and added once: the shared counters are contended.
+    let mut observations = MetadataObservations::default();
+    for element in block.elements() {
+        match element {
+            Element::Node(node) if nodes => {
+                let metadata = build_metadata_from_info(node.id(), ElementType::Node, &node.info());
+                observations.observe(Some(&metadata));
+            }
+            Element::DenseNode(node) if nodes => {
+                let metadata = node
+                    .info()
+                    .map(|info| build_metadata_from_dense_info(node.id(), info));
+                observations.observe(metadata.as_ref());
+            }
+            Element::Way(way) if ways => {
+                let metadata = build_metadata_from_info(way.id(), ElementType::Way, &way.info());
+                observations.observe(Some(&metadata));
+            }
+            // Only area relations reach the table filters.
+            Element::Relation(rel)
+                if relations
+                    && crate::multipolygon::is_area_relation(&build_tag_map(rel.tags())) =>
+            {
+                let metadata =
+                    build_metadata_from_info(rel.id(), ElementType::Relation, &rel.info());
+                observations.observe(Some(&metadata));
+            }
+            _ => {}
+        }
+    }
+    availability.record_all(&observations);
+}
+
 pub fn build_way_geometry(
     geometry_cfg: &crate::config::GeometryConfig,
     mut line_string: LineString<f64>,
@@ -404,6 +484,23 @@ pub fn process_block_collect(
     metadata_availability: Option<&MetadataAvailability>,
     relation_failures: &Mutex<BTreeMap<&'static str, u64>>,
 ) -> Result<Vec<(String, FeatureRow)>> {
+    if config
+        .block_prefilter
+        .rules_out(&block, PrefilterScope::Extraction)
+    {
+        observe_skipped_block(
+            &block,
+            config,
+            metadata_availability,
+            ObservedElements {
+                nodes: true,
+                ways: true,
+                relations: true,
+            },
+        );
+        return Ok(Vec::new());
+    }
+
     let mut rows = Vec::new();
 
     for element in block.elements() {
@@ -670,6 +767,23 @@ pub fn process_block_nodes_only_collect(
     runtime: &RuntimeConfig,
     metadata_availability: Option<&MetadataAvailability>,
 ) -> Result<Vec<(String, FeatureRow)>> {
+    if config
+        .block_prefilter
+        .rules_out(&block, PrefilterScope::Extraction)
+    {
+        observe_skipped_block(
+            &block,
+            config,
+            metadata_availability,
+            ObservedElements {
+                nodes: true,
+                ways: false,
+                relations: false,
+            },
+        );
+        return Ok(Vec::new());
+    }
+
     let mut rows = Vec::new();
 
     for element in block.elements() {
@@ -934,6 +1048,7 @@ mod tests {
         let config = CompiledConfig {
             tables,
             mappings: HashMap::new(),
+            block_prefilter: BlockPrefilter::default(),
         };
         let row = build_feature_row(
             Geometry::Point(Point::new(0.0, 0.0)),
@@ -980,6 +1095,7 @@ mod tests {
         let config = CompiledConfig {
             tables,
             mappings: HashMap::new(),
+            block_prefilter: BlockPrefilter::default(),
         };
         let row = build_feature_row(
             Geometry::Point(Point::new(0.0, 0.0)),
@@ -1052,6 +1168,7 @@ mod tests {
         let config = CompiledConfig {
             tables,
             mappings: HashMap::new(),
+            block_prefilter: BlockPrefilter::default(),
         };
         let row = build_feature_row(
             Geometry::Point(Point::new(0.0, 0.0)),
@@ -1090,6 +1207,7 @@ mod tests {
         let config = CompiledConfig {
             tables,
             mappings: HashMap::new(),
+            block_prefilter: BlockPrefilter::default(),
         };
         let row = build_feature_row(
             Geometry::Point(Point::new(0.0, 0.0)),
@@ -1128,6 +1246,7 @@ mod tests {
         let config = CompiledConfig {
             tables,
             mappings: HashMap::new(),
+            block_prefilter: BlockPrefilter::default(),
         };
         let row = build_feature_row(
             Geometry::Point(Point::new(0.0, 0.0)),
@@ -1165,6 +1284,7 @@ mod tests {
         let config = CompiledConfig {
             tables,
             mappings: HashMap::new(),
+            block_prefilter: BlockPrefilter::default(),
         };
         let row = build_feature_row(
             Geometry::Point(Point::new(0.0, 0.0)),

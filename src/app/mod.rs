@@ -2,6 +2,8 @@ mod cache;
 mod cli;
 mod node_cache_file;
 mod passes;
+#[cfg(test)]
+mod prefilter_tests;
 mod reporting;
 mod runner;
 mod sections;

@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex};
 use crate::app::cache::{NodeCacheStats, NodeIdRun, NodeSample};
 use crate::config::{CompiledConfig, RuntimeConfig};
 use crate::metadata::MetadataAvailability;
-use crate::pipeline::{BlockProcessor, NodesOnlyProcessor, StandardProcessor, WayStore};
+use crate::pipeline::{
+    observe_skipped_block, BlockProcessor, NodesOnlyProcessor, ObservedElements, PrefilterScope,
+    StandardProcessor, WayStore,
+};
 use crate::sinks::FeatureRow;
 use crate::storage::{NodeStoreReader, NodeStoreWriter};
 use crate::utils::{CounterKind, ProgressCounter};
@@ -251,6 +254,23 @@ pub(crate) fn pass0_scan_relations(
             let blob = blob_result?;
             match blob.decode() {
                 Ok(BlobDecode::OsmData(block)) => {
+                    // No relation-enabled table can select anything here.
+                    if config
+                        .block_prefilter
+                        .rules_out(&block, PrefilterScope::RelationScan)
+                    {
+                        observe_skipped_block(
+                            &block,
+                            config,
+                            metadata_availability,
+                            ObservedElements {
+                                nodes: false,
+                                ways: false,
+                                relations: true,
+                            },
+                        );
+                        return Ok(());
+                    }
                     let mut local_ids: Vec<i64> = Vec::new();
                     for element in block.elements() {
                         if let Element::Relation(rel) = element {
@@ -705,6 +725,7 @@ pub(crate) fn pass2_process(
         sinks,
         "Pass 2/2: blocks",
     )?;
+    processor.config.block_prefilter.log_extraction_stats();
     let failures = processor
         .relation_failures
         .lock()
@@ -729,7 +750,7 @@ pub(crate) fn pass_nodes_only(
         Kinds::NONE
     };
     let processor = Arc::new(NodesOnlyProcessor {
-        config,
+        config: Arc::clone(&config),
         runtime,
         metadata_availability,
     });
@@ -741,7 +762,9 @@ pub(crate) fn pass_nodes_only(
         sections: sections.as_ref(),
         data_blocks: None,
     };
-    run_pass(input, kinds, processor, sinks, "Single pass: blocks")
+    let counts = run_pass(input, kinds, processor, sinks, "Single pass: blocks")?;
+    config.block_prefilter.log_extraction_stats();
+    Ok(counts)
 }
 
 #[cfg(test)]

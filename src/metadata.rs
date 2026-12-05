@@ -104,27 +104,71 @@ pub struct MetadataAvailabilitySnapshot {
     pub with_nonzero_uid: u64,
 }
 
-impl MetadataAvailability {
-    pub fn record(&self, metadata: Option<&MetadataFields>) {
-        self.inspected.fetch_add(1, Ordering::Relaxed);
+/// Observations gathered locally (for instance over one block) before being
+/// added to a shared [`MetadataAvailability`] in one step.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataObservations {
+    inspected: u64,
+    with_timestamp: u64,
+    with_user_name: u64,
+    with_nonzero_uid: u64,
+}
+
+impl MetadataObservations {
+    pub fn observe(&mut self, metadata: Option<&MetadataFields>) {
+        self.inspected += 1;
 
         let Some(metadata) = metadata else {
             return;
         };
 
         if metadata.timestamp_millis.is_some() {
-            self.with_timestamp.fetch_add(1, Ordering::Relaxed);
+            self.with_timestamp += 1;
         }
         if metadata
             .user
             .as_deref()
             .is_some_and(|user| !user.is_empty())
         {
-            self.with_user_name.fetch_add(1, Ordering::Relaxed);
+            self.with_user_name += 1;
         }
         if metadata.uid.is_some_and(|uid| uid != 0) {
-            self.with_nonzero_uid.fetch_add(1, Ordering::Relaxed);
+            self.with_nonzero_uid += 1;
         }
+    }
+}
+
+impl MetadataAvailability {
+    pub fn record(&self, metadata: Option<&MetadataFields>) {
+        let mut observations = MetadataObservations::default();
+        observations.observe(metadata);
+        self.record_all(&observations);
+    }
+
+    /// Add observations made elsewhere; equivalent to one `record` call per
+    /// observed element.
+    pub fn record_all(&self, observations: &MetadataObservations) {
+        for (counter, count) in [
+            (&self.inspected, observations.inspected),
+            (&self.with_timestamp, observations.with_timestamp),
+            (&self.with_user_name, observations.with_user_name),
+            (&self.with_nonzero_uid, observations.with_nonzero_uid),
+        ] {
+            if count > 0 {
+                counter.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// True once every kind of metadata has been observed at least once.
+    /// The counters only grow and only "zero or not" is ever reported, so
+    /// from then on further observations cannot change any outcome.
+    pub fn is_saturated(&self) -> bool {
+        let snapshot = self.snapshot();
+        snapshot.inspected > 0
+            && snapshot.with_timestamp > 0
+            && snapshot.with_user_name > 0
+            && snapshot.with_nonzero_uid > 0
     }
 
     pub fn snapshot(&self) -> MetadataAvailabilitySnapshot {
@@ -300,6 +344,40 @@ mod tests {
 
         assert!(stats.snapshot().has_stripped_user_names());
         assert!(!stats.snapshot().has_stripped_user_ids());
+    }
+
+    #[test]
+    fn batched_observations_equal_individual_records() {
+        let mut stripped = metadata();
+        stripped.user = Some(String::new());
+        stripped.uid = Some(0);
+        let mut bare = metadata();
+        bare.timestamp_millis = None;
+        bare.user = None;
+        bare.uid = None;
+        let elements = [Some(metadata()), Some(stripped), Some(bare), None];
+
+        let individually = MetadataAvailability::default();
+        let batched = MetadataAvailability::default();
+        let mut observations = MetadataObservations::default();
+        for element in &elements {
+            individually.record(element.as_ref());
+            observations.observe(element.as_ref());
+        }
+        batched.record_all(&observations);
+
+        assert_eq!(batched.snapshot(), individually.snapshot());
+        assert_eq!(
+            individually.snapshot(),
+            MetadataAvailabilitySnapshot {
+                inspected: 4,
+                with_timestamp: 2,
+                with_user_name: 1,
+                with_nonzero_uid: 1,
+            }
+        );
+        assert!(individually.is_saturated());
+        assert!(!MetadataAvailability::default().is_saturated());
     }
 
     #[test]

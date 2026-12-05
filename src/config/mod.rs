@@ -3,6 +3,7 @@ use crate::expr::{compile_cel, CelProgram};
 use crate::failure::{self, Diagnostic};
 use crate::mapping::{Mapping, MappingConfig};
 use crate::metadata::MetadataField;
+use crate::pipeline::BlockPrefilter;
 use anyhow::Context;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
@@ -172,9 +173,11 @@ impl FiltersConfig {
             compiled_tables.insert(table_name, compiled_table);
         }
 
+        let block_prefilter = BlockPrefilter::new(compiled_tables.values());
         Ok(CompiledConfig {
             tables: compiled_tables,
             mappings,
+            block_prefilter,
         })
     }
 }
@@ -535,6 +538,9 @@ impl Serialize for WaySetting {
 pub struct CompiledConfig {
     pub tables: HashMap<String, CompiledTable>,
     pub mappings: HashMap<String, Mapping>,
+    /// Derived from the table filters: which blocks cannot contain a match.
+    /// The default value never skips a block.
+    pub block_prefilter: BlockPrefilter,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
