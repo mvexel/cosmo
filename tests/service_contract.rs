@@ -1900,3 +1900,90 @@ fn completed_and_manifest_report_peak_memory() {
     assert!(last.get("resources").is_none());
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
 }
+
+#[test]
+fn compact_node_cache_mode_matches_sparse_and_rejects_unsorted_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = fixture();
+    for (name, yaml) in [("ways", WAYS), ("relations", RELATIONS)] {
+        let work = dir.path().join(name);
+        fs::create_dir(&work).unwrap();
+        let filters = filters_in(&work, yaml);
+        // `--selective off`: build the node cache instead of reading only the
+        // needed nodes, which would bypass the mode under test.
+        let run = |mode: &str| {
+            let scratch = work.join(format!("scratch-{mode}"));
+            fs::create_dir(&scratch).unwrap();
+            let out = work.join(format!("{mode}.geojsonl"));
+            let output = convert_plain(&fixture, &filters, &out)
+                .args(["--node-cache-mode", mode, "--selective", "off"])
+                .env("TMPDIR", &scratch)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{mode}: {:?}", events(&output));
+            // The temporary cache file is gone when the run ends.
+            assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0, "{mode}");
+            (events(&output), sorted_lines(&out))
+        };
+        let (sparse_events, sparse_lines) = run("sparse");
+        let (compact_events, compact_lines) = run("compact");
+        assert!(!sparse_lines.is_empty(), "{name}");
+        assert_eq!(compact_lines, sparse_lines, "{name}");
+        // Same phases and counters as any other mode.
+        assert!(
+            phases(&compact_events).contains(&"indexing_nodes"),
+            "{name}"
+        );
+        assert_eq!(phases(&compact_events), phases(&sparse_events), "{name}");
+        assert_eq!(
+            counter_ids(&compact_events),
+            counter_ids(&sparse_events),
+            "{name}"
+        );
+        assert!(counter_ids(&compact_events).contains("indexed_nodes"));
+        let indexed = |events: &[Value]| {
+            events
+                .iter()
+                .rfind(|e| e["counter_id"] == "indexed_nodes")
+                .unwrap()["count"]
+                .clone()
+        };
+        assert_eq!(indexed(&compact_events), indexed(&sparse_events), "{name}");
+        assert_eq!(compact_events.last().unwrap()["event"], "completed");
+    }
+
+    // Unsorted node IDs fail exactly as they do for sparse: class `input`,
+    // the same message shape, with and without the needed-nodes strategy.
+    let filters = filters_in(dir.path(), WAYS);
+    let unsorted = dir.path().join("unsorted.osm.pbf");
+    fs::write(&unsorted, node_pbf(false, &[&[1, 2], &[5, 3]])).unwrap();
+    for selective in ["off", "auto"] {
+        let mut messages = Vec::new();
+        for mode in ["sparse", "compact"] {
+            let output = convert_plain(&unsorted, &filters, &dir.path().join("u.geojsonl"))
+                .args(["--node-cache-mode", mode, "--selective", selective])
+                .output()
+                .unwrap();
+            let failed = failure(&output, 1);
+            assert_eq!(
+                (&failed["code"], &failed["class"]),
+                (&"conversion_failed".into(), &"input".into()),
+                "{mode} {selective}"
+            );
+            let message = failed["message"].as_str().unwrap().to_owned();
+            assert!(
+                message.contains(&format!("out of order for {mode} cache")),
+                "{mode} {selective}: {message}"
+            );
+            messages.push(message.replace(mode, "MODE"));
+        }
+        assert_eq!(messages[0], messages[1], "{selective}");
+    }
+
+    // The mode is an ordinary value of --node-cache-mode.
+    let output = convert_plain(&fixture, &filters, &dir.path().join("x.geojsonl"))
+        .args(["--node-cache-mode", "compacted"])
+        .output()
+        .unwrap();
+    assert_eq!(failure(&output, 2)["code"], "invalid_arguments");
+}

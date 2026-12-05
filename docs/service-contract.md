@@ -242,7 +242,7 @@ emitted at the end of `extracting_features`; its message contains the two
 totals and no path. (The first few affected ways are also reported one by one,
 with their IDs, as before.) Prefer the fields to parsing the message.
 
-The totals do not depend on the node cache: sparse, dense, memory, and a
+The totals do not depend on the node cache: sparse, compact, dense, memory, and a
 persisted cache (`--node-cache-file`) all report a node that is not in the
 input as missing, so the same input and filters give the same two numbers in
 every mode. A nodes-only run looks up no way nodes and reports `0` for both.
@@ -268,7 +268,7 @@ Terminal record of an unsuccessful run.
 
 | `class` | Meaning | Retry guidance |
 |---|---|---|
-| `input` | Deterministic for the same arguments, configuration, and input file: rejected arguments, invalid configuration, malformed/truncated/unsupported PBF content, input that the chosen options cannot process (e.g. unsorted node IDs with `--node-cache-mode sparse`). | Never retry unchanged. Report to whoever supplied the request. |
+| `input` | Deterministic for the same arguments, configuration, and input file: rejected arguments, invalid configuration, malformed/truncated/unsupported PBF content, input that the chosen options cannot process (e.g. unsorted node IDs with `--node-cache-mode sparse` or `compact`). | Never retry unchanged. Report to whoever supplied the request. |
 | `environment` | A condition of the machine: I/O errors, disk full, permissions, missing files or directories, temp/cache directory problems, manifest publication. | Retry may succeed once the condition is fixed. Use a fresh attempt directory, back off, and bound the number of attempts: a path that never appears stays `environment` forever. |
 | `internal` | Unclassified, including panics. Treat as a Cosmo bug. | Do not retry automatically. Capture the message and the pinned executable version. |
 
@@ -631,12 +631,45 @@ header field. A Cosmo that predates the compressed layout rejects such a file
 misreading it, so build compressed files only once every Cosmo that will read
 them supports the layout. Sparse files are unchanged and readable by both.
 
+### Per-run cache modes: `--node-cache-mode sparse|compact`
+
+Without `--node-cache-file`, a run that extracts ways or relations builds its
+own node cache during `indexing_nodes` and deletes it when it ends. For a
+sorted input that is a temporary file under `TMPDIR`, in one of two forms:
+
+- `sparse`: 16 bytes per node.
+- `compact`: the compressed layout of the persisted cache file (frame of
+  reference, blocks of 64 nodes; about 5.5 bytes per node, depending on the
+  data), without a header or input identity. While it is written, a second,
+  unnamed temporary file under `TMPDIR` holds its block index (16 bytes per
+  64 nodes).
+
+Both give the same output, phases, and counters (`indexed_nodes` counts every
+node read, in either mode). The file's pages are charged to the job that wrote
+it, so the smaller file is also the smaller working set under a memory limit.
+`auto` does not select `compact`; ask for it with `--node-cache-mode compact`.
+
+Both need node IDs that do not decrease in file order; the first node that does
+fails the run with `conversion_failed`, class `input` ("Node IDs are out of
+order for compact cache; run `osmium sort` ..."). A node ID that repeats is
+accepted by both. `compact` then keeps the coordinates of its last occurrence;
+`sparse` keeps all occurrences and answers with one of them, not predictably
+the first or the last, so for such an input (not a valid OSM extract) the two
+modes may place that node differently.
+
+A lookup in the compact cache checks the block it reads against the block
+index, as for a compressed cache file. A contradiction there means the
+temporary file changed after this process wrote it: the run ends after
+`extracting_features` with `conversion_failed`, class `environment` (not
+`node_cache_unusable`: there is no file to rebuild), no `finalizing_outputs`,
+no `completed`, no manifest. Retry with a fresh scratch directory.
+
 ### `--node-cache PATH` is not this
 
 `--node-cache PATH` only chooses where a per-run *dense* cache is placed:
 
-- It is ignored by the sparse and memory modes (including when `auto` selects
-  them).
+- It is ignored by the sparse, compact and memory modes (including when `auto`
+  selects them).
 - The file at that path is created or truncated at the start of every run and
   fully rewritten during `indexing_nodes`. An existing file is never read.
 - The file has no header, version, or record of which input produced it, and it

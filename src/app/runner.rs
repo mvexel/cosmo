@@ -149,6 +149,11 @@ pub fn process_pbf(
                 NodeStoreWriter::new_sparse()
                     .context("Pipeline: Failed to create sparse node store")?
             }
+            NodeCacheMode::Compact => {
+                tracing::info!("Node cache: {} (temp file)", resolved.description);
+                NodeStoreWriter::new_compact()
+                    .context("Pipeline: Failed to create compact node store")?
+            }
             NodeCacheMode::Dense => {
                 if let Some(ref path) = args.node_cache {
                     tracing::info!(
@@ -176,7 +181,11 @@ pub fn process_pbf(
             NodeCacheMode::Auto => unreachable!("Auto mode should have been resolved"),
         };
 
-        let use_parallel = !matches!(resolved_mode, NodeCacheMode::Sparse);
+        // Sparse and compact need the nodes in file order.
+        let use_parallel = !matches!(
+            resolved_mode,
+            NodeCacheMode::Sparse | NodeCacheMode::Compact
+        );
         let pass1_mode = if use_parallel {
             "parallel"
         } else {
@@ -222,6 +231,7 @@ pub fn process_pbf(
 
         let finalize_step = match resolved_mode {
             NodeCacheMode::Sparse => "Finalizing node cache (flush + mmap)...",
+            NodeCacheMode::Compact => "Finalizing node cache (block index + mmap)...",
             NodeCacheMode::Dense => "Finalizing node cache (mmap read-only)...",
             NodeCacheMode::Memory => "Finalizing node cache (in-memory)...",
             NodeCacheMode::Auto => "Finalizing node cache...",
@@ -233,7 +243,7 @@ pub fn process_pbf(
         tracing::info!("Pass 2: Processing elements (parallel)...");
         let way_store = Arc::new(way_store);
         crate::events::phase("extracting_features");
-        pass2_process(
+        let counts = pass2_process(
             ExtractionInput {
                 path: &args.input,
                 sections: sections.as_ref(),
@@ -241,11 +251,15 @@ pub fn process_pbf(
             },
             config,
             runtime,
-            node_store,
+            Arc::clone(&node_store),
             way_store,
             sinks,
             metadata_availability.clone(),
-        )?
+        )?;
+        // A compact cache block found corrupt during a lookup answered "not
+        // found": the output would silently miss coordinates.
+        node_store.check_integrity()?;
+        counts
     } else {
         tracing::info!("Single pass: Processing nodes (parallel)...");
         crate::events::phase("extracting_features");

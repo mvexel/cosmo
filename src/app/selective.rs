@@ -519,6 +519,9 @@ fn cache_would_accept(cache: &ResolvedNodeCacheMode, stats: &NodeCacheStats) -> 
         NodeCacheMode::Sparse if !stats.node_ids_sorted => Err(crate::failure::input(anyhow!(
             "NodeStore: Node IDs are out of order for sparse cache; run `osmium sort` to sort by type then id"
         ))),
+        NodeCacheMode::Compact if !stats.node_ids_sorted => Err(crate::failure::input(anyhow!(
+            "NodeStore: Node IDs are out of order for compact cache; run `osmium sort` to sort by type then id"
+        ))),
         _ => Ok(()),
     }
 }
