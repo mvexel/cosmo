@@ -166,7 +166,7 @@ pub struct ConvertArgs {
     pub geoparquet_version: Option<GeoParquetVersion>,
 
     /// GeoParquet page compression: none, snappy, zstd or zstd:LEVEL (1-22; bare zstd is level 3)
-    /// [default: none]
+    /// [default: zstd:1]
     #[arg(long, value_name = "CODEC", env = "COSMO_PARQUET_COMPRESSION")]
     pub parquet_compression: Option<ParquetCompression>,
 

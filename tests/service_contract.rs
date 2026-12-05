@@ -113,13 +113,16 @@ fn parquet_compression_is_optional_recorded_and_applied() {
         (completed, codec, fs::read(&output).unwrap())
     };
 
-    // Default: uncompressed, and the same bytes as an explicit `none`.
+    // Default: Zstandard level 1, and the same bytes as an explicit `zstd:1`.
     let (completed, codec, default_bytes) = run("default", None, None);
+    assert_eq!(completed["parquet_compression"], "zstd:1");
+    assert!(matches!(codec, Compression::ZSTD(_)));
+    let (completed, _, explicit_bytes) = run("zstd1", Some("zstd:1"), None);
+    assert_eq!(completed["parquet_compression"], "zstd:1");
+    assert!(default_bytes == explicit_bytes);
+    let (completed, codec, _) = run("none", Some("none"), None);
     assert_eq!(completed["parquet_compression"], "none");
     assert_eq!(codec, Compression::UNCOMPRESSED);
-    let (completed, _, none_bytes) = run("none", Some("none"), None);
-    assert_eq!(completed["parquet_compression"], "none");
-    assert!(default_bytes == none_bytes);
 
     let (completed, codec, _) = run("snappy", Some("snappy"), None);
     assert_eq!(completed["parquet_compression"], "snappy");

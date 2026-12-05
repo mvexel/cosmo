@@ -220,7 +220,7 @@ cosmo convert -i data.osm.pbf -f config.yaml -o - | tippecanoe
 ### GeoParquet
 Columnar format with spatial metadata, written according to [GeoParquet 2.0.0](https://geoparquet.org/releases/v2.0.0/). Geometry uses WKB with the native Parquet `GEOMETRY` logical type, WGS 84 longitude/latitude coordinates, and planar edges. The file metadata records the geometry types actually written, including multipolygons and geometry collections. Readers must support GeoParquet 2.0 / Parquet geometry logical types. For older readers, pass `--geoparquet-version 1.1.0` (or set `COSMO_GEOPARQUET_VERSION=1.1.0`) to write legacy WKB without the native logical type. Both versions include accurate geometry-type metadata; the option applies to every table in multi-table exports.
 
-Pages are uncompressed by default. Pass `--parquet-compression snappy`, `zstd` or `zstd:LEVEL` (1-22; bare `zstd` is level 3), or set `COSMO_PARQUET_COMPRESSION`, to compress them; the option applies to every table.
+Pages are compressed with Zstandard level 1 by default: about a third smaller than uncompressed at no measurable cost in conversion time. Pass `--parquet-compression none`, `snappy`, `zstd` or `zstd:LEVEL` (1-22; bare `zstd` is level 3), or set `COSMO_PARQUET_COMPRESSION`, to choose another; the option applies to every table.
 
 Optional bounding boxes, covering columns, and geospatial statistics are not currently emitted.
 

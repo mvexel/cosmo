@@ -212,8 +212,9 @@ Terminal record of a successful `convert`; nothing is emitted after it.
   process. See [Peak memory](#peak-memory).
 
 - `parquet_compression`: present only when `format` is `geoparquet`. The page
-  compression of every table, in canonical spelling: `none` (the default),
-  `snappy`, or `zstd:<level>` (`--parquet-compression zstd` reports `zstd:3`).
+  compression of every table, in canonical spelling: `none`, `snappy`, or
+  `zstd:<level>`. The default is `zstd:1`; a bare `--parquet-compression zstd`
+  reports `zstd:3`.
   Set with `convert --parquet-compression none|snappy|zstd[:LEVEL]` or
   `COSMO_PARQUET_COMPRESSION`; levels are 1-22.
 
