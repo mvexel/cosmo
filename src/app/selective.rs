@@ -39,8 +39,8 @@ use crate::config::{CompiledConfig, NodeCacheMode, RuntimeConfig};
 use crate::metadata::{MetadataAvailability, MetadataObservations};
 use crate::pipeline::{
     observe_skipped_block, process_block_nodes_only_collect, untagged_ways_may_match,
-    way_matches_any_table, BlockProcessor, ObservedElements, PrefilterScope, StandardProcessor,
-    TagBuffer, WayStore,
+    way_matches_any_table, ObservedElements, PrefilterScope, StandardProcessor, TagBuffer,
+    WayStore,
 };
 use crate::storage::SubsetNodeStore;
 use crate::utils::{CounterKind, ProgressCounter};
@@ -49,10 +49,10 @@ use super::cli::{ConvertArgs, SelectiveMode};
 use super::nodeblock::{
     par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable, WayScan, WayScanRequest,
 };
-use super::passes::{for_each_blob_in_order, needs_way_store, BlockSkipper};
+use super::passes::{block_work, for_each_blob_in_order, needs_way_store, BlockSkipper};
 use super::sections::{par_chunks, SectionIndex};
 use super::sink_setup::SinkMap;
-use super::sink_writer::{SinkSender, SinkWriter};
+use super::sink_writer::{BlockWork, SinkSender, SinkWriter};
 
 /// Budgeted bytes per needed node: 8 for its ID, 8 for its coordinates and
 /// one presence bit, rounded up. The scan's ID list, duplicates included,
@@ -674,14 +674,14 @@ fn run(
         if has_node_tables {
             blocks.extend(shared_blocks.iter().copied());
         }
-        let processor = StandardProcessor {
+        let processor = Arc::new(StandardProcessor {
             relation_failures: Mutex::default(),
             config: Arc::clone(config),
             runtime: Arc::clone(runtime),
             node_store,
             way_store: Arc::new(way_store),
             metadata_availability: metadata_availability.cloned(),
-        };
+        });
         // The node read numbered its blocks when it emitted their features;
         // extraction continues from there.
         let first_seq = if has_node_tables {
@@ -1294,7 +1294,7 @@ fn cache_would_accept(cache: &ResolvedNodeCacheMode, stats: &NodeCacheStats) -> 
 fn extract(
     index: &SectionIndex,
     blocks: &BTreeSet<usize>,
-    processor: &StandardProcessor,
+    processor: &Arc<StandardProcessor>,
     output: &SinkSender,
     first_seq: u64,
 ) -> Result<()> {
@@ -1310,7 +1310,7 @@ fn extract(
         PrefilterScope::Extraction,
     );
     for_each_blob_in_order(index, &contiguous_runs(blocks), first_seq, |seq, blob| {
-        output.commit_block(seq, || {
+        output.commit_work(seq, || {
             let block = match skipper.decode(blob?)? {
                 DecodedBlob::Block(block) => Some(block),
                 // What the processor would have returned for it: no rows.
@@ -1323,8 +1323,8 @@ fn extract(
             #[cfg(debug_assertions)]
             crate::oom::debug_trigger();
             match block {
-                Some(block) => processor.process_block(block),
-                None => Ok(Vec::new()),
+                Some(block) => block_work(processor, block),
+                None => Ok(BlockWork::Rows(Vec::new())),
             }
         })
     })?;
