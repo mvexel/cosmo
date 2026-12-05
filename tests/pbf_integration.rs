@@ -1578,3 +1578,70 @@ tables:
     );
     assert!(!stderr.contains("Skipped 2 relation(s)"), "{stderr}");
 }
+
+/// `fixture/missing_node.osm.pbf`: way 10 references nodes 1, 2, 3, 4 and
+/// way 11 references nodes 4, 5, 400, 700. Nodes 3 and 400 are not in the
+/// file; node 5 really is at lat 0, lon 0.
+#[test]
+fn missing_way_nodes_are_dropped_the_same_way_by_every_node_cache() {
+    let filters_path = write_temp_filters(
+        r#"
+tables:
+  roads:
+    filter: 'highway'
+    geometry: {node: false, way: linestring, closed_way: linestring, relation: false}
+    columns:
+      - {name: osm_id, source: 'meta:id', type: integer}
+"#,
+    );
+    let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixture")
+        .join("missing_node.osm.pbf");
+
+    let run = |mode: &str| -> Vec<Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+            .arg("convert")
+            .arg("--input")
+            .arg(&input)
+            .arg("--output")
+            .arg("-")
+            .args(["--format", "geojsonl", "--node-cache-mode", mode])
+            .args(["--node-cache-max-nodes", "1000"])
+            .arg("--filters")
+            .arg(&filters_path)
+            .output()
+            .expect("run cosmo");
+        assert!(
+            output.status.success(),
+            "cosmo failed in {mode} mode: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        let mut features = parse_features(&lines);
+        features.sort_by_key(|feature| feature["properties"]["osm_id"].as_i64());
+        features
+    };
+
+    let memory = run("memory");
+    let sparse = run("sparse");
+    let dense = run("dense");
+    let _ = std::fs::remove_file(&filters_path);
+
+    assert_eq!(memory.len(), 2);
+    assert_eq!(
+        memory[0]["geometry"]["coordinates"],
+        serde_json::json!([[-111.89, 40.76], [-111.891, 40.761], [-111.893, 40.763]]),
+        "the missing node must be dropped, not placed at 0,0"
+    );
+    assert_eq!(
+        memory[1]["geometry"]["coordinates"],
+        serde_json::json!([[-111.893, 40.763], [0.0, 0.0], [-111.894, 40.764]]),
+        "a node stored at 0,0 must be kept"
+    );
+    assert_eq!(sparse, memory, "sparse differs from memory");
+    assert_eq!(dense, memory, "dense differs from memory");
+}

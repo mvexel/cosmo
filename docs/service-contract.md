@@ -413,8 +413,11 @@ search); the header reserves layout numbers for others.
 - The file at that path is created or truncated at the start of every run and
   fully rewritten during `indexing_nodes`. An existing file is never read.
 - The file has no header, version, or record of which input produced it, and it
-  is not deleted when the run ends. It is a sparse file of 8 bytes per
-  node ID up to the dense limit (`--node-cache-max-nodes`, or the pre-scanned
+  is not deleted when the run ends. It holds 8 bytes per node ID in blocks
+  of 256 consecutive IDs, and only the blocks that contain a node are stored
+  (the table locating them is kept in memory, so the file cannot be read back
+  on its own). Free space is still checked up front against 8 bytes per node
+  ID up to the dense limit (`--node-cache-max-nodes`, or the pre-scanned
   maximum node ID in auto mode).
 - Without `--node-cache`, per-run caches are temporary files that are removed
   on exit.

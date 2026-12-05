@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
-use memmap2::{Mmap, MmapMut};
+use memmap2::{Mmap, MmapMut, MmapOptions};
 use std::collections::HashMap;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -17,6 +17,50 @@ const SCALE_FACTOR: f64 = 10_000_000.0;
 const DENSE_TEMP_PREFIX: &str = "cosmo-dense-node-cache-";
 
 pub mod persisted;
+
+// Dense cache layout
+// ------------------
+// The dense cache is a logical array of `NODE_SIZE`-byte slots indexed by
+// node ID, cut into blocks of `DENSE_BLOCK_NODES` consecutive IDs. Only
+// blocks that receive at least one node are stored: they are appended to the
+// cache file in the order they are first touched, and an in-memory table maps
+// block number -> position in the file.
+//
+// Storing the flat array as a sparse file written through a shared mapping
+// is much slower and larger: it costs one page fault per touched page of a
+// file hole (hundreds of microseconds each on APFS when the pages are
+// scattered) and allocates a whole VM page for every page holding a single
+// node, which for an extract is most of them, because the node IDs of an
+// extract come in short runs scattered over the whole ID space.
+//
+// The file has no header and the block table is not persisted: the cache
+// lives for one run. A versioned header would go in front of block 0 (a fixed
+// data offset added in `DenseNodeStoreWriter::block_offset` and
+// `DenseNodeStoreReader::get`), a persisted block table after the last block,
+// and a read-only open path would rebuild `DenseNodeStoreReader` from those.
+const DENSE_BLOCK_SHIFT: u32 = 8;
+const DENSE_BLOCK_NODES: u64 = 1 << DENSE_BLOCK_SHIFT;
+const DENSE_BLOCK_BYTES: usize = (DENSE_BLOCK_NODES as usize) * NODE_SIZE;
+/// Slot content of a node that was never stored: lon and lat both `i32::MIN`,
+/// which is -214.7 degrees and so not a coordinate. Every block is created
+/// filled with it, and blocks are always written whole, so the file has no
+/// holes that would read as zeroes; a node stored at lat 0, lon 0 is all
+/// zero bytes and stays distinct. (A node whose coordinates are both below
+/// -214.7 degrees saturates to this value and reads as missing.)
+const DENSE_EMPTY_NODE: [u8; NODE_SIZE] = [0, 0, 0, 0x80, 0, 0, 0, 0x80];
+const DENSE_EMPTY_BLOCK: [u8; DENSE_BLOCK_BYTES] = {
+    let mut block = [0u8; DENSE_BLOCK_BYTES];
+    let mut i = 0;
+    while i < DENSE_BLOCK_BYTES {
+        block[i] = DENSE_EMPTY_NODE[i % NODE_SIZE];
+        i += 1;
+    }
+    block
+};
+/// Number of most recently allocated blocks kept in memory by the writer
+/// (32 MiB). Sized to cover the reordering of a parallel decode of sorted
+/// input, so that blocks reach the file as large sequential writes.
+const DENSE_WINDOW_BLOCKS: usize = 16 * 1024;
 
 pub struct NodeStoreWriter {
     inner: NodeStoreWriterImpl,
@@ -54,14 +98,29 @@ struct SparseNodeStoreReader {
 }
 
 struct DenseNodeStoreWriter {
-    mmap: MmapMut,
+    file: File,
+    /// Block number -> 1-based position of the block in the file; 0 means
+    /// the block has not been touched.
+    block_slots: Vec<u32>,
+    /// The blocks at positions `flushed_blocks..allocated_blocks`, not yet
+    /// written to the file.
+    window: Vec<u8>,
+    /// Capacity of `window` in blocks (`DENSE_WINDOW_BLOCKS` outside tests).
+    window_blocks: usize,
+    flushed_blocks: u64,
+    allocated_blocks: u64,
+    /// Shared mapping of a prefix of the blocks already written to the file,
+    /// created on the first write to such a block.
+    flushed_map: Option<MmapMut>,
     max_nodes: u64,
     /// If Some, file is automatically deleted when this struct is dropped
     _temp_file: Option<NamedTempFile>,
 }
 
 struct DenseNodeStoreReader {
-    mmap: Mmap,
+    /// None when no node was stored (an empty file cannot be mapped portably).
+    mmap: Option<Mmap>,
+    block_slots: Vec<u32>,
     max_nodes: u64,
     /// If Some, file is automatically deleted when this struct is dropped
     _temp_file: Option<NamedTempFile>,
@@ -87,7 +146,7 @@ impl NodeStoreWriter {
         })
     }
 
-    /// Create a dense node store backed by a memory-mapped file at the given path.
+    /// Create a dense node store backed by a file at the given path.
     /// The file is NOT automatically deleted - caller is responsible for cleanup.
     pub fn new_dense<P: AsRef<Path>>(path: P, max_nodes: u64) -> Result<Self> {
         let path = path.as_ref();
@@ -107,29 +166,12 @@ impl NodeStoreWriter {
             .open(path)
             .context("NodeStore: Failed to open dense cache file")?;
 
-        // Set file length to max size (relying on sparse files)
-        file.set_len(file_size)
-            .context("NodeStore: Failed to set dense cache file length")?;
-
-        // Map the file
-        // SAFETY: The file handle is exclusively owned by this struct.
-        // The mmap remains valid as long as the file exists.
-        // No other process accesses this file. The mmap is only accessed in single-threaded
-        // context during write phase, then converted to read-only before sharing.
-        let mmap = unsafe {
-            MmapMut::map_mut(&file).context("NodeStore: Failed to map dense cache file")?
-        };
-
         Ok(Self {
-            inner: NodeStoreWriterImpl::Dense(DenseNodeStoreWriter {
-                mmap,
-                max_nodes,
-                _temp_file: None,
-            }),
+            inner: NodeStoreWriterImpl::Dense(DenseNodeStoreWriter::new(file, max_nodes, None)?),
         })
     }
 
-    /// Create a dense node store backed by a temporary memory-mapped file.
+    /// Create a dense node store backed by a temporary file.
     /// The file is automatically deleted when this store (and its reader) are dropped.
     ///
     /// Dense caches can be much larger than typical tmpfs-backed `/tmp`, so the
@@ -139,7 +181,7 @@ impl NodeStoreWriter {
         Self::new_dense_temp_in(default_dense_temp_dir(), max_nodes)
     }
 
-    /// Create a dense node store backed by a temporary memory-mapped file in `dir`.
+    /// Create a dense node store backed by a temporary file in `dir`.
     pub fn new_dense_temp_in<P: AsRef<Path>>(dir: P, max_nodes: u64) -> Result<Self> {
         let dir = dir.as_ref();
         let file_size = dense_cache_file_size(max_nodes, "Temporary dense cache")?;
@@ -156,28 +198,17 @@ impl NodeStoreWriter {
                 )
             })?;
 
-        // Set file length to max size (relying on sparse files)
-        temp_file
+        let file = temp_file
             .as_file()
-            .set_len(file_size)
-            .context("NodeStore: Failed to set temporary dense cache file length")?;
-
-        // Map the file
-        // SAFETY: The file handle is exclusively owned by this struct.
-        // The mmap remains valid as long as the file exists (guaranteed by NamedTempFile).
-        // No other process accesses this file. The mmap is only accessed in single-threaded
-        // context during write phase, then converted to read-only before sharing.
-        let mmap = unsafe {
-            MmapMut::map_mut(temp_file.as_file())
-                .context("NodeStore: Failed to map temporary dense cache file")?
-        };
+            .try_clone()
+            .context("NodeStore: Failed to open temporary dense cache file")?;
 
         Ok(Self {
-            inner: NodeStoreWriterImpl::Dense(DenseNodeStoreWriter {
-                mmap,
+            inner: NodeStoreWriterImpl::Dense(DenseNodeStoreWriter::new(
+                file,
                 max_nodes,
-                _temp_file: Some(temp_file),
-            }),
+                Some(temp_file),
+            )?),
         })
     }
 
@@ -459,6 +490,30 @@ impl SparseNodeStoreReader {
 }
 
 impl DenseNodeStoreWriter {
+    fn new(file: File, max_nodes: u64, temp_file: Option<NamedTempFile>) -> Result<Self> {
+        let blocks = usize::try_from(max_nodes.div_ceil(DENSE_BLOCK_NODES))
+            .context("NodeStore: Dense cache block table does not fit in memory")
+            .map_err(crate::failure::input)?;
+        Ok(Self {
+            file,
+            // Zeroed allocation: memory is only committed for the parts of
+            // the table that are touched.
+            block_slots: vec![0u32; blocks],
+            window: Vec::new(),
+            window_blocks: DENSE_WINDOW_BLOCKS,
+            flushed_blocks: 0,
+            allocated_blocks: 0,
+            flushed_map: None,
+            max_nodes,
+            _temp_file: temp_file,
+        })
+    }
+
+    /// File offset of the block at `position` (allocation order).
+    fn block_offset(position: u64) -> u64 {
+        position * DENSE_BLOCK_BYTES as u64
+    }
+
     fn put(&mut self, id: u64, lat: f64, lon: f64) -> Result<()> {
         if id >= self.max_nodes {
             return Err(crate::failure::input(anyhow!(
@@ -467,26 +522,113 @@ impl DenseNodeStoreWriter {
             )));
         }
 
-        let offset = (id as usize) * NODE_SIZE;
-
         // Convert to fixed precision i32
         let lat_fixed = (lat * SCALE_FACTOR) as i32;
         let lon_fixed = (lon * SCALE_FACTOR) as i32;
-
-        let data = &mut self.mmap[offset..offset + NODE_SIZE];
+        let mut data = [0u8; NODE_SIZE];
         data[0..4].copy_from_slice(&lon_fixed.to_le_bytes());
         data[4..8].copy_from_slice(&lat_fixed.to_le_bytes());
+
+        let block = (id >> DENSE_BLOCK_SHIFT) as usize;
+        let within = ((id & (DENSE_BLOCK_NODES - 1)) as usize) * NODE_SIZE;
+        let position = match self.block_slots[block] {
+            0 => self.allocate_block(block)?,
+            slot => u64::from(slot) - 1,
+        };
+
+        if position >= self.flushed_blocks {
+            let offset = (position - self.flushed_blocks) as usize * DENSE_BLOCK_BYTES + within;
+            self.window[offset..offset + NODE_SIZE].copy_from_slice(&data);
+            Ok(())
+        } else {
+            self.put_flushed(position, within, data)
+        }
+    }
+
+    /// Store a node in a block that already left the window, which happens
+    /// when the input is far out of order. These writes go through a shared
+    /// mapping of the written part of the file: its pages are already
+    /// allocated on disk, so this does not hit the slow path that faulting
+    /// in holes of a sparse file does, and a write costs no system call.
+    fn put_flushed(&mut self, position: u64, within: usize, data: [u8; NODE_SIZE]) -> Result<()> {
+        let offset = usize::try_from(Self::block_offset(position))
+            .context("NodeStore: Dense cache does not fit the address space")?
+            + within;
+        let end = offset + NODE_SIZE;
+        if self.flushed_map.as_ref().is_none_or(|map| map.len() < end) {
+            // Unmap before mapping the larger extent.
+            self.flushed_map = None;
+            let len = usize::try_from(Self::block_offset(self.flushed_blocks))
+                .context("NodeStore: Dense cache does not fit the address space")?;
+            // SAFETY: The file is exclusively owned by this store and never
+            // shrinks; the mapping covers only blocks that were written in
+            // full. No other process accesses the file.
+            let map = unsafe { MmapOptions::new().len(len).map_mut(&self.file) }
+                .context("NodeStore: Failed to map dense cache file")?;
+            self.flushed_map = Some(map);
+        }
+        if let Some(map) = self.flushed_map.as_mut() {
+            map[offset..end].copy_from_slice(&data);
+        }
         Ok(())
     }
 
-    fn finalize(self) -> Result<NodeStoreReader> {
-        let mmap = self
-            .mmap
-            .make_read_only()
-            .context("NodeStore: Failed to set dense cache to read-only")?;
+    fn allocate_block(&mut self, block: usize) -> Result<u64> {
+        if self.window.len() >= self.window_blocks * DENSE_BLOCK_BYTES {
+            self.flush_blocks((self.window_blocks / 2).max(1))?;
+        }
+        let position = self.allocated_blocks;
+        let slot = u32::try_from(position + 1)
+            .context("NodeStore: Dense cache has too many blocks")
+            .map_err(crate::failure::input)?;
+        self.window.extend_from_slice(&DENSE_EMPTY_BLOCK);
+        self.block_slots[block] = slot;
+        self.allocated_blocks += 1;
+        Ok(position)
+    }
+
+    /// Write the oldest `count` blocks of the window to the file.
+    fn flush_blocks(&mut self, count: usize) -> Result<()> {
+        let bytes = (count * DENSE_BLOCK_BYTES).min(self.window.len());
+        write_all_at(
+            &self.file,
+            &self.window[..bytes],
+            Self::block_offset(self.flushed_blocks),
+        )
+        .context("NodeStore: Failed to write dense cache file")?;
+        self.window.drain(..bytes);
+        self.flushed_blocks += (bytes / DENSE_BLOCK_BYTES) as u64;
+        Ok(())
+    }
+
+    fn finalize(mut self) -> Result<NodeStoreReader> {
+        self.flush_blocks(self.window.len() / DENSE_BLOCK_BYTES)?;
+        // Writes made through the mapping live in the page cache of the
+        // file and are visible to the read-only mapping created below.
+        self.flushed_map = None;
+        let mmap = if self.allocated_blocks == 0 {
+            None
+        } else {
+            // SAFETY: The file is exclusively owned by this store and is not
+            // written or truncated after this point. No other process
+            // accesses it.
+            Some(unsafe {
+                Mmap::map(&self.file).context("NodeStore: Failed to map dense cache file")?
+            })
+        };
+        if let Some(mmap) = &mmap {
+            let expected = Self::block_offset(self.allocated_blocks);
+            if mmap.len() as u64 != expected {
+                return Err(anyhow!(
+                    "NodeStore: Dense cache file size mismatch: expected {expected} bytes, file has {}",
+                    mmap.len()
+                ));
+            }
+        }
         Ok(NodeStoreReader {
             inner: NodeStoreReaderImpl::Dense(DenseNodeStoreReader {
                 mmap,
+                block_slots: self.block_slots,
                 max_nodes: self.max_nodes,
                 _temp_file: self._temp_file, // Pass ownership for cleanup on drop
             }),
@@ -500,10 +642,44 @@ impl DenseNodeStoreReader {
             return None;
         }
 
-        let offset = (id as usize) * NODE_SIZE;
-        let data = &self.mmap[offset..offset + NODE_SIZE];
+        let slot = self.block_slots[(id >> DENSE_BLOCK_SHIFT) as usize];
+        if slot == 0 {
+            return None;
+        }
+        let mmap = self.mmap.as_ref()?;
+        let offset = (slot as usize - 1) * DENSE_BLOCK_BYTES
+            + ((id & (DENSE_BLOCK_NODES - 1)) as usize) * NODE_SIZE;
+        let data = &mmap[offset..offset + NODE_SIZE];
+        if data == DENSE_EMPTY_NODE {
+            return None;
+        }
 
         Some(decode_coords(data))
+    }
+}
+
+/// Positioned write that does not move a file cursor.
+fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::write_all_at(file, data, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let (mut data, mut offset) = (data, offset);
+        while !data.is_empty() {
+            match file.seek_write(data, offset) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(written) => {
+                    data = &data[written..];
+                    offset += written as u64;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -828,14 +1004,152 @@ mod tests {
     }
 
     #[test]
-    fn dense_store_returns_zero_for_unwritten_nodes() {
-        let writer = NodeStoreWriter::new_dense_temp(100).unwrap();
+    fn dense_store_returns_none_for_unwritten_nodes() {
+        let mut writer = NodeStoreWriter::new_dense_temp(1000).unwrap();
+        writer.put(40, 51.5, -0.1).unwrap();
+        // A node really located at lat 0, lon 0 is not an empty slot.
+        writer.put(41, 0.0, 0.0).unwrap();
         let reader = writer.finalize().unwrap();
 
-        // Unwritten node returns (0.0, 0.0) - this is sparse file behavior
-        let (lon, lat) = reader.get(50).unwrap();
-        assert_eq!(lon, 0.0);
-        assert_eq!(lat, 0.0);
+        assert!(reader.get(40).is_some());
+        assert_eq!(reader.get(41), Some((0.0, 0.0)));
+        // Same block as a stored node, and a block nothing was stored in.
+        assert_eq!(reader.get(50), None);
+        assert_eq!(reader.get(900), None);
+
+        let empty = NodeStoreWriter::new_dense_temp(100).unwrap();
+        assert_eq!(empty.finalize().unwrap().get(50), None);
+    }
+
+    /// (lat, lon) derived from the ID and a salt.
+    fn test_coords(id: u64, salt: u64) -> (f64, f64) {
+        let lat = ((id * 7 + salt) % 1_700_000_000) as i64 - 850_000_000;
+        let lon = ((id * 13 + salt) % 3_500_000_000) as i64 - 1_750_000_000;
+        (lat as f64 / SCALE_FACTOR, lon as f64 / SCALE_FACTOR)
+    }
+
+    /// The node reads back as what the cache's fixed-point encoding makes of
+    /// `test_coords(id, salt)`.
+    fn assert_node(reader: &NodeStoreReader, id: u64, salt: u64) {
+        let (lat, lon) = test_coords(id, salt);
+        let expected = (
+            ((lon * SCALE_FACTOR) as i32) as f64 / SCALE_FACTOR,
+            ((lat * SCALE_FACTOR) as i32) as f64 / SCALE_FACTOR,
+        );
+        assert_eq!(reader.get(id), Some(expected), "node {id}");
+    }
+
+    /// Dense store whose writer keeps only `window_blocks` blocks in memory.
+    fn dense_writer_with_window(max_nodes: u64, window_blocks: usize) -> NodeStoreWriter {
+        let mut writer = NodeStoreWriter::new_dense_temp(max_nodes).unwrap();
+        match &mut writer.inner {
+            NodeStoreWriterImpl::Dense(store) => store.window_blocks = window_blocks,
+            _ => unreachable!("new_dense_temp creates a dense store"),
+        }
+        writer
+    }
+
+    #[test]
+    fn dense_store_stores_only_touched_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.cache");
+        let mut writer = NodeStoreWriter::new_dense(&path, 1_000_000).unwrap();
+        // Three blocks, far apart and out of order; two nodes share one.
+        for id in [900_000u64, 5, 500_000, 6] {
+            let (lat, lon) = test_coords(id, 0);
+            writer.put(id, lat, lon).unwrap();
+        }
+        let reader = writer.finalize().unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            3 * DENSE_BLOCK_BYTES as u64
+        );
+        for id in [900_000u64, 5, 500_000, 6] {
+            assert_node(&reader, id, 0);
+        }
+        // Unwritten nodes are missing, in touched and untouched blocks.
+        assert_eq!(reader.get(7), None);
+        assert_eq!(reader.get(250_000), None);
+        assert_eq!(reader.get(999_999), None);
+        assert_eq!(reader.get(1_000_000), None);
+    }
+
+    #[test]
+    fn dense_store_accepts_last_id_of_a_partial_block() {
+        let max_nodes = DENSE_BLOCK_NODES * 3 + 1;
+        let mut writer = NodeStoreWriter::new_dense_temp(max_nodes).unwrap();
+        let id = max_nodes - 1;
+        let (lat, lon) = test_coords(id, 0);
+        writer.put(id, lat, lon).unwrap();
+        assert!(writer.put(max_nodes, lat, lon).is_err());
+        let reader = writer.finalize().unwrap();
+        assert_node(&reader, id, 0);
+        assert_eq!(reader.get(max_nodes), None);
+    }
+
+    #[test]
+    fn dense_store_handles_writes_behind_the_window() {
+        // More blocks than the writer keeps in memory, so the first ones are
+        // on disk when they are written again.
+        let blocks = 301u64;
+        let max_nodes = blocks * DENSE_BLOCK_NODES;
+        let mut writer = dense_writer_with_window(max_nodes, 16);
+        for block in 0..blocks {
+            let id = block * DENSE_BLOCK_NODES + block % DENSE_BLOCK_NODES;
+            let (lat, lon) = test_coords(id, 0);
+            writer.put(id, lat, lon).unwrap();
+        }
+        // Second visit, newest block first: overwrite the node of every
+        // third block and add a neighbour in every block.
+        for block in (0..blocks).rev() {
+            let id = block * DENSE_BLOCK_NODES + block % DENSE_BLOCK_NODES;
+            if block % 3 == 0 {
+                let (lat, lon) = test_coords(id, 1);
+                writer.put(id, lat, lon).unwrap();
+            }
+            let neighbour = block * DENSE_BLOCK_NODES + (block + 1) % DENSE_BLOCK_NODES;
+            let (lat, lon) = test_coords(neighbour, 2);
+            writer.put(neighbour, lat, lon).unwrap();
+        }
+        let reader = writer.finalize().unwrap();
+
+        for block in 0..blocks {
+            let id = block * DENSE_BLOCK_NODES + block % DENSE_BLOCK_NODES;
+            assert_node(&reader, id, u64::from(block % 3 == 0));
+            let neighbour = block * DENSE_BLOCK_NODES + (block + 1) % DENSE_BLOCK_NODES;
+            assert_node(&reader, neighbour, 2);
+            let untouched = block * DENSE_BLOCK_NODES + (block + 2) % DENSE_BLOCK_NODES;
+            assert_eq!(reader.get(untouched), None);
+        }
+    }
+
+    #[test]
+    fn dense_store_matches_memory_store_for_scattered_unsorted_ids() {
+        let max_nodes = 2_000_000u64;
+        let mut dense = dense_writer_with_window(max_nodes, 64);
+        let mut memory = NodeStoreWriter::new_memory();
+        let mut ids = Vec::new();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..20_000u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Short runs of consecutive IDs at random places, with repeats.
+            let id = (state % (max_nodes - 16)) + i % 16;
+            let (lat, lon) = test_coords(id, i);
+            dense.put(id, lat, lon).unwrap();
+            memory.put(id, lat, lon).unwrap();
+            ids.push(id);
+        }
+        let dense = dense.finalize().unwrap();
+        let memory = memory.finalize().unwrap();
+        for id in ids {
+            assert!(memory.get(id).is_some());
+            assert_eq!(dense.get(id), memory.get(id), "node {id}");
+            // Neighbours that were not stored are missing in both.
+            assert_eq!(dense.get(id + 16), memory.get(id + 16), "node {}", id + 16);
+        }
     }
 
     // ============================================
