@@ -9,6 +9,9 @@
 //!   ([`Candidates`]).
 //! - Extraction ([`reduce_block`]): the block without the ways no table can
 //!   select by that same test, for `osmpbf` to parse.
+//! - Extraction of a block that holds only ways ([`index_way_block`], in
+//!   `waydecode.rs`): where the ways that pass that test are in the block,
+//!   so that they are read from its bytes and nothing is parsed.
 //!
 //! A child of [`super`] (the node block decoder) and built the same way: the
 //! blob is inflated into the per-thread buffer and the `PrimitiveBlock` wire
@@ -579,6 +582,11 @@ pub(crate) fn collect_member_ways(
             Ok(left)
         })
 }
+
+#[path = "waydecode.rs"]
+mod waydecode;
+
+pub(super) use waydecode::index_way_block;
 
 #[cfg(test)]
 #[path = "wayblock_tests.rs"]

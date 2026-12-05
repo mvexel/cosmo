@@ -245,7 +245,17 @@ impl BlockPrefilter {
     /// True when no element of `block` that the caller would test can be
     /// selected by any table, so the block's elements need not be iterated.
     pub fn rules_out(&self, block: &PrimitiveBlock, scope: PrefilterScope) -> bool {
-        let ruled_out = self.rules_out_strings(block.raw_stringtable(), scope);
+        self.rules_out_table(block.raw_stringtable().iter().map(Vec::as_slice), scope)
+    }
+
+    /// [`Self::rules_out`] for a block held in another form, from the
+    /// entries of its string table; counts the block just the same.
+    pub fn rules_out_table<'a>(
+        &self,
+        string_table: impl IntoIterator<Item = &'a [u8]>,
+        scope: PrefilterScope,
+    ) -> bool {
+        let ruled_out = self.rules_out_entries(string_table, scope);
         if scope == PrefilterScope::Extraction && self.extraction != Requirement::Unknown {
             self.extraction_blocks_tested
                 .fetch_add(1, Ordering::Relaxed);
@@ -257,6 +267,7 @@ impl BlockPrefilter {
         ruled_out
     }
 
+    #[cfg(test)]
     fn rules_out_strings(&self, string_table: &[Vec<u8>], scope: PrefilterScope) -> bool {
         self.rules_out_entries(string_table.iter().map(Vec::as_slice), scope)
     }

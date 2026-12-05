@@ -21,8 +21,8 @@ use crate::storage::{encode_node_blocks, EncodedNodeBlocks, NodeStoreReader, Nod
 use crate::utils::{CounterKind, ProgressCounter};
 
 use super::nodeblock::{
-    collect_member_ways, par_node_blobs, BlockSummary, DecodedBlob, NodeBlob, NodeBlobs, RawBlob,
-    StringTable, WayReduction,
+    collect_member_ways, par_node_blobs, recycle_way_block, BlockSummary, DecodedBlob, NodeBlob,
+    NodeBlobs, RawBlob, StringTable, WayReduction,
 };
 use super::reporting::log_sorted_header;
 use super::sections::{Kinds, SectionIndex};
@@ -39,6 +39,8 @@ pub(crate) struct BlockSkipper<'a> {
     /// Some table's filter uses metadata, so a block the prefilter rules out
     /// may still have to be iterated by `observe_skipped_block`.
     metadata_tables: bool,
+    /// See [`Self::borrowing_ways`].
+    borrow_ways: bool,
 }
 
 impl<'a> BlockSkipper<'a> {
@@ -55,7 +57,17 @@ impl<'a> BlockSkipper<'a> {
                 .tables
                 .values()
                 .any(|table| table.filter_uses_metadata),
+            borrow_ways: false,
         }
+    }
+
+    /// For a caller that passes what [`Self::decode`] returns to
+    /// [`decoded_work`]: blocks of ways are then indexed, not parsed, and
+    /// come back as [`DecodedBlob::Ways`]
+    /// ([`NodeBlob::decode_borrowing_ways`]).
+    pub(crate) fn borrowing_ways(mut self) -> Self {
+        self.borrow_ways = true;
+        self
     }
 
     /// Decode `blob`, without parsing a block this pass has no use for.
@@ -71,11 +83,15 @@ impl<'a> BlockSkipper<'a> {
     /// select ([`Self::way_reduction`]).
     pub(crate) fn decode(&self, blob: NodeBlob) -> osmpbf::Result<DecodedBlob> {
         let reduce = self.way_reduction();
+        let decode = |skip| match self.borrow_ways {
+            true => blob.decode_borrowing_ways(skip, reduce),
+            false => blob.decode_reducing(skip, reduce),
+        };
         if !self.may_skip_unparsed() {
-            return blob.decode_reducing(None, reduce);
+            return decode(None);
         }
         let rules_out = |strings: StringTable<'_>| self.rules_out(strings);
-        let decoded = blob.decode_reducing(Some(&rules_out), reduce)?;
+        let decoded = decode(Some(&rules_out))?;
         if matches!(decoded, DecodedBlob::Skipped) {
             self.record_skip();
         }
@@ -963,6 +979,26 @@ where
     })
 }
 
+/// [`block_work`] for what [`BlockSkipper::decode`] made of a data blob.
+pub(crate) fn decoded_work<P>(processor: &Arc<P>, decoded: DecodedBlob) -> Result<BlockWork>
+where
+    P: BlockProcessor + 'static,
+{
+    match decoded {
+        DecodedBlob::Block(block) => block_work(processor, block),
+        // A block with a way in it is never planned in parts.
+        DecodedBlob::Ways(block) => {
+            let rows = processor.process_way_block(&block);
+            recycle_way_block(block);
+            Ok(BlockWork::Rows(rows?))
+        }
+        // What the processor would have returned for it: no rows.
+        DecodedBlob::Skipped | DecodedBlob::Header | DecodedBlob::Unknown(_) => {
+            Ok(BlockWork::Rows(Vec::new()))
+        }
+    }
+}
+
 /// Run `processor` over the input's data blocks and stream its rows to the
 /// sinks.
 ///
@@ -1012,15 +1048,13 @@ where
     // reads; the writer commits them in that order.
     let process_blob = |seq: u64, blob: Result<NodeBlob>| -> Result<()> {
         output.commit_work(seq, || {
-            let block = match blocks.decode(blob?)? {
+            let decoded = match blocks.decode(blob?)? {
                 DecodedBlob::Header => return Ok(BlockWork::Rows(Vec::new())),
-                DecodedBlob::Block(block) => Some(block),
-                // What the processor would have returned for it: no rows.
-                DecodedBlob::Skipped => None,
                 DecodedBlob::Unknown(unknown) => {
                     tracing::info!("Unknown blob: {}", unknown);
                     return Ok(BlockWork::Rows(Vec::new()));
                 }
+                decoded => decoded,
             };
 
             progress.inc(1);
@@ -1029,10 +1063,7 @@ where
             #[cfg(debug_assertions)]
             crate::oom::debug_trigger();
 
-            match block {
-                Some(block) => block_work(&processor, block),
-                None => Ok(BlockWork::Rows(Vec::new())),
-            }
+            decoded_work(&processor, decoded)
         })
     };
     let decode_result = match &selected {
@@ -1096,7 +1127,8 @@ pub(crate) fn pass2_process(
             &processor.config,
             processor.metadata_availability.as_deref(),
             PrefilterScope::Extraction,
-        ),
+        )
+        .borrowing_ways(),
         Arc::clone(&processor),
         sinks,
         "Pass 2/2: blocks",

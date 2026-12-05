@@ -20,7 +20,10 @@
 //! The passes that need whole elements (relation scan, extraction) read the
 //! same raw blobs and call [`NodeBlob::decode`]: the block is inflated here,
 //! its string table can be shown to the caller before anything is parsed,
-//! and the parsing itself is still `osmpbf`'s.
+//! and the parsing itself is still `osmpbf`'s. The exception is a block of
+//! ways in extraction ([`NodeBlob::decode_borrowing_ways`]): its ways are
+//! read from the inflated bytes through an index, and `osmpbf` builds
+//! nothing.
 
 use anyhow::{Context, Result};
 use flate2::{Decompress, FlushDecompress, Status};
@@ -34,6 +37,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use super::sections::{par_chunks, SectionIndex};
+use crate::pipeline::{WayBlock, WayBlockBuffers};
 
 /// Same limits as `osmpbf`. Anything at or above them is left to `osmpbf`.
 const MAX_BLOB_HEADER_SIZE: u64 = 64 * 1024;
@@ -67,6 +71,9 @@ pub(crate) enum NodeBlob {
 /// What [`NodeBlob::decode`] found in a blob.
 pub(crate) enum DecodedBlob {
     Block(PrimitiveBlock),
+    /// A block of ways that was indexed instead of parsed
+    /// ([`NodeBlob::decode_borrowing_ways`]).
+    Ways(WayBlock),
     /// A data block the caller's `skip` ruled out; it was not parsed.
     Skipped,
     Header,
@@ -119,9 +126,34 @@ impl NodeBlob {
         skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
         reduce: Option<WayReduction<'_>>,
     ) -> osmpbf::Result<DecodedBlob> {
+        self.decode_with(skip, reduce, false)
+    }
+
+    /// [`NodeBlob::decode_reducing`] for a caller that reads ways from a
+    /// [`WayBlock`]: a zlib-compressed block that holds ways and nothing
+    /// else comes back as [`DecodedBlob::Ways`], indexed and not parsed,
+    /// with the ways `osmpbf` would have parsed from it (all of them, or
+    /// with `reduce` those that are left). Every other block, and any block
+    /// of ways that is not plainly encoded, is decoded as before. Hand the
+    /// block to [`recycle_way_block`] when done with it.
+    pub(crate) fn decode_borrowing_ways(
+        self,
+        skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
+        reduce: Option<WayReduction<'_>>,
+    ) -> osmpbf::Result<DecodedBlob> {
+        self.decode_with(skip, reduce, true)
+    }
+
+    fn decode_with(
+        self,
+        skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
+        reduce: Option<WayReduction<'_>>,
+        borrow_ways: bool,
+    ) -> osmpbf::Result<DecodedBlob> {
         if let NodeBlob::Raw(raw) = &self {
-            match raw.decode_block(skip, reduce) {
+            match raw.decode_block(skip, reduce, borrow_ways) {
                 BlockDecode::Block(block) => return Ok(DecodedBlob::Block(block)),
+                BlockDecode::Ways(block) => return Ok(DecodedBlob::Ways(block)),
                 BlockDecode::Skipped => return Ok(DecodedBlob::Skipped),
                 BlockDecode::Declined => {}
             }
@@ -350,6 +382,7 @@ impl RawBlob {
         &self,
         skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
         reduce: Option<WayReduction<'_>>,
+        borrow_ways: bool,
     ) -> BlockDecode {
         if !self.is_data {
             return BlockDecode::Declined;
@@ -384,6 +417,11 @@ impl RawBlob {
                 };
                 if scratch.block(len).is_some_and(ruled_out) {
                     return BlockDecode::Skipped;
+                }
+                if borrow_ways {
+                    if let Some(block) = scratch.index_way_block(len, reduce) {
+                        return BlockDecode::Ways(block);
+                    }
                 }
                 let parsed = match reduce {
                     Some(reduce) => scratch.parse_reduced_block(len, reduce),
@@ -502,6 +540,7 @@ enum BlockDecode {
     /// The caller's `skip` ruled the block out from its string table.
     Skipped,
     Block(PrimitiveBlock),
+    Ways(WayBlock),
     /// Not handled here: decode the blob with `osmpbf`.
     Declined,
 }
@@ -577,6 +616,9 @@ pub(crate) struct InflateScratch {
     /// group of it ([`InflateScratch::parse_reduced_block`]).
     reduced: Vec<u8>,
     reduced_group: Vec<u8>,
+    /// The index of a block of ways ([`InflateScratch::index_way_block`]),
+    /// between two such blocks.
+    way_index: WayBlockBuffers,
 }
 
 impl InflateScratch {
@@ -588,6 +630,7 @@ impl InflateScratch {
             prefix: Vec::new(),
             reduced: Vec::new(),
             reduced_group: Vec::new(),
+            way_index: WayBlockBuffers::default(),
         }
     }
 
@@ -625,6 +668,33 @@ impl InflateScratch {
             return Some(block);
         }
         parse_framed(&mut self.buffer, len)
+    }
+
+    /// Index the inflated block of `len` bytes as a block of ways
+    /// ([`wayblock::index_way_block`]). The [`WayBlock`] takes the buffer
+    /// the block was inflated into, and [`recycle_way_block`] brings it
+    /// back. `None`, with the block still in place, when the block is to be
+    /// parsed instead.
+    fn index_way_block(
+        &mut self,
+        len: usize,
+        reduce: Option<WayReduction<'_>>,
+    ) -> Option<WayBlock> {
+        let mut index = std::mem::take(&mut self.way_index);
+        index.clear_index();
+        let indexed = self
+            .block(len)
+            .and_then(|block| wayblock::index_way_block(block, FRAME_HEADROOM, reduce, &mut index));
+        match indexed {
+            Some(date_granularity) => {
+                index.data = std::mem::take(&mut self.buffer);
+                Some(WayBlock::new(index, date_granularity))
+            }
+            None => {
+                self.way_index = index;
+                None
+            }
+        }
     }
 
     /// Parse `block` without the ways `reduce` rules out; `None` when the
@@ -700,6 +770,28 @@ fn put_varint(out: &mut [u8], mut value: u64) -> usize {
 thread_local! {
     /// Per-thread inflate state and output buffer, reused across blocks.
     static INFLATE: RefCell<InflateScratch> = RefCell::new(InflateScratch::new());
+}
+
+/// Give the buffers of a [`WayBlock`] that has been processed back to this
+/// thread, for the next block it inflates and the next it indexes.
+pub(crate) fn recycle_way_block(block: WayBlock) {
+    let mut buffers = block.into_buffers();
+    // Not while the thread is shutting down, and not from inside a decode.
+    let _ = INFLATE.try_with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            return;
+        };
+        let data = std::mem::take(&mut buffers.data);
+        if data.capacity() > scratch.buffer.capacity() {
+            scratch.buffer = data;
+        }
+        let kept = &scratch.way_index;
+        if buffers.refs.capacity() + buffers.ways.capacity() + buffers.strings.capacity()
+            > kept.refs.capacity() + kept.ways.capacity() + kept.strings.capacity()
+        {
+            scratch.way_index = buffers;
+        }
+    });
 }
 
 /// Inflate a zlib stream into `scratch` and return the length of the result,
