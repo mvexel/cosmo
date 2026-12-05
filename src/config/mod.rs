@@ -253,13 +253,18 @@ pub struct RuntimeConfig {
 /// references are not in the input (typical of an extract cut without
 /// complete ways).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum MissingNodePolicy {
     /// Build the way from the nodes that were found, in order (the default).
     #[default]
     Shorten,
     /// Write no feature for the way, in any table.
     Drop,
+    /// Write no feature for a closed way in a table that does not take
+    /// closed ways as lines (`closed_way: linestring`); shorten every other
+    /// way
+    // The exact rule is on `pipeline::way_geometry`.
+    DropAreas,
 }
 
 impl MissingNodePolicy {
@@ -268,6 +273,7 @@ impl MissingNodePolicy {
         match self {
             MissingNodePolicy::Shorten => "shorten",
             MissingNodePolicy::Drop => "drop",
+            MissingNodePolicy::DropAreas => "drop-areas",
         }
     }
 }
@@ -281,8 +287,9 @@ pub struct MissingNodeCounts {
     pub missing_node_refs: u64,
     pub ways_with_missing_nodes: u64,
     /// Of `ways_with_missing_nodes`, the ways that [`MissingNodePolicy::Drop`]
-    /// kept out of the output and [`MissingNodePolicy::Shorten`] would have
-    /// written to at least one table. Always 0 under `Shorten`.
+    /// or [`MissingNodePolicy::DropAreas`] kept out of at least one table to
+    /// which [`MissingNodePolicy::Shorten`] would have written them. A way
+    /// counts once. Always 0 under `Shorten`.
     pub ways_dropped_missing_nodes: u64,
 }
 
@@ -297,6 +304,12 @@ impl MissingNodeCounts {
                 MissingNodePolicy::Drop => format!(
                     "None of those ways was written (--missing-nodes drop); {} of them \
                      would have been written from the nodes that remain.",
+                    self.ways_dropped_missing_nodes
+                ),
+                MissingNodePolicy::DropAreas => format!(
+                    "{} of those ways are closed ways that were not written as areas \
+                     (--missing-nodes drop-areas); the others were written from the nodes \
+                     that remain, or dropped when too few remained.",
                     self.ways_dropped_missing_nodes
                 ),
             };
@@ -1186,7 +1199,11 @@ table:
         assert_eq!(counts.ways_with_missing_nodes, 3);
         assert_eq!(counts.ways_dropped_missing_nodes, 2);
 
-        for policy in [MissingNodePolicy::Shorten, MissingNodePolicy::Drop] {
+        for policy in [
+            MissingNodePolicy::Shorten,
+            MissingNodePolicy::Drop,
+            MissingNodePolicy::DropAreas,
+        ] {
             let summary = counts.summary(policy).unwrap();
             assert!(
                 summary.starts_with("3 way(s) reference 4 node(s)"),
@@ -1196,7 +1213,7 @@ table:
             assert!(!summary.contains("  "), "{summary}");
             // What happened to the ways depends on the policy.
             assert_eq!(
-                summary.contains("were written from the nodes that remain"),
+                summary.contains("Those ways were written from the nodes that remain"),
                 policy == MissingNodePolicy::Shorten,
                 "{summary}"
             );
@@ -1206,10 +1223,19 @@ table:
                 policy == MissingNodePolicy::Drop,
                 "{summary}"
             );
+            assert_eq!(
+                summary.contains(
+                    "2 of those ways are closed ways that were not written as areas \
+                     (--missing-nodes drop-areas); the others were written"
+                ),
+                policy == MissingNodePolicy::DropAreas,
+                "{summary}"
+            );
         }
         assert_eq!(MissingNodePolicy::default(), MissingNodePolicy::Shorten);
         assert_eq!(MissingNodePolicy::Shorten.as_str(), "shorten");
         assert_eq!(MissingNodePolicy::Drop.as_str(), "drop");
+        assert_eq!(MissingNodePolicy::DropAreas.as_str(), "drop-areas");
 
         // A clone of the runtime shares the run's totals.
         let runtime = RuntimeConfig::default();

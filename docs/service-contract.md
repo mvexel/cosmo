@@ -242,7 +242,7 @@ Terminal record of a successful `convert`; nothing is emitted after it.
 - `missing_node_refs`, `ways_with_missing_nodes`: integers, always present, both
   `0` for a run in which every way node was found. See
   [Missing way nodes](#missing-way-nodes).
-- `missing_nodes`: `"shorten"` or `"drop"`, always present: the
+- `missing_nodes`: `"shorten"`, `"drop"` or `"drop-areas"`, always present: the
   `--missing-nodes` policy the run used. `ways_dropped_missing_nodes`: integer,
   always present, `0` under `shorten`. See
   [Missing way nodes](#missing-way-nodes).
@@ -305,8 +305,9 @@ digests of the artifacts it publishes.
 
 An input can contain ways that reference nodes it does not contain (an extract
 cut without complete ways, typically). Cosmo does not fail on them. What it
-writes for such a way is chosen with `convert --missing-nodes shorten|drop`
-(`COSMO_MISSING_NODES`); any other value is `invalid_arguments`.
+writes for such a way is chosen with
+`convert --missing-nodes shorten|drop|drop-areas` (`COSMO_MISSING_NODES`); any
+other value is `invalid_arguments`.
 
 - `shorten`, the default: a way is written from the nodes that were found, in
   order, or not at all when fewer than two remain or the remaining nodes no
@@ -317,24 +318,42 @@ writes for such a way is chosen with `convert --missing-nodes shorten|drop`
   ways and by no other.
 - `drop`: a way with at least one unresolved node reference is written to no
   table, whatever the table's geometry settings (lines, polygons, centroids).
+- `drop-areas`: decided per table. A way with at least one unresolved node
+  reference is not written to a table when (a) the way is closed, by its node
+  references as they are in the input (first reference equal to the last, at
+  least 4 references) or by what remains of it (first remaining coordinate
+  equal to the last), and (b) the table's `closed_way` is not `linestring`
+  (it is `polygon`, `centroid` or `false`). In every other case the way is
+  written to that table exactly as under `shorten`. Consequences: no polygon
+  and no closed-way centroid is built from a way with a missing node; a closed
+  way that lost its closing node is not written as a line by a table's `way`
+  setting unless that table has `closed_way: linestring`; an open way is
+  shortened, also when the table writes its centroid (`way: centroid`). The
+  second half of (a) covers an open way that passes through its first node
+  again and loses the nodes after it: what remains is a ring, which `shorten`
+  writes as a polygon and `drop-areas` does not.
 
-- `missing_nodes`: the policy the run used, `"shorten"` or `"drop"`.
+- `missing_nodes`: the policy the run used, `"shorten"`, `"drop"` or
+  `"drop-areas"`.
 - `ways_with_missing_nodes`: the number of ways selected by at least one table's
   filter that had one or more node references Cosmo could not resolve. A way
   counts once, however many tables selected it, and whether it was then written
-  shortened, dropped, or excluded by `--bbox`. The same under both policies.
+  shortened, dropped, or excluded by `--bbox`. The same under every policy.
 - `missing_node_refs`: the unresolved node references of those ways, summed. A
   missing node that a way visits twice counts twice, and one that two ways
-  share counts for each. The same under both policies.
-- `ways_dropped_missing_nodes`: under `drop`, the number of those ways that
-  `shorten` would have written to at least one table (two or more nodes
-  remain, they form a geometry the table accepts, and it passes `--bbox`): the
-  features the policy cost, counted per way, not per table. Always `0` under
-  `shorten`. `ways_with_missing_nodes - ways_dropped_missing_nodes` is then the
-  number of affected ways that neither policy writes.
+  share counts for each. The same under every policy.
+- `ways_dropped_missing_nodes`: under `drop` and `drop-areas`, the number of
+  those ways that the policy kept out of at least one table to which `shorten`
+  would have written them (two or more nodes remain, they form a geometry the
+  table accepts, and it passes `--bbox`): the features the policy cost,
+  counted per way, not per table. Under `drop-areas` such a way can still be
+  in another table, one with `closed_way: linestring`. Always `0` under
+  `shorten`. Under `drop`,
+  `ways_with_missing_nodes - ways_dropped_missing_nodes` is the number of
+  affected ways that no policy writes.
 
 Ways no table selected are never looked up and are not counted. Relations are
-not part of these totals and do not depend on the policy: under both, a
+not part of these totals and do not depend on the policy: under each, a
 relation is skipped whole when a member way with role `outer`, `inner` or no
 role is not in the input, or has a node that is not in the input, and the
 number of skipped relations is reported per reason (`missing way`, `missing
@@ -343,7 +362,7 @@ part of the geometry and are not looked up.
 
 When the totals are non-zero, exactly one `WARN` diagnostic summarizing them is
 emitted at the end of `extracting_features`; its message contains the two
-totals (under `drop` also `ways_dropped_missing_nodes`) and no path. (The first
+totals (under `drop` and `drop-areas` also `ways_dropped_missing_nodes`) and no path. (The first
 few affected ways are also reported one by one, with their IDs, as before.)
 Prefer the fields to parsing the message.
 

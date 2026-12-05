@@ -88,7 +88,7 @@ cosmo convert [OPTIONS]
 | `--all-tags` | | Include all OSM tags as JSON in addition to configured columns | false |
 | `--verbose` | `-v` | Enable detailed logging | false |
 | `--jobs <N>` | `-j` | Parallel processing threads | All CPUs |
-| `--missing-nodes <POLICY>` | | What to do with a way that references nodes the input does not contain: `shorten` or `drop` (see [Ways with missing nodes](#ways-with-missing-nodes)) | `shorten` |
+| `--missing-nodes <POLICY>` | | What to do with a way that references nodes the input does not contain: `shorten`, `drop` or `drop-areas` (see [Ways with missing nodes](#ways-with-missing-nodes)) | `shorten` |
 
 `--bbox` filters completed output geometries by intersection. It does not clip geometries, produce smaller PBF extracts, or preserve topology outside the input; use `osmium extract` before Cosmo when you need those guarantees.
 
@@ -149,10 +149,15 @@ An extract that was cut without complete ways (for example `osmium extract --str
 
 - `shorten` (default): the way is built from the nodes that were found, in their order, as if the others had never been part of it. It is not written when fewer than two nodes remain. What remains is treated like any other way: if its first and last remaining coordinates are equal it is a closed way (`closed_way` applies), otherwise an open way (`way` applies). So a road is written with a straight jump across the gap; a building that loses a corner is written as a polygon with that corner cut off; and a building that loses the node it starts and ends at is no longer closed, and becomes a line (or nothing, in a table with `way: false`).
 - `drop`: the way is not written, in any table and whatever the geometry setting (including centroids). Use it when a wrong shape is worse than a missing feature.
+- `drop-areas`: lines are shortened, areas are not written. A shortened road is a shorter road, but a building without a corner is a wrong shape. The decision is made per table, since tables can set `closed_way` differently. A way with a missing node is not written to a table when both hold:
+  1. the way is closed, judged by its node references as they are in the input (the first equals the last, and there are at least four), or what remains of it is closed (the first remaining coordinate equals the last);
+  2. the table's `closed_way` is `polygon`, `centroid` or `false`, that is, anything but `linestring`.
+
+  In every other case the way is written as under `shorten`: an open way in any table, and a closed way in a table with `closed_way: linestring`. So under `drop-areas` no polygon and no closed-way centroid is built from a way with a missing node; a building that lost the node it starts and ends at is not written as a line by the table's `way:` rule; and a table with `closed_way: false`, which asked for no closed ways, does not get the rest of one as a line either. The centroid of an open way (`way: centroid`) is still computed from the nodes that remain.
 
 Multipolygon relations do not depend on the option: a relation is skipped whole under either choice when one of its `outer`/`inner` member ways is not in the input or has a node that is not in the input.
 
-Cosmo warns about the first few affected ways and prints one summary at the end. With `--manifest` (or `--json-events`) the completion record has the numbers: `ways_with_missing_nodes`, `missing_node_refs`, the policy used (`missing_nodes`), and `ways_dropped_missing_nodes`, the number of ways that `drop` left out and `shorten` would have written. See [docs/service-contract.md](docs/service-contract.md#missing-way-nodes).
+Cosmo warns about the first few affected ways and prints one summary at the end. With `--manifest` (or `--json-events`) the completion record has the numbers: `ways_with_missing_nodes`, `missing_node_refs`, the policy used (`missing_nodes`), and `ways_dropped_missing_nodes`, the number of ways that `drop` or `drop-areas` left out of at least one table that `shorten` would have written them to. See [docs/service-contract.md](docs/service-contract.md#missing-way-nodes).
 
 ```bash
 cosmo convert -i clipped.osm.pbf -f examples/buildings.yaml -o buildings.parquet \

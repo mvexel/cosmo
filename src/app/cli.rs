@@ -180,7 +180,9 @@ pub struct ConvertArgs {
 
     /// What to do with a way that references nodes the input does not
     /// contain (typical of a clipped extract): `shorten` builds it from the
-    /// nodes that were found, `drop` writes no feature for it
+    /// nodes that were found, `drop` writes no feature for it, `drop-areas`
+    /// shortens lines and writes no feature for a closed way that a table
+    /// would turn into a polygon or centroid
     #[arg(
         long,
         value_enum,

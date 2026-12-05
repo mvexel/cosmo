@@ -836,7 +836,11 @@ that are not in the file. By default such a way is built from the nodes that
 remain, so a closed way that loses the node it starts and ends at is handled
 by `way`, not `closed_way`, and one that loses another node keeps its type
 with a corner cut off. Run `cosmo convert --missing-nodes drop` to leave such
-ways out instead; see
+ways out instead, or `--missing-nodes drop-areas` to leave out only the closed
+ones: with it, a closed way that has a missing node is written only by a table
+with `closed_way: linestring` (not with `polygon`, `centroid` or `false`, and
+not by the `way` setting when it lost the node it starts and ends at), while
+open ways are still shortened. See
 [Ways with missing nodes](../README.md#ways-with-missing-nodes).
 
 ### Relation Geometry
