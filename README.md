@@ -218,16 +218,17 @@ CSV with declared columns plus a WKT `geometry` column. Supports streaming to st
 
 MapRoulette is a platform for creating and managing OSM mapping tasks. Cosmo's `maproulette` format writes RFC 7464 records: each line starts with the record-separator byte and contains a FeatureCollection with one task feature, ready for MapRoulette's [line-by-line GeoJSON](https://learn.maproulette.org/en-US/documentation/line-by-line-geojson/) challenge upload.
 
+## Service integrations
+
+For asynchronous workers and other automation, see the [versioned subprocess contract](docs/service-contract.md). Use `--json-events` for JSONL progress on stderr and `convert --manifest PATH` for an atomic completion manifest.
+
 ## Documentation
 
 - **[Filter YAML Guide](docs/filter_yaml_guide.md)** - Complete reference for filter syntax, mappings, CEL expressions, and examples
 - **[Sink Development Guide](docs/sinks.md)** - How to implement new output formats
+- **[Subprocess Contract](docs/service-contract.md)** - Machine-readable events, failure classes, and completion manifests
 - **[Examples Directory](examples/)** - Sample filter configurations for common use cases
 
 ## License
 
 ISC
-
-### Service integrations
-
-For asynchronous workers and other automation, see the [versioned subprocess contract](docs/service-contract.md). Use `--json-events` for JSONL progress on stderr and `convert --manifest PATH` for an atomic completion manifest.

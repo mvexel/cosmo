@@ -1,11 +1,13 @@
 use crate::dsl::{parse_filter, FilterAst};
 use crate::expr::{compile_cel, CelProgram};
+use crate::failure::{self, Diagnostic};
 use crate::mapping::{Mapping, MappingConfig};
 use crate::metadata::MetadataField;
 use anyhow::Context;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -27,12 +29,27 @@ pub struct FiltersConfig {
 
 impl FiltersConfig {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let file = File::open(path)
-            .with_context(|| format!("failed to open filter configuration {}", path.display()))?;
-        serde_yaml::from_reader(file).with_context(|| {
-            format!(
-                "failed to parse filter configuration {} as YAML",
-                path.display()
+        // Read fully first so an unreadable file (environment) is never confused
+        // with unparsable content (input).
+        let mut bytes = Vec::new();
+        File::open(path)
+            .with_context(|| format!("failed to open filter configuration {}", path.display()))
+            .map_err(failure::environment)?
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("failed to read filter configuration {}", path.display()))
+            .map_err(failure::environment)?;
+        serde_yaml::from_slice(&bytes).map_err(|error| {
+            // serde_yaml messages describe content and position only, never the file path.
+            let mut diagnostic = Diagnostic::new(error.to_string());
+            if let Some(location) = error.location() {
+                diagnostic = diagnostic.location(location.line(), location.column());
+            }
+            failure::config(
+                diagnostic,
+                anyhow::Error::new(error).context(format!(
+                    "failed to parse filter configuration {} as YAML",
+                    path.display()
+                )),
             )
         })
     }
@@ -52,21 +69,25 @@ impl FiltersConfig {
 
         // If single table: syntax provided, add it
         if let Some(ref single_table) = self.table {
-            let table_name = single_table
-                .name
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Single table must have a name field"))?;
+            let table_name = single_table.name.as_ref().ok_or_else(|| {
+                config_error(Diagnostic::new("Single table must have a name field"))
+            })?;
 
             if tables.contains_key(table_name) {
-                anyhow::bail!(
-                    "Duplicate table name '{table_name}' in both 'table:' and 'tables:' syntax"
-                );
+                return Err(config_error(
+                    Diagnostic::new(format!(
+                        "Duplicate table name '{table_name}' in both 'table:' and 'tables:' syntax"
+                    ))
+                    .table(table_name),
+                ));
             }
             tables.insert(table_name.clone(), single_table.clone());
         }
 
         if tables.is_empty() {
-            anyhow::bail!("Config must define at least one table (use 'table:' or 'tables:')");
+            return Err(config_error(Diagnostic::new(
+                "Config must define at least one table (use 'table:' or 'tables:')",
+            )));
         }
 
         Ok(tables)
@@ -78,30 +99,62 @@ impl FiltersConfig {
 
         // Compile mappings first (they may be referenced by columns)
         for (name, config) in &self.mappings {
-            let mapping = Mapping::compile(name.clone(), config)?;
+            let mapping = Mapping::compile(name.clone(), config).map_err(|error| {
+                failure::config(Diagnostic::new(format!("{error:#}")).mapping(name), error)
+            })?;
             mappings.insert(name.clone(), mapping);
         }
 
-        // Normalize to multi-table structure
-        let raw_tables = self.normalize_tables()?;
+        // Normalize to multi-table structure. Sorted, so that when several tables
+        // are invalid the one reported does not depend on hash order.
+        let mut raw_tables: Vec<_> = self.normalize_tables()?.into_iter().collect();
+        raw_tables.sort_by(|a, b| a.0.cmp(&b.0));
+        validate_output_file_names(&raw_tables)?;
 
         // Compile all tables
         let mut compiled_tables = HashMap::new();
         for (table_name, table_config) in raw_tables {
             let filter = match &table_config.filter {
-                FilterInput::Dsl(s) => parse_filter(s)
-                    .map_err(|e| anyhow::anyhow!("Filter error in table '{table_name}': {e}"))?,
+                FilterInput::Dsl(s) => parse_filter(s).map_err(|e| {
+                    config_error(
+                        Diagnostic::new(format!("Filter error in table '{table_name}': {e}"))
+                            .table(&table_name),
+                    )
+                })?,
                 FilterInput::EmptyMap(map) if map.is_empty() => FilterAst::True,
                 FilterInput::EmptyMap(_) => {
-                    anyhow::bail!(
-                        "Filter error in table '{table_name}': filter must be a string DSL expression or an empty map"
-                    );
+                    return Err(config_error(
+                        Diagnostic::new(format!(
+                            "Filter error in table '{table_name}': filter must be a string DSL expression or an empty map"
+                        ))
+                        .table(&table_name),
+                    ));
                 }
             };
 
             let mut columns = Vec::new();
+            let mut column_names = std::collections::HashSet::new();
             for col in &table_config.columns {
-                let source = parse_column_source(&col.source, col.col_type, &mappings)?;
+                if !column_names.insert(col.name.as_str()) {
+                    return Err(config_error(
+                        Diagnostic::new(format!(
+                            "Duplicate column name '{}' in table '{table_name}'",
+                            col.name
+                        ))
+                        .table(&table_name)
+                        .column(&col.name),
+                    ));
+                }
+                let source =
+                    parse_column_source(&col.source, col.col_type, &mappings).map_err(|error| {
+                        // The legacy message does not name the table/column; carry them structurally.
+                        failure::config(
+                            Diagnostic::new(format!("{error:#}"))
+                                .table(&table_name)
+                                .column(&col.name),
+                            error,
+                        )
+                    })?;
                 columns.push(CompiledColumn {
                     name: col.name.clone(),
                     source,
@@ -124,6 +177,51 @@ impl FiltersConfig {
             mappings,
         })
     }
+}
+
+/// With more than one table, each is written to `<output dir>/<table>.<ext>`, so
+/// names must be distinct files inside that directory on any filesystem. A single
+/// table is written to the supplied output path and its name is never a file name.
+fn validate_output_file_names(sorted_tables: &[(String, TableConfig)]) -> anyhow::Result<()> {
+    if sorted_tables.len() < 2 {
+        return Ok(());
+    }
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    for (name, _) in sorted_tables {
+        validate_table_name(name)?;
+        // Case-insensitive filesystems would silently merge these into one file.
+        if let Some(other) = seen.insert(name.to_lowercase(), name) {
+            return Err(config_error(
+                Diagnostic::new(format!(
+                    "Table names '{other}' and '{name}' differ only by case and would share an output file"
+                ))
+                .table(name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A table name used as a file name must be a single ordinary path component.
+fn validate_table_name(name: &str) -> anyhow::Result<()> {
+    let problem = if name.is_empty() {
+        "must not be empty"
+    } else if name == "." || name == ".." {
+        "must not be '.' or '..'"
+    } else if name.contains(['/', '\\', '\0']) {
+        "must not contain path separators or NUL"
+    } else {
+        return Ok(());
+    };
+    Err(config_error(
+        Diagnostic::new(format!("Invalid table name '{name}': {problem}")).table(name),
+    ))
+}
+
+/// A configuration error whose human message is already path-free.
+fn config_error(diagnostic: Diagnostic) -> anyhow::Error {
+    let message = diagnostic.message.clone();
+    failure::config(diagnostic, anyhow::anyhow!(message))
 }
 
 pub const LARGE_INPUT_WARNING_BYTES: u64 = 5 * 1024 * 1024 * 1024; // 5 GB
@@ -1097,5 +1195,115 @@ table:
         assert!(!table.geometry.way.enabled());
         assert!(table.geometry.closed_way.enabled());
         assert!(table.geometry.processes_ways());
+    }
+
+    // ============================================
+    // Classification and structured diagnostics
+    // ============================================
+
+    fn diagnostic_for(yaml: &str) -> Diagnostic {
+        let config: FiltersConfig = serde_yaml::from_str(yaml).unwrap();
+        let error = config.compile().err().expect("config must be rejected");
+        assert_eq!(failure::classify(&error), failure::FailureClass::Input);
+        let diagnostics = failure::diagnostics(&error);
+        assert_eq!(diagnostics.len(), 1);
+        diagnostics[0].clone()
+    }
+
+    #[test]
+    fn compile_errors_carry_table_and_column_structurally() {
+        let filter = diagnostic_for("tables: {trees: {filter: 'natural=', columns: []}}");
+        assert_eq!(filter.table.as_deref(), Some("trees"));
+        assert_eq!(filter.column, None);
+        assert!(filter.message.starts_with("Filter error in table 'trees'"));
+
+        let column = diagnostic_for(
+            "tables: {trees: {filter: 'natural=tree', columns: [{name: kind, source: 'mapping:nope'}]}}",
+        );
+        assert_eq!(column.table.as_deref(), Some("trees"));
+        assert_eq!(column.column.as_deref(), Some("kind"));
+        assert_eq!(column.message, "Unknown mapping: nope");
+
+        let mapping = diagnostic_for(
+            "mappings: {m: {rules: [{match: 'natural=', value: x}]}}\ntables: {t: {filter: 'a=b', columns: []}}",
+        );
+        assert_eq!(mapping.mapping.as_deref(), Some("m"));
+        assert_eq!(mapping.table, None);
+
+        let empty = diagnostic_for("tables: {}");
+        assert_eq!((empty.table, empty.line), (None, None));
+    }
+
+    #[test]
+    fn table_names_must_be_a_single_path_component() {
+        let table = "{filter: 'a=b', columns: []}";
+        for name in ["../escape", "a/b", "a\\b", "..", ".", ""] {
+            let yaml = format!("tables: {{'{name}': {table}, zz: {table}}}");
+            let diagnostic = diagnostic_for(&yaml);
+            assert_eq!(diagnostic.table.as_deref(), Some(name));
+            assert!(diagnostic.message.starts_with("Invalid table name"));
+            // A single table is written to the output path itself; its name is free.
+            let single: FiltersConfig =
+                serde_yaml::from_str(&format!("tables: {{'{name}': {table}}}")).unwrap();
+            assert!(single.compile().is_ok(), "{name}");
+        }
+        let single: FiltersConfig =
+            serde_yaml::from_str("table: {name: 'osm/trees', filter: 'a=b', columns: []}").unwrap();
+        assert!(single.compile().is_ok());
+        let mixed = diagnostic_for(&format!(
+            "table: {{name: 'x/y', filter: 'a=b', columns: []}}\ntables: {{t: {table}}}"
+        ));
+        assert_eq!(mixed.table.as_deref(), Some("x/y"));
+
+        let case = diagnostic_for(&format!("tables: {{a: {table}, B: {table}, A: {table}}}"));
+        assert_eq!(case.table.as_deref(), Some("a"));
+        assert!(case.message.contains("differ only by case"));
+        let one_case: FiltersConfig =
+            serde_yaml::from_str(&format!("tables: {{a: {table}, b: {table}}}")).unwrap();
+        assert!(one_case.compile().is_ok());
+
+        // Several invalid tables: always the first in sorted order.
+        for _ in 0..20 {
+            let both = diagnostic_for(
+                "tables: {zz: {filter: 'a=', columns: []}, aa: {filter: 'b=', columns: []}, mm: {filter: 'c=', columns: []}}",
+            );
+            assert_eq!(both.table.as_deref(), Some("aa"));
+        }
+    }
+
+    #[test]
+    fn duplicate_column_names_are_rejected_at_compile_time() {
+        let diagnostic = diagnostic_for(
+            "tables: {t: {filter: 'a=b', columns: [{name: x, source: 'tag:a'}, {name: y, source: b}, {name: x, source: c}]}}",
+        );
+        assert_eq!(diagnostic.table.as_deref(), Some("t"));
+        assert_eq!(diagnostic.column.as_deref(), Some("x"));
+        assert_eq!(diagnostic.message, "Duplicate column name 'x' in table 't'");
+        let ok: FiltersConfig =
+            serde_yaml::from_str("tables: {'my table.v2': {filter: 'a=b', columns: []}}").unwrap();
+        assert!(ok.compile().is_ok());
+    }
+
+    #[test]
+    fn load_separates_unreadable_files_from_invalid_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = FiltersConfig::load(&dir.path().join("missing.yaml")).unwrap_err();
+        assert_eq!(
+            failure::classify(&missing),
+            failure::FailureClass::Environment
+        );
+        assert!(failure::diagnostics(&missing).is_empty());
+
+        let path = dir.path().join("filters.yaml");
+        std::fs::write(&path, "tables:\n  trees:\n    geometry: [oops\n").unwrap();
+        let invalid = FiltersConfig::load(&path).unwrap_err();
+        assert_eq!(failure::classify(&invalid), failure::FailureClass::Input);
+        let diagnostic = &failure::diagnostics(&invalid)[0];
+        assert!(diagnostic.line.is_some() && diagnostic.column_number.is_some());
+        let dir_text = dir.path().to_str().unwrap();
+        assert!(!diagnostic.message.contains(dir_text));
+        // The human message still names the file, exactly as before.
+        assert!(format!("{invalid:#}").contains(dir_text));
+        assert!(format!("{invalid:#}").ends_with(&diagnostic.message));
     }
 }

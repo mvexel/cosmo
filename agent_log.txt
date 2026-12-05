@@ -1,0 +1,88 @@
+cosmo agent log
+===============
+
+2026-12-04  Subprocess contract hardening (branch feat/service-contract-hardening)
+--------------------------------------------------------------------------------
+
+Context
+- Commit 04bd2e3 added a subprocess contract so the sibling repo ../cosmo-service
+  can run cosmo as a child process: `--json-events` (NDJSON on stderr) and
+  `convert --manifest PATH`. The authoritative description is
+  docs/service-contract.md. The overall plan is in _agents/hosted-service-plan.md
+  (git-ignored).
+- This change came out of an architecture review of that plan plus two
+  independent code reviews. Work was done by a dev agent, reviewed twice by
+  separate reviewer agents (the second one exercised the binary), with an
+  architect lead adjudicating. Final review verdict: PASS.
+
+What changed
+- src/failure.rs (new): `Failure` marker carrying a class (input / environment /
+  internal) and optional config diagnostics. `classify()` uses typed errors in
+  the anyhow chain (explicit marker, osmpbf error kind, std::io::Error, and I/O
+  wrapped by serde_json/csv/arrow). No string matching. Unclassified = internal.
+- `failed` events: added `class`, `retryable` (true only for environment),
+  `diagnostics[]` for config failures (path-free `message`, optional `table`,
+  `column`, `mapping`, `line`, `column_number`), and code `internal_error`.
+- `progress` events: stable `counter_id`, `unit`, `total` (null unless an earlier
+  pass already counted it). No extra pass was added to obtain totals.
+- Panic in JSON mode: hook writes one `failed` record, blocks all further
+  emission, and calls process::exit(101). Destructors are skipped, so temp files
+  may remain; the caller owns scratch cleanup. Human mode keeps the default hook.
+- stderr hygiene in JSON mode: strict RUST_LOG parsing (bad directives become
+  WARN diagnostics), `completed` is the last record, one write per line, numeric
+  tracing fields keep their JSON types, `--json-events=...` handled pre-parse.
+- Manifest: temp file created only at publication, normal umask permissions,
+  rejects aliasing the output path / output dir / node cache and dangling
+  symlinks; AlreadyExists at publication is class input.
+- Config: duplicate column names are a compile error for all formats. With more
+  than one table, names must be usable as file names and must not differ only
+  by simple case. Single-table configs have no name restriction. Tables compile
+  in sorted order so the reported error is deterministic.
+- Non-UTF-8 output paths are rejected up front when --json-events or --manifest
+  is used.
+
+Verification (as reported by the dev and re-run by the second reviewer)
+- cargo fmt --check clean; cargo clippy --all-targets -- -D warnings clean;
+  cargo test: 234 unit, 37 pbf_integration, 13 service_contract, all passing.
+- Human-mode stdout/stderr/exit code compared against a build of 04bd2e3 and
+  found identical apart from the intended changes listed in CHANGELOG.md.
+- Panic path tested end to end with a debug-build-only trigger,
+  COSMO_DEBUG_PANIC_AT_BLOCK=N (cfg(debug_assertions); absent from release
+  binaries). The panic test is skipped under `cargo test --release`.
+
+Things a future session should know
+- CLAUDE.md is a symlink to AGENTS.md; edit AGENTS.md.
+- Conversion orchestration still lives in src/main.rs, which is why failure
+  classification and manifest logic are threaded through the CLI entrypoint and
+  contract tests must spawn the binary.
+- `--node-cache PATH` is only used in dense mode, is truncated and rewritten on
+  every run, and has no header tying it to an input. There is no cache reuse.
+- The 3-block fixture cannot reveal event-ordering problems; the panic test
+  builds a 300-block input by repeating the fixture.
+- Failure paths that still default to `internal` include thread-pool init,
+  poisoned locks/channel errors, geometry WKB/WKT conversion, non-I/O
+  Arrow/Parquet errors, runtime CEL evaluation errors, and plain anyhow! errors
+  from pipeline/multipolygon code.
+
+Known gaps (not fixed)
+- Table names that collide only under Unicode normalization or full case folding
+  (straße/STRASSE, NFC vs NFD) still share one output file on case-insensitive
+  or normalizing filesystems, and the run reports success. A robust fix is to
+  compare file identity (or use create_new) when opening multi-table outputs.
+- A PBF truncated at a blob boundary, or an empty file, converts "successfully".
+  The caller must verify input size or digest.
+- The CSV sink accepts a column named `geometry` and would write a duplicate
+  header.
+- Data outputs are not fsynced; the manifest is not a durability proof.
+- Third-party crates were not audited for direct stderr writes.
+- `validate` does not catch format-specific errors (e.g. a GeoParquet column
+  named `geometry`); those surface in `convert` as class input.
+
+Follow-ups
+- Split into lib.rs plus a thin main.rs inside this crate (internal, no API
+  promise), starting with an I/O-free config parse/compile module. Separate
+  change; see _agents/hosted-service-plan.md.
+- Node-cache reuse keyed to an input snapshot (needs a cache header and a
+  read-only open mode); likely required for acceptable per-job cost in the
+  hosted service.
+- Collect multiple config errors per validation instead of stopping at the first.

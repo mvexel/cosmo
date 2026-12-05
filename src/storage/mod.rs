@@ -208,6 +208,7 @@ fn dense_cache_file_size(max_nodes: u64, label: &str) -> Result<u64> {
     max_nodes
         .checked_mul(NODE_SIZE as u64)
         .with_context(|| format!("NodeStore: {label} size overflow"))
+        .map_err(crate::failure::input)
 }
 
 fn default_dense_temp_dir() -> PathBuf {
@@ -240,12 +241,12 @@ fn ensure_dense_cache_space(dir: &Path, file_size: u64) -> Result<()> {
     {
         let available = available_bytes(dir)?;
         if available < file_size {
-            return Err(anyhow!(
+            return Err(crate::failure::environment(anyhow!(
                 "NodeStore: not enough free space for dense cache in {}: need {:.1} GiB, available {:.1} GiB; set --node-cache to a path on a larger filesystem or use --node-cache-mode sparse",
                 dir.display(),
                 bytes_to_gib(file_size),
                 bytes_to_gib(available)
-            ));
+            )));
         }
     }
 
@@ -350,9 +351,9 @@ impl SparseNodeStoreWriter {
         if let Some(last_id) = self.last_id {
             if id < last_id {
                 self.is_sorted = false;
-                return Err(anyhow!(
+                return Err(crate::failure::input(anyhow!(
                     "NodeStore: Node IDs are out of order for sparse cache; run `osmium sort` to sort by type then id"
-                ));
+                )));
             }
         }
         self.last_id = Some(id);
@@ -438,10 +439,10 @@ impl SparseNodeStoreReader {
 impl DenseNodeStoreWriter {
     fn put(&mut self, id: u64, lat: f64, lon: f64) -> Result<()> {
         if id >= self.max_nodes {
-            return Err(anyhow!(
+            return Err(crate::failure::input(anyhow!(
                 "NodeStore: Node ID {id} exceeds node_cache_max_nodes ({}); increase --node-cache-max-nodes or use --node-cache-mode memory",
                 self.max_nodes
-            ));
+            )));
         }
 
         let offset = (id as usize) * NODE_SIZE;

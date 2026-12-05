@@ -125,11 +125,12 @@ fn resolve_auto_mode(
             });
         }
 
-        return Err(anyhow!(
+        // Deterministic for this input and these arguments.
+        return Err(crate::failure::input(anyhow!(
             "node cache auto mode cannot select a safe cache: input node IDs are not sorted, sparse cache is unavailable, and max node ID {} exceeds --node-cache-max-nodes {}; use --node-cache-mode memory or increase --node-cache-max-nodes",
             stats.max_node_id,
             configured_dense_max_nodes
-        ));
+        )));
     }
 
     if !dense_within_limit {

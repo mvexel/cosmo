@@ -3,6 +3,7 @@ mod config;
 mod dsl;
 mod events;
 mod expr;
+mod failure;
 mod mapping;
 mod metadata;
 mod multipolygon;
@@ -24,20 +25,26 @@ use app::{
 use config::{FiltersConfig, RuntimeConfig};
 
 fn main() -> ExitCode {
-    let json_events = std::env::args_os().any(|arg| arg == "--json-events");
-    events::enable(json_events);
+    // Clap owns the flag. This argv scan exists only so a command line Clap
+    // rejects can still be reported as JSON; it is discarded after parsing.
+    events::enable(std::env::args_os().any(|arg| {
+        arg.to_str()
+            .is_some_and(|arg| arg == "--json-events" || arg.starts_with("--json-events="))
+    }));
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
-            if json_events && error.use_stderr() {
-                events::emit(
-                    serde_json::json!({"event": "failed", "code": "invalid_arguments", "message": error.to_string()}),
-                );
+            if events::enabled() && error.use_stderr() {
+                events::emit(events::invalid_arguments(error.to_string()));
                 return ExitCode::from(2);
             }
             error.exit();
         }
     };
+    events::enable(cli.json_events);
+    if events::enabled() {
+        events::install_panic_hook();
+    }
     let failure_code = match &cli.command {
         Commands::Validate(_) => "validation_failed",
         Commands::Convert(_) => "conversion_failed",
@@ -45,10 +52,8 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            if json_events {
-                events::emit(
-                    serde_json::json!({"event": "failed", "code": failure_code, "message": format!("{e:#}")}),
-                );
+            if events::enabled() {
+                events::emit(events::failed(failure_code, &e));
             } else {
                 eprintln!("Error: {e:#}");
             }
@@ -69,18 +74,30 @@ fn run(cli: Cli) -> Result<()> {
         tracing::Level::WARN
     };
 
-    let filter = tracing_subscriber::EnvFilter::builder()
-        .with_default_directive(level.into())
-        .from_env_lossy();
-    if cli.json_events {
+    let builder = tracing_subscriber::EnvFilter::builder().with_default_directive(level.into());
+    if events::enabled() {
         use tracing_subscriber::prelude::*;
+        // `from_env_lossy` reports bad RUST_LOG directives as plain text on stderr,
+        // which would corrupt the event stream. Same lossy result, reported as JSON.
+        let (filter, ignored) =
+            json_log_filter(&builder, &std::env::var("RUST_LOG").unwrap_or_default());
         tracing_subscriber::registry()
             .with(filter)
             .with(events::JsonLayer)
             .init();
+        for (directive, reason) in ignored {
+            // Emitted directly: the filter being configured must not be able to hide it.
+            events::emit(serde_json::json!({
+                "event": "diagnostic", "level": "WARN",
+                "fields": {
+                    "message": format!("ignoring invalid RUST_LOG directive: {reason}"),
+                    "directive": directive
+                }
+            }));
+        }
     } else {
         tracing_subscriber::fmt()
-            .with_env_filter(filter)
+            .with_env_filter(builder.from_env_lossy())
             .with_writer(std::io::stderr)
             .init();
     }
@@ -91,13 +108,31 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// Parse RUST_LOG like `from_env_lossy`, but return rejected directives (with the
+/// parser's reason) instead of printing them.
+fn json_log_filter(
+    builder: &tracing_subscriber::filter::Builder,
+    directives: &str,
+) -> (tracing_subscriber::EnvFilter, Vec<(String, String)>) {
+    let mut valid = Vec::new();
+    let mut ignored = Vec::new();
+    for directive in directives.split(',').filter(|s| !s.is_empty()) {
+        match builder.parse(directive) {
+            Ok(_) => valid.push(directive),
+            Err(error) => ignored.push((directive.to_owned(), error.to_string())),
+        }
+    }
+    // Every directive was accepted on its own, so the lossy parser has nothing to print.
+    (builder.parse_lossy(valid.join(",")), ignored)
+}
+
 fn run_validate(args: ValidateArgs) -> Result<()> {
     if !args.filters.exists() {
-        anyhow::bail!(
+        return Err(failure::environment(anyhow::anyhow!(
             "Filter configuration file not found: {:?}\n\
              Hint: Check the path or set COSMO_FILTERS environment variable.",
             args.filters
-        );
+        )));
     }
 
     /*
@@ -164,18 +199,18 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     ******************
     */
     if !args.input.exists() {
-        anyhow::bail!(
+        return Err(failure::environment(anyhow::anyhow!(
             "Input PBF file not found: {:?}\n\
              Hint: Check the path or set COSMO_INPUT environment variable.",
             args.input
-        );
+        )));
     }
     if !args.filters.exists() {
-        anyhow::bail!(
+        return Err(failure::environment(anyhow::anyhow!(
             "Filter configuration file not found: {:?}\n\
              Hint: Check the path or set COSMO_FILTERS environment variable.",
             args.filters
-        );
+        )));
     }
 
     /*
@@ -246,10 +281,13 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             let ext = args.output.extension()?.to_str()?;
             OutputFormat::from_extension(ext)
         })
-        .context("CLI: Could not detect output format from extension; use --format")?;
+        .context("CLI: Could not detect output format from extension; use --format")
+        .map_err(failure::input)?;
 
     if args.geoparquet_version.is_some() && format != OutputFormat::GeoParquet {
-        anyhow::bail!("CLI: --geoparquet-version requires GeoParquet output");
+        return Err(failure::input(anyhow::anyhow!(
+            "CLI: --geoparquet-version requires GeoParquet output"
+        )));
     }
     let geoparquet_version = args.geoparquet_version.unwrap_or_default();
 
@@ -259,10 +297,24 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     ************************
     */
     let outputs = events::output_paths(&compiled, &args.output, format);
+    // Completion records are only built for the subprocess contract; a plain CLI
+    // run never depends on being able to describe its outputs as JSON.
+    let report_completion = events::enabled() || args.manifest.is_some();
+    if report_completion {
+        events::check_reportable(&outputs)?;
+    }
     let manifest = args
         .manifest
         .as_ref()
-        .map(|path| events::ManifestWriter::new(path, &outputs))
+        .map(|path| {
+            // Everything this run writes: per-table files, the (multi-table)
+            // output directory itself, and an explicit node cache file.
+            let mut reserved: Vec<&std::path::Path> =
+                outputs.values().map(|p| p.as_path()).collect();
+            reserved.push(&args.output);
+            reserved.extend(args.node_cache.as_deref());
+            events::ManifestWriter::new(path, &reserved)
+        })
         .transpose()?;
     events::phase("initializing_outputs");
     let sinks = if compiled.tables.len() == 1 {
@@ -321,17 +373,6 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     // Close writers before reporting file sizes or publishing a success manifest.
     drop(sinks);
     let elapsed = start.elapsed();
-    let artifacts = events::artifacts(&outputs, &match_counts)?;
-    let completion = serde_json::json!({
-        "event": "completed", "schema_version": 1,
-        "cosmo_version": env!("CARGO_PKG_VERSION"),
-        "format": format.metadata().canonical_name,
-        "elapsed_seconds": elapsed.as_secs_f64(), "artifacts": artifacts
-    });
-    if let Some(manifest) = manifest {
-        manifest.finish(&completion)?;
-    }
-    events::emit(completion);
     let total_features: u64 = match_counts.values().sum();
     tracing::info!(
         "Done! Processed {} total features in {:.2}s ({} features/s)",
@@ -341,6 +382,21 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     );
     for (table_name, count) in &match_counts {
         tracing::info!("  - Table '{}': {} features", table_name, count);
+    }
+
+    // `completed` is the terminal record: nothing is emitted after it.
+    if report_completion {
+        let artifacts = events::artifacts(&outputs, &match_counts)?;
+        let completion = serde_json::json!({
+            "event": "completed", "schema_version": 1,
+            "cosmo_version": env!("CARGO_PKG_VERSION"),
+            "format": format.metadata().canonical_name,
+            "elapsed_seconds": elapsed.as_secs_f64(), "artifacts": artifacts
+        });
+        if let Some(manifest) = manifest {
+            manifest.finish(&completion)?;
+        }
+        events::emit(completion);
     }
 
     Ok(())
