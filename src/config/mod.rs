@@ -163,12 +163,12 @@ impl FiltersConfig {
                 });
             }
 
-            let compiled_table = CompiledTable {
-                name: table_name.clone(),
+            let compiled_table = CompiledTable::new(
+                table_name.clone(),
                 filter,
                 columns,
-                geometry: table_config.geometry.clone(),
-            };
+                table_config.geometry.clone(),
+            );
 
             compiled_tables.insert(table_name, compiled_table);
         }
@@ -584,8 +584,29 @@ pub struct CompiledTable {
     #[allow(dead_code)]
     pub name: String,
     pub filter: FilterAst,
+    /// `filter.uses_metadata()`, computed once: the extraction passes ask for
+    /// every element.
+    pub filter_uses_metadata: bool,
     pub columns: Vec<CompiledColumn>,
     pub geometry: GeometryConfig,
+}
+
+impl CompiledTable {
+    /// Build a table, deriving the fields that are computed from the filter.
+    pub fn new(
+        name: String,
+        filter: FilterAst,
+        columns: Vec<CompiledColumn>,
+        geometry: GeometryConfig,
+    ) -> Self {
+        Self {
+            name,
+            filter_uses_metadata: filter.uses_metadata(),
+            filter,
+            columns,
+            geometry,
+        }
+    }
 }
 
 pub struct CompiledColumn {

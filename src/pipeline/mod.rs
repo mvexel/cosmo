@@ -249,14 +249,14 @@ pub fn build_feature_row(
 }
 
 fn table_filter_matches(
-    filter: &crate::dsl::FilterAst,
+    table: &crate::config::CompiledTable,
     tags: &HashMap<String, String>,
     metadata: Option<&MetadataFields>,
 ) -> bool {
-    if filter.uses_metadata() {
-        evaluate_filter_with_context(filter, &FilterContext { tags, metadata })
+    if table.filter_uses_metadata {
+        evaluate_filter_with_context(&table.filter, &FilterContext { tags, metadata })
     } else {
-        evaluate_filter(filter, tags)
+        evaluate_filter(&table.filter, tags)
     }
 }
 
@@ -278,7 +278,7 @@ pub(crate) fn selecting_relation_tables<'a>(
             if !table.geometry.relation {
                 return false;
             }
-            let fields = if table.filter.uses_metadata() {
+            let fields = if table.filter_uses_metadata {
                 Some(get_or_insert_observed_metadata(
                     metadata,
                     metadata_availability,
@@ -287,7 +287,7 @@ pub(crate) fn selecting_relation_tables<'a>(
             } else {
                 None
             };
-            table_filter_matches(&table.filter, tags, fields)
+            table_filter_matches(table, tags, fields)
         })
         .collect()
 }
@@ -357,7 +357,7 @@ pub(crate) fn observe_skipped_block(
         config
             .tables
             .values()
-            .filter(|table| table.filter.uses_metadata())
+            .filter(|table| table.filter_uses_metadata)
     };
     let nodes = scope.nodes && metadata_tables().any(|table| table.geometry.node);
     let ways = scope.ways && metadata_tables().any(|table| table.geometry.processes_ways());
@@ -519,15 +519,15 @@ pub fn process_block_collect(
                         continue;
                     }
 
-                    let matches_filter = if table.filter.uses_metadata() {
+                    let matches_filter = if table.filter_uses_metadata {
                         let metadata_ref = get_or_insert_observed_metadata(
                             &mut metadata,
                             metadata_availability,
                             || build_metadata_from_info(node.id(), ElementType::Node, &node.info()),
                         );
-                        table_filter_matches(&table.filter, &tag_map, Some(metadata_ref))
+                        table_filter_matches(table, &tag_map, Some(metadata_ref))
                     } else {
-                        table_filter_matches(&table.filter, &tag_map, None)
+                        table_filter_matches(table, &tag_map, None)
                     };
 
                     if matches_filter {
@@ -573,7 +573,7 @@ pub fn process_block_collect(
                         continue;
                     }
 
-                    let matches_filter = if table.filter.uses_metadata() {
+                    let matches_filter = if table.filter_uses_metadata {
                         if !metadata_loaded {
                             metadata = node
                                 .info()
@@ -581,9 +581,9 @@ pub fn process_block_collect(
                             observe_metadata(metadata_availability, metadata.as_ref());
                             metadata_loaded = true;
                         }
-                        table_filter_matches(&table.filter, &tag_map, metadata.as_ref())
+                        table_filter_matches(table, &tag_map, metadata.as_ref())
                     } else {
-                        table_filter_matches(&table.filter, &tag_map, None)
+                        table_filter_matches(table, &tag_map, None)
                     };
 
                     if matches_filter {
@@ -624,15 +624,15 @@ pub fn process_block_collect(
                         continue;
                     }
 
-                    let matches_filter = if table.filter.uses_metadata() {
+                    let matches_filter = if table.filter_uses_metadata {
                         let metadata_ref = get_or_insert_observed_metadata(
                             &mut metadata,
                             metadata_availability,
                             || build_metadata_from_info(way.id(), ElementType::Way, &way.info()),
                         );
-                        table_filter_matches(&table.filter, &tag_map, Some(metadata_ref))
+                        table_filter_matches(table, &tag_map, Some(metadata_ref))
                     } else {
-                        table_filter_matches(&table.filter, &tag_map, None)
+                        table_filter_matches(table, &tag_map, None)
                     };
 
                     if !matches_filter {
@@ -808,15 +808,15 @@ pub fn process_block_nodes_only_collect(
                         continue;
                     }
 
-                    let matches_filter = if table.filter.uses_metadata() {
+                    let matches_filter = if table.filter_uses_metadata {
                         let metadata_ref = get_or_insert_observed_metadata(
                             &mut metadata,
                             metadata_availability,
                             || build_metadata_from_info(node.id(), ElementType::Node, &node.info()),
                         );
-                        table_filter_matches(&table.filter, &tag_map, Some(metadata_ref))
+                        table_filter_matches(table, &tag_map, Some(metadata_ref))
                     } else {
-                        table_filter_matches(&table.filter, &tag_map, None)
+                        table_filter_matches(table, &tag_map, None)
                     };
 
                     if matches_filter {
@@ -862,7 +862,7 @@ pub fn process_block_nodes_only_collect(
                         continue;
                     }
 
-                    let matches_filter = if table.filter.uses_metadata() {
+                    let matches_filter = if table.filter_uses_metadata {
                         if !metadata_loaded {
                             metadata = node
                                 .info()
@@ -870,9 +870,9 @@ pub fn process_block_nodes_only_collect(
                             observe_metadata(metadata_availability, metadata.as_ref());
                             metadata_loaded = true;
                         }
-                        table_filter_matches(&table.filter, &tag_map, metadata.as_ref())
+                        table_filter_matches(table, &tag_map, metadata.as_ref())
                     } else {
-                        table_filter_matches(&table.filter, &tag_map, None)
+                        table_filter_matches(table, &tag_map, None)
                     };
 
                     if matches_filter {
@@ -1052,12 +1052,12 @@ mod tests {
         let mut tables = HashMap::new();
         tables.insert(
             "test".to_string(),
-            CompiledTable {
-                name: "test".to_string(),
-                filter: crate::dsl::FilterAst::True,
-                columns: Vec::new(),
-                geometry: crate::config::GeometryConfig::default(),
-            },
+            CompiledTable::new(
+                "test".to_string(),
+                crate::dsl::FilterAst::True,
+                Vec::new(),
+                crate::config::GeometryConfig::default(),
+            ),
         );
         let config = CompiledConfig {
             tables,
@@ -1099,12 +1099,12 @@ mod tests {
         let mut tables = HashMap::new();
         tables.insert(
             "test".to_string(),
-            CompiledTable {
-                name: "test".to_string(),
-                filter: crate::dsl::FilterAst::True,
-                columns: Vec::new(),
-                geometry: crate::config::GeometryConfig::default(),
-            },
+            CompiledTable::new(
+                "test".to_string(),
+                crate::dsl::FilterAst::True,
+                Vec::new(),
+                crate::config::GeometryConfig::default(),
+            ),
         );
         let config = CompiledConfig {
             tables,
@@ -1172,12 +1172,12 @@ mod tests {
         let mut tables = HashMap::new();
         tables.insert(
             "test".to_string(),
-            CompiledTable {
-                name: "test".to_string(),
-                filter: crate::dsl::FilterAst::True,
-                columns: Vec::new(),
-                geometry: crate::config::GeometryConfig::default(),
-            },
+            CompiledTable::new(
+                "test".to_string(),
+                crate::dsl::FilterAst::True,
+                Vec::new(),
+                crate::config::GeometryConfig::default(),
+            ),
         );
         let config = CompiledConfig {
             tables,
@@ -1211,12 +1211,12 @@ mod tests {
         let mut tables = HashMap::new();
         tables.insert(
             "test".to_string(),
-            CompiledTable {
-                name: "test".to_string(),
-                filter: crate::dsl::FilterAst::True,
-                columns: Vec::new(),
-                geometry: crate::config::GeometryConfig::default(),
-            },
+            CompiledTable::new(
+                "test".to_string(),
+                crate::dsl::FilterAst::True,
+                Vec::new(),
+                crate::config::GeometryConfig::default(),
+            ),
         );
         let config = CompiledConfig {
             tables,
@@ -1250,12 +1250,12 @@ mod tests {
         let mut tables = HashMap::new();
         tables.insert(
             "test".to_string(),
-            CompiledTable {
-                name: "test".to_string(),
-                filter: crate::dsl::FilterAst::True,
-                columns: Vec::new(),
-                geometry: crate::config::GeometryConfig::default(),
-            },
+            CompiledTable::new(
+                "test".to_string(),
+                crate::dsl::FilterAst::True,
+                Vec::new(),
+                crate::config::GeometryConfig::default(),
+            ),
         );
         let config = CompiledConfig {
             tables,
@@ -1288,12 +1288,12 @@ mod tests {
         let mut tables = HashMap::new();
         tables.insert(
             "test".to_string(),
-            CompiledTable {
-                name: "test".to_string(),
-                filter: crate::dsl::FilterAst::True,
-                columns: Vec::new(),
-                geometry: crate::config::GeometryConfig::default(),
-            },
+            CompiledTable::new(
+                "test".to_string(),
+                crate::dsl::FilterAst::True,
+                Vec::new(),
+                crate::config::GeometryConfig::default(),
+            ),
         );
         let config = CompiledConfig {
             tables,

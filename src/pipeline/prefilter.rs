@@ -783,15 +783,15 @@ mod tests {
     // ---- BlockPrefilter ----
 
     fn table(filter: &str, relation: bool) -> CompiledTable {
-        CompiledTable {
-            name: "t".to_string(),
-            filter: parse_filter(filter).unwrap(),
-            columns: Vec::new(),
-            geometry: crate::config::GeometryConfig {
+        CompiledTable::new(
+            "t".to_string(),
+            parse_filter(filter).unwrap(),
+            Vec::new(),
+            crate::config::GeometryConfig {
                 relation,
                 ..Default::default()
             },
-        }
+        )
     }
 
     fn string_table(strings: &[&str]) -> Vec<Vec<u8>> {
