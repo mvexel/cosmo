@@ -705,13 +705,42 @@ impl PersistedNodeStore {
         }
     }
 
-    #[inline]
+    /// The plain lookup: the reference that the hinted lookup must match.
+    #[cfg(test)]
     pub(super) fn get(&self, id: u64) -> Option<(f64, f64)> {
         if let Some(reader) = &self.compressed {
             return reader
                 .get(&self.mmap, id)
                 .map(|(lon, lat)| unpack_coords(compressed::pack_fixed(lon, lat)));
         }
+        self.find(id).map(|(_, packed)| unpack_coords(packed))
+    }
+
+    /// [`Self::get`], reusing where the caller's previous lookup landed.
+    #[inline]
+    pub(super) fn get_hinted(
+        &self,
+        id: u64,
+        position: &mut u64,
+        block: &mut Option<compressed::BlockHint>,
+    ) -> Option<(f64, f64)> {
+        if let Some(reader) = &self.compressed {
+            return reader
+                .get_hinted(&self.mmap, id, block)
+                .map(|(lon, lat)| unpack_coords(compressed::pack_fixed(lon, lat)));
+        }
+        let near = super::find_near(self.count, *position, id, |index| self.entry(index).0);
+        let (found, packed) = match near {
+            Some(found) => (found, self.entry(found).1),
+            None => self.find(id)?,
+        };
+        *position = found;
+        Some(unpack_coords(packed))
+    }
+
+    /// Binary search of the sparse entries: position and packed coordinates.
+    #[inline]
+    fn find(&self, id: u64) -> Option<(u64, i64)> {
         let mut low = 0u64;
         let mut high = self.count;
         while low < high {
@@ -720,7 +749,7 @@ impl PersistedNodeStore {
             match mid_id.cmp(&id) {
                 std::cmp::Ordering::Less => low = mid + 1,
                 std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => return Some(unpack_coords(packed)),
+                std::cmp::Ordering::Equal => return Some((mid, packed)),
             }
         }
         None

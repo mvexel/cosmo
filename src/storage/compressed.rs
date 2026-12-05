@@ -818,6 +818,7 @@ pub(super) struct CompressedReader {
 }
 
 /// One block as the index describes it.
+#[derive(Clone, Copy)]
 struct BlockRef {
     first_id: u64,
     /// Byte range within the data section.
@@ -825,6 +826,17 @@ struct BlockRef {
     end: usize,
     /// Number of nodes.
     len: usize,
+}
+
+/// The block the last lookup of a thread landed in, as
+/// [`CompressedReader::get_hinted`] keeps it between lookups.
+#[derive(Clone, Copy)]
+pub(in crate::storage) struct BlockHint {
+    number: usize,
+    block: BlockRef,
+    /// First node ID of the block after this one; `u64::MAX` for the last
+    /// block. The block holds exactly the stored IDs in `first_id..upper`.
+    upper: u64,
 }
 
 impl CompressedReader {
@@ -1039,37 +1051,100 @@ impl CompressedReader {
     }
 
     /// `(lon, lat)` in 1e-7 degrees. `bytes` is the mapping given to `open`.
-    #[inline]
+    /// The plain lookup: the reference that [`Self::get_hinted`] must match.
+    #[cfg(test)]
     pub(super) fn get(&self, bytes: &[u8], id: u64) -> Option<(i32, i32)> {
         if id < self.min_id || id > self.max_id || self.block_count == 0 {
             return None;
         }
         match self.lookup(bytes, id) {
             Ok(found) => found,
+            Err(Corrupt) => self.found_corrupt(id),
+        }
+    }
+
+    /// [`CompressedReader::get`] for a caller that looks up many IDs in a
+    /// row and keeps `hint` between its calls (start with `None`).
+    ///
+    /// The refs of a way are mostly nodes created together, so the block
+    /// that answered the last lookup, or the one after it, usually answers
+    /// the next one: then the two binary searches of the block index (the
+    /// larger part of a lookup, and the part that misses the CPU cache) are
+    /// skipped. The answer is the one `get` gives: a block holds exactly the
+    /// stored IDs from its first ID up to the next block's first ID, which
+    /// is the range the index search selects it for.
+    #[inline]
+    pub(super) fn get_hinted(
+        &self,
+        bytes: &[u8],
+        id: u64,
+        hint: &mut Option<BlockHint>,
+    ) -> Option<(i32, i32)> {
+        if id < self.min_id || id > self.max_id || self.block_count == 0 {
+            return None;
+        }
+        match self.lookup_hinted(bytes, id, hint) {
+            Ok(found) => found,
             Err(Corrupt) => {
-                if !self.corrupt.swap(true, Ordering::Relaxed) {
-                    tracing::error!(
-                        "Node cache file is corrupt (found while looking up node {id}); the run will fail"
-                    );
-                }
-                None
+                *hint = None;
+                self.found_corrupt(id)
             }
         }
     }
 
+    #[cold]
+    fn found_corrupt(&self, id: u64) -> Option<(i32, i32)> {
+        if !self.corrupt.swap(true, Ordering::Relaxed) {
+            tracing::error!(
+                "Node cache file is corrupt (found while looking up node {id}); the run will fail"
+            );
+        }
+        None
+    }
+
     #[inline]
     fn lookup(&self, bytes: &[u8], id: u64) -> Checked<Option<(i32, i32)>> {
-        let block = self.locate(bytes, id)?;
+        let block = self.block_at(bytes, self.locate(bytes, id)?)?.block;
+        self.lookup_in(bytes, &block, id)
+    }
+
+    #[inline]
+    fn lookup_hinted(
+        &self,
+        bytes: &[u8],
+        id: u64,
+        hint: &mut Option<BlockHint>,
+    ) -> Checked<Option<(i32, i32)>> {
+        let located = match *hint {
+            Some(last) if last.block.first_id <= id && id < last.upper => last,
+            // Past the last block used: try its successor before searching.
+            Some(last) if id >= last.upper && last.number + 1 < self.block_count => {
+                let next = self.block_at(bytes, last.number + 1)?;
+                if id < next.upper {
+                    next
+                } else {
+                    self.block_at(bytes, self.locate(bytes, id)?)?
+                }
+            }
+            _ => self.block_at(bytes, self.locate(bytes, id)?)?,
+        };
+        *hint = Some(located);
+        self.lookup_in(bytes, &located.block, id)
+    }
+
+    #[inline]
+    fn lookup_in(&self, bytes: &[u8], block: &BlockRef, id: u64) -> Checked<Option<(i32, i32)>> {
         let data = &bytes[self.data.clone()];
         match self.codec {
-            Codec::For => lookup_for(data, &block, id),
-            Codec::Delta => lookup_delta(data, &block, id),
+            Codec::For => lookup_for(data, block, id),
+            Codec::Delta => lookup_delta(data, block, id),
         }
     }
 
-    /// The block whose ID range contains `id`; `min_id <= id <= max_id`.
+    /// The number of the block whose ID range contains `id`;
+    /// `min_id <= id <= max_id`.
     #[inline]
-    fn locate(&self, bytes: &[u8], id: u64) -> Checked<BlockRef> {
+    fn locate(&self, bytes: &[u8], id: u64) -> Checked<usize> {
         let top = &bytes[self.top.clone()];
         let (mut low, mut high) = (0, top.len() / 8);
         while low < high {
@@ -1097,23 +1172,37 @@ impl CompressedReader {
             }
         }
         let block = low.checked_sub(1).filter(|&block| block >= group_start);
-        let block = block.ok_or(Corrupt)?;
+        block.ok_or(Corrupt)
+    }
 
-        // Entry `block + 1` exists: the index ends with a sentinel.
-        let entry = block * INDEX_ENTRY_SIZE as usize;
+    /// Block `number` (below `block_count`) as the index describes it.
+    #[inline]
+    fn block_at(&self, bytes: &[u8], number: usize) -> Checked<BlockHint> {
+        let index = &bytes[self.index.clone()];
+        // Entry `number + 1` exists: the index ends with a sentinel.
+        let entry = number * INDEX_ENTRY_SIZE as usize;
         let start = u64_at(index, entry + 8);
         let end = u64_at(index, entry + 24);
         if start > end || end > self.data_len as u64 {
             return Err(Corrupt);
         }
-        Ok(BlockRef {
-            first_id: u64_at(index, entry),
-            start: start as usize,
-            end: end as usize,
-            len: if block + 1 == self.block_count {
-                self.last_block_len
+        let is_last = number + 1 == self.block_count;
+        Ok(BlockHint {
+            number,
+            block: BlockRef {
+                first_id: u64_at(index, entry),
+                start: start as usize,
+                end: end as usize,
+                len: if is_last {
+                    self.last_block_len
+                } else {
+                    self.block_size
+                },
+            },
+            upper: if is_last {
+                u64::MAX
             } else {
-                self.block_size
+                u64_at(index, entry + INDEX_ENTRY_SIZE as usize)
             },
         })
     }

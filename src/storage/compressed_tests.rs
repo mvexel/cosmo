@@ -86,6 +86,37 @@ fn assert_matches_sparse(nodes: &[Node], block_sizes: &[u32]) {
     }
 }
 
+/// The hinted lookup of every persisted layout answers like the plain one
+/// (see `lookup_tests`), at block sizes that put the probes in the first
+/// block, the last block, a short last block and a single block.
+#[test]
+fn hinted_lookups_match_plain_lookups_in_every_persisted_layout() {
+    let mut rng = Rng(0xC0FF_EE11_2233_4455);
+    let dir = tempfile::tempdir().unwrap();
+    for count in [0usize, 1, 65, 600] {
+        for max_gap in [2u64, 100_000] {
+            let nodes = random_nodes(&mut rng, count, max_gap, 5_000);
+            let ids: Vec<u64> = nodes.iter().map(|node| node.0).collect();
+            let mut layouts = vec![NodeCacheLayout::Sparse];
+            for codec in CODECS {
+                for block_size in [1u32, 2, 64, 300] {
+                    layouts.push(NodeCacheLayout::Compressed { codec, block_size });
+                }
+            }
+            for layout in layouts {
+                let cache = build(dir.path(), "hinted", layout, &nodes);
+                let reader = open(dir.path(), &cache);
+                crate::storage::lookup_tests::assert_hinted_matches_plain(
+                    &reader,
+                    &ids,
+                    &format!("{layout:?}, {count} nodes, gaps to {max_gap}"),
+                );
+                reader.check_integrity().unwrap();
+            }
+        }
+    }
+}
+
 fn random_nodes(rng: &mut Rng, count: usize, max_gap: u64, coord_range: u64) -> Vec<Node> {
     let mut id = rng.below(1 << 33);
     let (mut lon, mut lat) = (0i64, 0i64);
