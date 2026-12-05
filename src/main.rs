@@ -304,6 +304,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             .unwrap_or(runtime_defaults.node_cache_max_nodes),
         all_tags: args.all_tags,
         bbox: args.bbox,
+        missing_nodes: Arc::default(),
     });
 
     // Log bbox filter if active
@@ -394,6 +395,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     ************************
     */
     let needs_nodes = needs_node_store_compiled(&compiled);
+    let missing_nodes = Arc::clone(&runtime.missing_nodes);
     let start = std::time::Instant::now();
     let match_counts = process_pbf(
         &args,
@@ -435,11 +437,14 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     // `completed` is the terminal record: nothing is emitted after it.
     if report_completion {
         let artifacts = events::artifacts(&outputs, &match_counts)?;
+        let missing_nodes = missing_nodes.snapshot();
         let completion = serde_json::json!({
             "event": "completed", "schema_version": 1,
             "cosmo_version": env!("CARGO_PKG_VERSION"),
             "format": format.metadata().canonical_name,
-            "elapsed_seconds": elapsed.as_secs_f64(), "artifacts": artifacts
+            "elapsed_seconds": elapsed.as_secs_f64(), "artifacts": artifacts,
+            "missing_node_refs": missing_nodes.missing_node_refs,
+            "ways_with_missing_nodes": missing_nodes.ways_with_missing_nodes
         });
         if let Some(manifest) = manifest {
             manifest.finish(&completion)?;

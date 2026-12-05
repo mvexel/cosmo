@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::{
-    ClosedWayMode, ColumnSource, CompiledColumn, CompiledConfig, RuntimeConfig, WayGeometryMode,
+    ClosedWayMode, ColumnSource, CompiledColumn, CompiledConfig, MissingNodeCounts, RuntimeConfig,
+    WayGeometryMode,
 };
 use crate::dsl::{evaluate_filter, evaluate_filter_with_context, FilterContext, TagSource};
 use crate::expr::{cel_value_to_string, evaluate_cel};
@@ -557,6 +558,8 @@ pub fn process_block_collect(
         .values()
         .any(|table| table.geometry.processes_ways() && table.may_match_untagged);
     let mut tag_buffer = TagBuffer::new();
+    // Counted per block, added to the run totals once at the end.
+    let mut missing_nodes = MissingNodeCounts::default();
 
     for element in block.elements() {
         match element {
@@ -678,6 +681,7 @@ pub fn process_block_collect(
                     continue;
                 }
                 let mut metadata: Option<MetadataFields> = None;
+                let mut missing_nodes_counted = false;
 
                 for (table_name, table) in &config.tables {
                     if !table.geometry.processes_ways() {
@@ -710,6 +714,12 @@ pub fn process_block_collect(
                         static MISSING_NODE_WARNINGS: AtomicU64 = AtomicU64::new(0);
                         let count = MISSING_NODE_WARNINGS.fetch_add(1, Ordering::Relaxed);
                         let missing = ref_count - coords.len();
+                        // Once per way, however many tables selected it.
+                        if !missing_nodes_counted {
+                            missing_nodes_counted = true;
+                            missing_nodes.ways_with_missing_nodes += 1;
+                            missing_nodes.missing_node_refs += missing as u64;
+                        }
                         if count < 5 {
                             tracing::warn!(
                                 "Way {} has {}/{} missing node references",
@@ -825,6 +835,7 @@ pub fn process_block_collect(
     if let (Some(totals), Some(observations)) = (metadata_totals, metadata_observations.as_ref()) {
         totals.record_all(observations);
     }
+    runtime.missing_nodes.add(missing_nodes);
     Ok(rows)
 }
 

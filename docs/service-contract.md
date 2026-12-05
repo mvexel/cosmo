@@ -111,6 +111,9 @@ Terminal record of a successful `convert`; nothing is emitted after it.
   tables. Each has `table`, `path`, `features`, and `bytes` (size on disk after
   the writer closed). Paths retain the supplied path's relative/absolute
   convention. Streamed artifacts have null `path` and `bytes`.
+- `missing_node_refs`, `ways_with_missing_nodes`: integers, always present, both
+  `0` for a run in which every way node was found. See
+  [Missing way nodes](#missing-way-nodes).
 
 A successful `index-nodes` also ends with `completed`, carrying
 `elapsed_seconds` and a `node_cache` object instead of `format`/`artifacts`;
@@ -118,6 +121,41 @@ see [Persisted node cache](#persisted-node-cache).
 
 There are **no checksums** of outputs in `completed` or the manifest. The service computes
 digests of the artifacts it publishes.
+
+#### Missing way nodes
+
+An input can contain ways that reference nodes it does not contain (an extract
+cut without complete ways, typically). Cosmo does not fail on them: a way is
+written from the nodes that were found, in order, or dropped when fewer than
+two remain or the remaining nodes no longer form a geometry its table accepts.
+Which ways are written and with what geometry is not changed by the reporting
+described here.
+
+- `ways_with_missing_nodes`: the number of ways selected by at least one table's
+  filter that had one or more node references Cosmo could not resolve. A way
+  counts once, however many tables selected it, and whether it was then written
+  shortened, dropped, or excluded by `--bbox`.
+- `missing_node_refs`: the unresolved node references of those ways, summed. A
+  missing node that a way visits twice counts twice, and one that two ways
+  share counts for each.
+
+Ways no table selected are never looked up and are not counted. Relations are
+not part of these totals: a relation with a missing member node or way is
+skipped whole, and the number of skipped relations is reported per reason as
+`WARN` diagnostics.
+
+When the totals are non-zero, exactly one `WARN` diagnostic summarizing them is
+emitted at the end of `extracting_features`; its message contains the two
+totals and no path. (The first few affected ways are also reported one by one,
+with their IDs, as before.) Prefer the fields to parsing the message.
+
+The totals do not depend on the node cache: sparse, dense, memory, and a
+persisted cache (`--node-cache-file`) all report a node that is not in the
+input as missing, so the same input and filters give the same two numbers in
+every mode. A nodes-only run looks up no way nodes and reports `0` for both.
+
+These fields were added within schema version 1; consumers ignore unknown
+fields, so a consumer that predates them is unaffected.
 
 ### `failed`
 
@@ -385,8 +423,8 @@ a job would get. A missing input file is `indexing_failed`/`environment`.
   `prescanning_nodes` and `indexing_nodes` phases do not run.
   `--node-cache-mode`, `--node-cache`, and `--node-cache-max-nodes` are ignored.
 - Output is the same as with `--node-cache-mode sparse`, whatever the layout
-  of the file (lookups return the same coordinates; a node missing from the
-  input is missing, where the dense mode would report it at 0,0).
+  of the file (lookups return the same coordinates, and a node missing from
+  the input is missing, as in every other mode).
 - When a table enables relation geometry, the member ways of the selected
   relations are still read from the input and held in memory, as before. On an
   input sorted by type only the way section is read for this.

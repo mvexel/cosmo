@@ -1077,6 +1077,12 @@ fn index_nodes_failures_are_classified_and_publish_nothing() {
 /// A minimal PBF of plain nodes, one uncompressed data block per entry of
 /// `blocks`, optionally declaring `Sort.Type_then_ID`.
 fn node_pbf(declare_sorted: bool, blocks: &[&[i64]]) -> Vec<u8> {
+    test_pbf(declare_sorted, blocks, &[])
+}
+
+/// [`node_pbf`] followed by one block of ways. Each way is (id, tagged, node
+/// refs); a tagged way carries `highway=road`.
+fn test_pbf(declare_sorted: bool, blocks: &[&[i64]], ways: &[(i64, bool, &[i64])]) -> Vec<u8> {
     fn varint(out: &mut Vec<u8>, mut value: u64) {
         while value >= 0x80 {
             out.push((value as u8 & 0x7f) | 0x80);
@@ -1128,7 +1134,149 @@ fn node_pbf(declare_sorted: bool, blocks: &[&[i64]]) -> Vec<u8> {
         bytes(&mut block, 2, &group);
         blob(&mut out, "OSMData", &block);
     }
+    if !ways.is_empty() {
+        let mut strings = Vec::new();
+        for string in ["", "highway", "road"] {
+            bytes(&mut strings, 1, string.as_bytes());
+        }
+        let mut group = Vec::new();
+        for &(id, tagged, refs) in ways {
+            let mut way = Vec::new();
+            varint(&mut way, 1 << 3);
+            varint(&mut way, id as u64);
+            if tagged {
+                bytes(&mut way, 2, &[1]); // keys: "highway"
+                bytes(&mut way, 3, &[2]); // vals: "road"
+            }
+            let mut deltas = Vec::new();
+            let mut previous = 0;
+            for &node in refs {
+                let delta: i64 = node - previous;
+                varint(&mut deltas, ((delta << 1) ^ (delta >> 63)) as u64);
+                previous = node;
+            }
+            bytes(&mut way, 8, &deltas);
+            bytes(&mut group, 3, &way);
+        }
+        let mut block = Vec::new();
+        bytes(&mut block, 1, &strings);
+        bytes(&mut block, 2, &group);
+        blob(&mut out, "OSMData", &block);
+    }
     out
+}
+
+#[test]
+fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
+    const SUMMARY: &str = "2 way(s) reference 3 node(s) that are not in the input";
+    let dir = tempfile::tempdir().unwrap();
+    // Two tables select the same ways: a way must still count once.
+    let filters = filters_in(
+        dir.path(),
+        &format!("{WAYS}  again:\n    filter: 'highway'\n    geometry:\n      way: linestring\n    columns: []\n"),
+    );
+    let input = dir.path().join("clipped.osm.pbf");
+    let ways: &[(i64, bool, &[i64])] = &[
+        (10, true, &[1, 2, 3]),      // complete
+        (11, true, &[1, 99, 2, 98]), // two refs missing: written from nodes 1 and 2
+        (12, true, &[97, 3]),        // one ref missing: one node left, dropped
+        (13, false, &[96, 95]),      // selected by no table: never looked up
+    ];
+    fs::write(&input, test_pbf(true, &[&[1, 2], &[3, 4]], ways)).unwrap();
+    let cache = dir.path().join("clipped.nodecache");
+    let built = index_nodes(&input, &cache).output().unwrap();
+    assert!(built.status.success(), "{:?}", events(&built));
+
+    let summaries = |events: &[Value]| -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| e["event"] == "diagnostic")
+            .filter_map(|e| e["fields"]["message"].as_str())
+            .filter(|message| message.contains("way(s) reference"))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // Every node store reports the same totals.
+    let store_options: [&[&str]; 5] = [
+        &[],
+        &["--node-cache-mode", "memory"],
+        &["--node-cache-mode", "sparse"],
+        &["--node-cache-mode", "dense"],
+        &["--node-cache-file", cache.to_str().unwrap()],
+    ];
+    for (run, options) in store_options.iter().enumerate() {
+        let outputs = dir.path().join(format!("out-{run}"));
+        let manifest = dir.path().join(format!("manifest-{run}.json"));
+        let output = convert_plain(&input, &filters, &outputs)
+            .args(["--format", "geojsonl", "--manifest"])
+            .arg(&manifest)
+            .args(*options)
+            .output()
+            .unwrap();
+        let events = events(&output);
+        assert!(output.status.success(), "{options:?}: {events:?}");
+
+        let completed = events.last().unwrap();
+        assert_eq!(completed["event"], "completed");
+        assert_eq!(completed["ways_with_missing_nodes"], 2, "{options:?}");
+        assert_eq!(completed["missing_node_refs"], 3, "{options:?}");
+        let manifest: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(completed, &manifest);
+
+        // Reporting changes nothing about what is written: per table, the
+        // complete way and the shortened one.
+        for artifact in completed["artifacts"].as_array().unwrap() {
+            assert_eq!(artifact["features"], 2, "{options:?}");
+            let lines = sorted_lines(Path::new(artifact["path"].as_str().unwrap()));
+            let lengths: Vec<usize> = lines
+                .iter()
+                .map(|line| {
+                    let feature: Value = serde_json::from_str(line).unwrap();
+                    feature["geometry"]["coordinates"].as_array().unwrap().len()
+                })
+                .collect();
+            assert!(
+                lengths == [2, 3] || lengths == [3, 2],
+                "{options:?}: {lines:?}"
+            );
+        }
+
+        let seen = summaries(&events);
+        assert_eq!(seen.len(), 1, "{options:?}: {seen:?}");
+        assert!(seen[0].starts_with(SUMMARY), "{}", seen[0]);
+        assert!(!seen[0].contains('/') && !seen[0].contains("clipped"));
+        let warn = events
+            .iter()
+            .find(|e| e["fields"]["message"] == seen[0].as_str())
+            .unwrap();
+        assert_eq!(warn["level"], "WARN");
+    }
+
+    // A clean run: both totals present as the number 0, and no summary.
+    let manifest = dir.path().join("clean.json");
+    let clean = convert(&filters, &dir.path().join("clean"), &manifest)
+        .output()
+        .unwrap();
+    let events = events(&clean);
+    assert!(clean.status.success(), "{events:?}");
+    let completed = events.last().unwrap();
+    assert_eq!(completed["missing_node_refs"].as_u64(), Some(0));
+    assert_eq!(completed["ways_with_missing_nodes"].as_u64(), Some(0));
+    assert!(summaries(&events).is_empty());
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(completed, &manifest);
+
+    // Nodes only: no way node is looked up, and the fields are still there.
+    let nodes_only = filters_in(dir.path(), FILTERS);
+    let output = convert_plain(&fixture(), &nodes_only, &dir.path().join("trees.geojsonl"))
+        .output()
+        .unwrap();
+    let events = self::events(&output);
+    assert!(output.status.success(), "{events:?}");
+    let completed = events.last().unwrap();
+    assert_eq!(completed["missing_node_refs"].as_u64(), Some(0));
+    assert_eq!(completed["ways_with_missing_nodes"].as_u64(), Some(0));
 }
 
 #[test]

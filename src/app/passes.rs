@@ -891,6 +891,10 @@ pub(crate) fn pass2_process(
     for (reason, count) in failures.iter() {
         tracing::warn!("Skipped {} relation(s): {}", count, reason);
     }
+    // One summary per run; the per-way warnings above it stop after a few.
+    if let Some(summary) = processor.runtime.missing_nodes.snapshot().summary() {
+        tracing::warn!("{}", summary);
+    }
     Ok(counts)
 }
 

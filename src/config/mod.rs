@@ -11,6 +11,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 #[cfg(test)]
 use tempfile::NamedTempFile;
@@ -237,6 +239,61 @@ pub struct RuntimeConfig {
     pub all_tags: bool,
     /// Optional bounding box filter: [min_lon, min_lat, max_lon, max_lat]
     pub bbox: Option<[f64; 4]>,
+    /// Run totals of way node references the node store could not resolve.
+    /// Not configuration: it travels with the runtime because extraction
+    /// already has it everywhere, and `completed` reports it.
+    #[serde(skip)]
+    pub missing_nodes: Arc<MissingNodeTotals>,
+}
+
+/// Way node references that the node store could not resolve (the same in
+/// every node cache mode), counted over the ways some table's filter selected. A way counts once however many
+/// tables selected it; each unresolved reference of such a way counts, so a
+/// node the way visits twice counts twice.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MissingNodeCounts {
+    pub missing_node_refs: u64,
+    pub ways_with_missing_nodes: u64,
+}
+
+impl MissingNodeCounts {
+    /// The one per-run diagnostic, or `None` for a clean run. No paths, no IDs.
+    pub fn summary(self) -> Option<String> {
+        (self.ways_with_missing_nodes > 0).then(|| {
+            format!(
+                "{} way(s) reference {} node(s) that are not in the input (typical of an \
+                 extract cut without complete ways). Those ways were written from the nodes \
+                 that remain, or dropped when too few remained.",
+                self.ways_with_missing_nodes, self.missing_node_refs
+            )
+        })
+    }
+}
+
+/// [`MissingNodeCounts`] for a whole run. Workers count per block and add
+/// once per block; nothing here is touched per element.
+#[derive(Debug, Default)]
+pub struct MissingNodeTotals {
+    missing_node_refs: AtomicU64,
+    ways_with_missing_nodes: AtomicU64,
+}
+
+impl MissingNodeTotals {
+    pub fn add(&self, block: MissingNodeCounts) {
+        if block.ways_with_missing_nodes > 0 {
+            self.missing_node_refs
+                .fetch_add(block.missing_node_refs, Ordering::Relaxed);
+            self.ways_with_missing_nodes
+                .fetch_add(block.ways_with_missing_nodes, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot(&self) -> MissingNodeCounts {
+        MissingNodeCounts {
+            missing_node_refs: self.missing_node_refs.load(Ordering::Relaxed),
+            ways_with_missing_nodes: self.ways_with_missing_nodes.load(Ordering::Relaxed),
+        }
+    }
 }
 
 impl Default for RuntimeConfig {
@@ -247,6 +304,7 @@ impl Default for RuntimeConfig {
             node_cache_max_nodes: DEFAULT_MAX_NODES,
             all_tags: false,
             bbox: None,
+            missing_nodes: Arc::default(),
         }
     }
 }
@@ -1055,6 +1113,39 @@ table:
         };
         assert!(err.contains("Unknown metadata field 'meta:unknown'"));
         assert!(err.contains("supported fields"));
+    }
+
+    #[test]
+    fn missing_node_totals_sum_blocks_and_summarize_only_when_non_zero() {
+        let totals = MissingNodeTotals::default();
+        assert_eq!(totals.snapshot(), MissingNodeCounts::default());
+        assert_eq!(totals.snapshot().summary(), None);
+
+        totals.add(MissingNodeCounts::default());
+        totals.add(MissingNodeCounts {
+            missing_node_refs: 3,
+            ways_with_missing_nodes: 2,
+        });
+        totals.add(MissingNodeCounts {
+            missing_node_refs: 1,
+            ways_with_missing_nodes: 1,
+        });
+        let counts = totals.snapshot();
+        assert_eq!(counts.missing_node_refs, 4);
+        assert_eq!(counts.ways_with_missing_nodes, 3);
+
+        let summary = counts.summary().unwrap();
+        assert!(
+            summary.starts_with("3 way(s) reference 4 node(s)"),
+            "{summary}"
+        );
+        assert!(!summary.contains('/') && !summary.contains(".pbf"));
+        assert!(!summary.contains("  "), "{summary}");
+
+        // A clone of the runtime shares the run's totals.
+        let runtime = RuntimeConfig::default();
+        runtime.clone().missing_nodes.add(counts);
+        assert_eq!(runtime.missing_nodes.snapshot(), counts);
     }
 
     #[test]
