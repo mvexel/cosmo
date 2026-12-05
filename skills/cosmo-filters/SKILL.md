@@ -173,7 +173,7 @@ The format is chosen when running, not in the YAML, but people ask, and the choi
 
 | Format | Choose it when | Notes |
 |---|---|---|
-| GeoParquet (`.parquet`) | Analysis in DuckDB, GeoPandas, QGIS; large results | Typed columns, compact. Written as GeoParquet 2.0 by default; older readers may need the CLI's `--geoparquet-version 1.1.0`. Unparseable numbers become null. |
+| GeoParquet (`.parquet`) | Analysis in DuckDB, GeoPandas, QGIS; large results | Typed columns, compact. Written as GeoParquet 2.0 by default; older readers may need the CLI's `--geoparquet-version 1.1.0`. Unparseable numbers become null. Cosmo 0.3.0 and earlier write `tags`, `meta` and `refs` columns empty (null) in GeoParquet; later versions write them as JSON text. With an older version, use GeoJSONL for those columns. |
 | GeoJSONL (`.geojsonl`) | Streaming, line-by-line processing, piping into tippecanoe | One feature per line. Can stream to stdout (`-o -`) for a single table. |
 | GeoJSON (`.geojson`) | Small results to drop into a web map or geojson.io | One FeatureCollection; gets unwieldy for large results. |
 | CSV (`.csv`) | Spreadsheets, or as the nearest thing to Overpass `[out:csv]` | Declared columns in alphabetical order (not the order listed), then a WKT `geometry` column. |
