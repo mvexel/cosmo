@@ -555,6 +555,8 @@ fn extract(
         progress.inc(1);
         #[cfg(debug_assertions)]
         crate::events::debug_panic_trigger();
+        #[cfg(debug_assertions)]
+        crate::oom::debug_trigger();
         match block {
             Some(block) => output.send_block(processor.process_block(block)?),
             None => Ok(()),

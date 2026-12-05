@@ -797,6 +797,85 @@ fn panic_is_the_terminal_record_and_stops_the_run() {
     assert!(counts.contains(&100) && counts.contains(&300), "{counts:?}");
 }
 
+/// An allocation failure aborts the process; with `--json-events` the last
+/// thing on stderr is then the preformatted `out_of_memory` record, and the
+/// process still dies by SIGABRT. The trigger asks the system allocator for
+/// more than any address space holds, so the real failure path runs.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn allocation_failure_abort_is_reported_as_out_of_memory() {
+    use std::os::unix::process::ExitStatusExt;
+    const SIGABRT: i32 = 6;
+
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), WAYS);
+    let input = dir.path().join("repeated.osm.pbf");
+    fs::write(&input, fs::read(fixture()).unwrap().repeat(100)).unwrap();
+    let out = dir.path().join("out.geojsonl");
+    let manifest = dir.path().join("manifest.json");
+
+    let output = convert_plain(&input, &filters, &out)
+        .args(["--node-cache-mode", "memory", "--manifest"])
+        .arg(&manifest)
+        .env("COSMO_DEBUG_OOM_AT_BLOCK", "2")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(SIGABRT), "{output:?}");
+    assert_eq!(output.status.code(), None);
+    assert!(!manifest.exists());
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    // The runtime's own report (and, on macOS, the C allocator's) is plain
+    // text; consumers skip lines that are not JSON.
+    assert!(stderr.contains("memory allocation of"), "{stderr}");
+    let records: Vec<Value> = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert!(records.iter().any(|e| e["phase"] == "extracting_features"));
+    assert!(!records.iter().any(|e| e["event"] == "completed"));
+    assert!(!records.iter().any(|e| e["phase"] == "finalizing_outputs"));
+    assert_eq!(
+        records.iter().filter(|e| e["event"] == "failed").count(),
+        1,
+        "exactly one terminal record"
+    );
+    assert_eq!(
+        records.last().unwrap(),
+        &serde_json::json!({
+            "event": "failed", "code": "out_of_memory", "class": "environment",
+            "retryable": true,
+            "message": "memory allocation failed; the process aborted",
+            "schema_version": 1, "cosmo_version": env!("CARGO_PKG_VERSION")
+        })
+    );
+    // The record is the last line, and starts on a line of its own: the
+    // newline written in front of it leaves an empty line after complete output.
+    let lines: Vec<&str> = stderr.lines().collect();
+    let [.., before, last] = lines.as_slice() else {
+        panic!("{stderr}")
+    };
+    assert_eq!(*before, "");
+    assert!(last.starts_with(r#"{"event":"failed","code":"out_of_memory""#));
+    assert!(stderr.ends_with("}\n"));
+
+    // Without --json-events nothing changes: the same abort, no record.
+    let human = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+        .args(["convert", "--node-cache-mode", "memory", "--input"])
+        .arg(&input)
+        .arg("--filters")
+        .arg(&filters)
+        .arg("--output")
+        .arg(dir.path().join("human.geojsonl"))
+        .env("COSMO_DEBUG_OOM_AT_BLOCK", "2")
+        .output()
+        .unwrap();
+    assert_eq!(human.status.signal(), Some(SIGABRT));
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    assert!(stderr.contains("memory allocation of"), "{stderr}");
+    assert!(!stderr.contains("out_of_memory"), "{stderr}");
+}
+
 const RELATIONS: &str = "tables:\n  buildings:\n    filter: 'building'\n    geometry:\n      way: false\n      closed_way: polygon\n      relation: true\n    columns: []\n";
 
 fn index_nodes(input: &Path, cache: &Path) -> Command {

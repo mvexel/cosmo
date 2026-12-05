@@ -7,6 +7,7 @@ mod failure;
 mod mapping;
 mod metadata;
 mod multipolygon;
+mod oom;
 mod pipeline;
 mod resources;
 mod sinks;
@@ -18,6 +19,11 @@ use clap::Parser;
 use std::collections::HashMap;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+
+/// Observes failed allocations for the `out_of_memory` record (see `oom`).
+/// Generic over the allocator it wraps, should that ever stop being `System`.
+#[global_allocator]
+static GLOBAL: oom::Reporting<std::alloc::System> = oom::Reporting(std::alloc::System);
 
 use app::{
     index_nodes, init_sink, init_sinks, needs_node_store_compiled, node_cache_report,
@@ -46,6 +52,7 @@ fn main() -> ExitCode {
     events::enable(cli.json_events);
     if events::enabled() {
         events::install_panic_hook();
+        oom::install();
     }
     let failure_code = match &cli.command {
         Commands::Validate(_) => "validation_failed",

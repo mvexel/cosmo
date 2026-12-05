@@ -64,6 +64,12 @@ pub fn phase(name: &str) {
 
 /// Set, under the stderr lock, when a panic has written the terminal record.
 static TERMINATED: AtomicBool = AtomicBool::new(false);
+/// Claim the right to write the terminal record from a signal handler, which
+/// cannot take the stderr lock: `true` when no terminal record was written
+/// yet. A record another thread is writing at that instant may still follow.
+pub fn claim_terminal_record() -> bool {
+    !TERMINATED.swap(true, Ordering::SeqCst)
+}
 fn panic_event(message: String) -> Value {
     let class = failure::FailureClass::Internal;
     json!({

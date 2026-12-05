@@ -260,7 +260,9 @@ Terminal record of an unsuccessful run.
 
 - `code`: which stage reported the failure (table below).
 - `class`: why it failed, for retry decisions.
-- `retryable`: `true` exactly when `class` is `environment`.
+- `retryable`: `true` exactly when `class` is `environment`. It says the cause
+  is a condition of the machine, not that an unchanged retry will succeed: see
+  `node_cache_unusable` and `out_of_memory`.
 - `message`: human-readable. Not an API; may contain local paths. Do not relay
   it to end users of a hosted service.
 - `diagnostics`: present only when the filter configuration is invalid; see
@@ -284,6 +286,7 @@ bug, but `input` and `environment` are deliberate.
 | `indexing_failed` | 1 | `index-nodes` failed at any point after argument parsing. | any |
 | `node_cache_unusable` | 1 | The persisted node cache file given to `convert --node-cache-file` or `index-nodes --verify` cannot be used: missing, unreadable, truncated, corrupt, unsupported version or layout, or built from a different input. Takes precedence over the two codes above. | always `environment` |
 | `internal_error` | 101 | A panic. | always `internal` |
+| `out_of_memory` | killed by `SIGABRT` | An allocation failed and the process aborted. Best effort; see [Out of memory](#out-of-memory). | always `environment` |
 
 `conversion_failed` covers several things that `class` distinguishes:
 
@@ -339,7 +342,7 @@ makes no such promise.
 ## Exit status and terminal records
 
 Exit codes: 0 = success, 1 = validation/conversion failure, 2 = CLI usage error,
-101 = panic. A successful run ends with `validated` or `completed`; a failed run
+101 = panic; death by `SIGABRT` after a failed allocation (below). A successful run ends with `validated` or `completed`; a failed run
 ends with exactly one `failed`, and nothing is emitted after a terminal record.
 
 With `--json-events` a panic on any thread is reported as `failed`/
@@ -350,6 +353,66 @@ files in the temp directory, the `--node-cache` file, a `.cosmo-nodecache-*`
 file next to the `index-nodes` output) and partial outputs. The
 caller owns scratch cleanup: give each attempt its own output directory and
 `TMPDIR`, and remove both after a failed attempt.
+
+### Out of memory
+
+When an allocation fails (typically under a memory limit that refuses the
+request, such as `RLIMIT_DATA`/`RLIMIT_AS`), the Rust runtime aborts the
+process. With `--json-events` Cosmo then writes, on a best-effort basis, this
+record immediately before it dies:
+
+```json
+{"event":"failed","code":"out_of_memory","class":"environment","retryable":true,"message":"memory allocation failed; the process aborted","schema_version":1,"cosmo_version":"0.3.0"}
+```
+
+What a consumer can rely on, and what it cannot:
+
+- **The exit status is unchanged: the process is killed by `SIGABRT`** (a shell
+  reports 134), not exit 1. There is no `completed` record and no manifest;
+  partial outputs and scratch files may remain, as after a panic.
+- The record is fixed text prepared at build time and written from a signal
+  handler with one `write(2)`; it carries no size or location. `message` is
+  always the text above.
+- **It is preceded by a newline**, so a line another thread had only partly
+  written does not run into it. Expect an empty line, or one truncated line,
+  directly before the record. The Rust runtime's own plain-text line
+  (`memory allocation of N bytes failed`) and, on some platforms, lines from
+  the C allocator are written before it as well. Skip lines that do not
+  parse, as for any other stray output.
+- It is normally the last line of stderr. A record that another thread was
+  already writing at that instant can land after it; when the process died by
+  `SIGABRT`, treat an `out_of_memory` record among the last lines as the
+  terminal record.
+- `retryable` is `true` because the class is `environment` and `retryable` is
+  derived from the class. **A retry under the same memory limit will fail
+  again**: raise the limit, lower `--jobs`, or change the node cache mode
+  first. Treat this code like `node_cache_unusable`: do not back off and
+  retry unchanged.
+- Absence of the record proves nothing. It is **not** emitted when
+  - the kernel kills the process (`SIGKILL` from a cgroup or system OOM
+    killer): nothing can be written then, and this is the usual outcome under
+    a container memory limit, where allocations succeed and touching the
+    memory is what fails;
+  - the failure is not a failed heap allocation of Rust code: a memory map
+    that cannot be created or grown, or an I/O error on one (these are ordinary
+    `failed` records or a bus error), a stack overflow (`SIGSEGV`), a thread
+    that cannot be started, or an allocation inside a C library (zlib, zstd,
+    libdeflate), which reports an error to its caller instead;
+  - Rust code handles the failed allocation itself instead of aborting;
+  - stderr is closed, or the platform is not Unix.
+- A `SIGABRT` with any other cause is not reported as `out_of_memory`, with
+  one imprecision: Cosmo remembers the thread whose allocation last failed
+  and reports when that same thread aborts. If that thread survived a failed
+  allocation (a fallible request) and aborts later for another reason, or an
+  external `kill -ABRT` happens to be delivered to it, the record is written
+  although memory was not the cause. Nothing in Cosmo's own code allocates
+  fallibly today, so this needs a dependency to do so first.
+
+Without `--json-events` nothing is installed and the behaviour is the Rust
+default: the plain-text line and `SIGABRT`.
+
+This code was added within schema version 1; a consumer that predates it sees
+an unknown `code` with a known `class` and the same signal exit as before.
 
 Process termination by signal, aborts, or a closed
 stderr pipe may prevent a terminal record. Always inspect the exit status; event

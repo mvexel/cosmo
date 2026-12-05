@@ -506,6 +506,7 @@ dependencies = [
  "geo-types",
  "geojson",
  "geozero",
+ "libc",
  "libdeflater",
  "memmap2 0.9.9",
  "osmpbf",
