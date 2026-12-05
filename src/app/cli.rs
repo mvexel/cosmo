@@ -36,8 +36,13 @@ pub struct IndexNodesArgs {
     pub input: PathBuf,
 
     /// Node cache file to write (replaced atomically if it exists)
-    #[arg(short, long)]
-    pub output: PathBuf,
+    #[arg(short, long, required_unless_present = "verify")]
+    pub output: Option<PathBuf>,
+
+    /// Instead of building, check that this node cache file is usable with the input:
+    /// exactly the check `convert --node-cache-file` runs. Writes nothing
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["output", "input_sha256"])]
+    pub verify: Option<PathBuf>,
 
     /// Number of parallel jobs (default: all cores)
     #[arg(short, long, env = "COSMO_JOBS")]

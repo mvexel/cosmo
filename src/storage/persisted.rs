@@ -45,8 +45,9 @@
 //! whose checksum does not match, a length different from header + payload
 //! (truncated or with trailing bytes), boundary entries that contradict the
 //! header, or an input whose length or sample digest differ from the recorded
-//! ones. Every rejection is an `environment` failure: the file is supplied by
-//! whoever operates the machine, not by the request.
+//! ones. Every rejection is an `environment` failure with code
+//! `node_cache_unusable`: the file is supplied by whoever operates the
+//! machine, not by the request.
 //!
 //! It does **not** read the payload, so it cannot detect corrupted payload
 //! bytes in a file of the right length; and the sample digest is not a
@@ -426,7 +427,7 @@ impl PersistedNodeStore {
     pub(super) fn open(path: &Path, input: &Path) -> Result<Self> {
         Self::open_inner(path, input)
             .with_context(|| format!("Node cache file {} cannot be used", path.display()))
-            .map_err(failure::environment)
+            .map_err(failure::node_cache_unusable)
     }
 
     fn open_inner(path: &Path, input: &Path) -> Result<Self> {
@@ -562,6 +563,7 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(classify(&error), FailureClass::Environment, "{error:#}");
+        assert_eq!(failure::code(&error), Some(failure::NODE_CACHE_UNUSABLE));
         format!("{error:#}")
     }
 

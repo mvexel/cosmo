@@ -19,7 +19,7 @@ use crate::storage::persisted::{
 use crate::storage::NodeStoreReader;
 use crate::utils::{CounterKind, ProgressCounter};
 
-use super::cli::{ConvertArgs, IndexNodesArgs};
+use super::cli::ConvertArgs;
 use super::passes::{needs_way_store, pass0_scan_relations, pass2_process, ExtractionInput};
 use super::reporting::log_sorted_header;
 use super::sections::SectionIndex;
@@ -27,48 +27,63 @@ use super::sink_setup::SinkMap;
 
 type BlobIter = Box<dyn Iterator<Item = osmpbf::Result<Blob>> + Send>;
 
-/// Build a node cache file for `args.input` and publish it at `args.output`.
-pub fn index_nodes(args: &IndexNodesArgs) -> Result<NodeCacheInfo> {
-    if !args.input.exists() {
+fn require_input(input: &Path) -> Result<()> {
+    if !input.exists() {
         return Err(crate::failure::environment(anyhow!(
-            "Input PBF file not found: {:?}\n\
-             Hint: Check the path or set COSMO_INPUT environment variable.",
-            args.input
+            "Input PBF file not found: {input:?}\n\
+             Hint: Check the path or set COSMO_INPUT environment variable."
         )));
     }
-    if args.output == Path::new("-") {
+    Ok(())
+}
+
+/// `index-nodes --verify`: the check `convert --node-cache-file` runs before
+/// a job, and nothing else. Opens both files read-only and writes nothing.
+pub fn verify_node_cache(cache: &Path, input: &Path) -> Result<NodeCacheInfo> {
+    require_input(input)?;
+    let store = NodeStoreReader::open_persisted(cache, input)?;
+    store
+        .persisted_info()
+        .cloned()
+        .context("Node cache: opened store is not a persisted cache")
+}
+
+/// Build a node cache file for `input` and publish it at `output`.
+pub fn index_nodes(input: &Path, output: &Path, input_sha256: bool) -> Result<NodeCacheInfo> {
+    require_input(input)?;
+    if output == Path::new("-") {
         return Err(crate::failure::input(anyhow!(
             "A node cache must be written to a file, not stdout"
         )));
     }
-    if let (Ok(input), Ok(output)) = (args.input.canonicalize(), args.output.canonicalize()) {
+    if let (Ok(input), Ok(output)) = (input.canonicalize(), output.canonicalize()) {
         if input == output {
             return Err(crate::failure::input(anyhow!(
                 "The node cache must not overwrite the input: {}",
-                args.output.display()
+                output.display()
             )));
         }
     }
 
     // Taken before the nodes are read: the identity describes the file the
     // cache is about to be built from.
-    let identity = InputIdentity::of_file(&args.input)?;
-    let mut writer = PersistedNodeCacheWriter::create(&args.output)?;
+    let identity = InputIdentity::of_file(input)?;
+    let mut writer = PersistedNodeCacheWriter::create(output)?;
 
     // The whole-input digest is independent sequential I/O; run it alongside.
-    let digest_thread = args.input_sha256.then(|| {
-        let input = args.input.clone();
+    let digest_thread = input_sha256.then(|| {
+        let input = input.to_path_buf();
         std::thread::spawn(move || sha256_file(&input))
     });
 
-    let sections = SectionIndex::try_build(&args.input);
+    let sections = SectionIndex::try_build(input);
     let blobs: BlobIter = match sections.as_ref() {
         Some(index) => Box::new(
             index
                 .blobs(index.nodes())
                 .context("Node cache: failed to open the node section")?,
         ),
-        None => Box::new(BlobReader::from_path(&args.input)?),
+        None => Box::new(BlobReader::from_path(input)?),
     };
 
     crate::events::phase("indexing_nodes");
@@ -91,10 +106,10 @@ pub fn index_nodes(args: &IndexNodesArgs) -> Result<NodeCacheInfo> {
     };
     // A file that changed while it was being read would yield a cache that
     // matches neither version.
-    if InputIdentity::of_file(&args.input)? != identity {
+    if InputIdentity::of_file(input)? != identity {
         return Err(crate::failure::environment(anyhow!(
             "Input {} changed while the node cache was being built",
-            args.input.display()
+            input.display()
         )));
     }
     writer.finish(identity, input_sha256)
@@ -166,9 +181,9 @@ pub fn node_cache_report(path: &Path, info: &NodeCacheInfo) -> serde_json::Value
     })
 }
 
-/// Open and verify `--node-cache-file`, when given. Runs before any pass
-/// reads the input, so an unusable file fails the run immediately.
-pub(crate) fn open_node_cache_file(args: &ConvertArgs) -> Result<Option<NodeStoreReader>> {
+/// Open and verify `--node-cache-file`, when given. The caller runs this
+/// before creating any output, so an unusable file fails the run immediately.
+pub fn open_node_cache_file(args: &ConvertArgs) -> Result<Option<NodeStoreReader>> {
     let Some(path) = args.node_cache_file.as_deref() else {
         return Ok(None);
     };
@@ -307,15 +322,6 @@ mod tests {
     use crate::app::sections::testpbf;
     use crate::storage::NodeStoreWriter;
 
-    fn args(input: &Path, output: &Path) -> IndexNodesArgs {
-        IndexNodesArgs {
-            input: input.to_path_buf(),
-            output: output.to_path_buf(),
-            jobs: None,
-            input_sha256: false,
-        }
-    }
-
     /// The cache file answers every lookup like the per-run cache, and the
     /// way-only collection finds the ways pass 1 finds, with and without a
     /// section index and with boundary blocks that mix element types.
@@ -334,7 +340,8 @@ mod tests {
             assert_eq!(sections.is_some(), declared, "{label}");
 
             let cache = dir.path().join(format!("{case}.nodecache"));
-            let info = index_nodes(&args(path, &cache)).unwrap();
+            let info = index_nodes(path, &cache, false).unwrap();
+            assert_eq!(verify_node_cache(&cache, path).unwrap(), info, "{label}");
             assert_eq!(info.node_count, 200, "{label}");
             let persisted = NodeStoreReader::open_persisted(&cache, path).unwrap();
 
@@ -370,7 +377,7 @@ mod tests {
         let blocks = testpbf::sorted_blocks(20, 9, 3, 16, false);
         let file = testpbf::file(true, &blocks);
         let before = std::fs::read(file.path()).unwrap();
-        let error = index_nodes(&args(file.path(), file.path())).unwrap_err();
+        let error = index_nodes(file.path(), file.path(), false).unwrap_err();
         assert!(format!("{error:#}").contains("must not overwrite the input"));
         assert_eq!(std::fs::read(file.path()).unwrap(), before);
     }

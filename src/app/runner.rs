@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use crate::config::{CompiledConfig, NodeCacheMode, RuntimeConfig};
 use crate::metadata::MetadataAvailability;
-use crate::storage::NodeStoreWriter;
+use crate::storage::{NodeStoreReader, NodeStoreWriter};
 
 use super::cache::{resolve_node_cache_mode, NodeCacheStats};
 use super::cli::ConvertArgs;
-use super::node_cache_file::{extract_with_node_cache, open_node_cache_file};
+use super::node_cache_file::extract_with_node_cache;
 use super::passes::{
     needs_way_store, pass0_scan_relations, pass1_index_nodes, pass2_process, pass_nodes_only,
     prescan_node_cache_stats, sample_node_section, ExtractionInput, IndexedInput,
@@ -26,6 +26,8 @@ pub fn process_pbf(
     runtime: Arc<RuntimeConfig>,
     sinks: SinkMap,
     needs_nodes: bool,
+    // `--node-cache-file`, already opened and verified by the caller.
+    persisted_nodes: Option<NodeStoreReader>,
 ) -> Result<HashMap<String, u64>> {
     let user_metadata_usage = config.user_metadata_references();
     let metadata_availability = if user_metadata_usage.user_name || user_metadata_usage.uid {
@@ -33,9 +35,6 @@ pub fn process_pbf(
     } else {
         None
     };
-
-    // A supplied node cache file is verified before anything reads the input.
-    let persisted_nodes = open_node_cache_file(args)?;
 
     tracing::info!("Node cache required: {}", needs_nodes);
     let result = if let (true, Some(node_store)) = (needs_nodes, persisted_nodes) {

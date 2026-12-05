@@ -734,6 +734,15 @@ fn index_nodes(input: &Path, cache: &Path) -> Command {
         .arg(cache);
     command
 }
+fn index_nodes_verify(input: &Path, cache: &Path) -> Command {
+    let mut command = command();
+    command
+        .args(["index-nodes", "--input"])
+        .arg(input)
+        .arg("--verify")
+        .arg(cache);
+    command
+}
 fn phases(events: &[Value]) -> Vec<&str> {
     events
         .iter()
@@ -942,6 +951,7 @@ fn unusable_node_cache_files_fail_fast_as_environment() {
     ];
     for (name, input, cache_file, expected) in cases {
         let out = dir.path().join(format!("{name}.geojsonl"));
+        fs::write(&out, "an earlier result\n").unwrap();
         let manifest = dir.path().join(format!("{name}.json"));
         let output = convert_plain(input, &filters, &out)
             .arg("--node-cache-file")
@@ -951,17 +961,30 @@ fn unusable_node_cache_files_fail_fast_as_environment() {
             .output()
             .unwrap();
         let failed = failure(&output, 1);
-        assert_eq!(failed["code"], "conversion_failed", "{name}");
+        assert_eq!(failed["code"], "node_cache_unusable", "{name}");
         assert_eq!(failed["class"], "environment", "{name}: {failed}");
         assert_eq!(failed["retryable"], true, "{name}");
         assert!(failed.get("diagnostics").is_none(), "{name}");
         let message = failed["message"].as_str().unwrap();
         assert!(message.contains(expected), "{name}: {message}");
-        // Rejected before any pass over the input, and never silently rebuilt.
+        // Rejected before any output is created or any pass reads the input,
+        // and never silently rebuilt.
         let run = events(&output);
-        assert_eq!(phases(&run), ["initializing_outputs"], "{name}");
+        assert!(phases(&run).is_empty(), "{name}: {:?}", phases(&run));
         assert!(counter_ids(&run).is_empty(), "{name}");
         assert!(!manifest.exists(), "{name}");
+        assert_eq!(
+            fs::read_to_string(&out).unwrap(),
+            "an earlier result\n",
+            "{name}: an existing output is left alone"
+        );
+
+        // `index-nodes --verify` is the same check with the same verdict.
+        let verified = index_nodes_verify(input, cache_file).output().unwrap();
+        let verify_failed = failure(&verified, 1);
+        assert_eq!(verify_failed["code"], "node_cache_unusable", "{name}");
+        assert_eq!(verify_failed["class"], "environment", "{name}");
+        assert_eq!(verify_failed["message"], failed["message"], "{name}");
     }
 
     // The mismatch message names both identities for the operator.
@@ -991,7 +1014,12 @@ fn unusable_node_cache_files_fail_fast_as_environment() {
         .arg(&truncated)
         .output()
         .unwrap();
-    assert_eq!(failure(&output, 1)["class"], "environment");
+    let failed = failure(&output, 1);
+    assert_eq!(
+        (&failed["code"], &failed["class"]),
+        (&"node_cache_unusable".into(), &"environment".into())
+    );
+    assert!(!nodes_only.join("out.geojsonl").exists());
     let output = convert_plain(&fixture, &filters, &nodes_only.join("ok.geojsonl"))
         .arg("--node-cache-file")
         .arg(&cache)
@@ -1161,4 +1189,93 @@ fn input_order_problems_are_reported_as_diagnostics() {
     // Sorted and declared: nothing to say, even with -v.
     assert!(run("sorted.osm.pbf", true, sorted, true).is_empty());
     assert!(run("sorted.osm.pbf", true, sorted, false).is_empty());
+}
+
+#[test]
+fn index_nodes_verify_runs_the_job_check_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    fs::create_dir(&store).unwrap();
+    let cache = store.join("fixture.nodecache");
+    let built = index_nodes(&fixture(), &cache)
+        .arg("--input-sha256")
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{:?}", events(&built));
+    let build_report = events(&built).last().unwrap()["node_cache"].clone();
+    let bytes = fs::read(&cache).unwrap();
+
+    // Read-only file in a read-only directory, and an empty scratch directory.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let scratch = dir.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+
+    let verified = index_nodes_verify(&fixture(), &cache)
+        .env("TMPDIR", &scratch)
+        .current_dir(&scratch)
+        .output()
+        .unwrap();
+    assert!(verified.status.success(), "{:?}", events(&verified));
+    assert!(verified.stdout.is_empty());
+    let run = events(&verified);
+    assert!(phases(&run).is_empty() && counter_ids(&run).is_empty());
+    let completed = run.last().unwrap();
+    assert_eq!(completed["event"], "completed");
+    assert!(completed["elapsed_seconds"].is_f64());
+    // The same object the build reported, including the recorded full digest.
+    assert_eq!(completed["node_cache"], build_report);
+    assert!(completed["node_cache"]["input_sha256"].is_string());
+
+    assert_eq!(fs::read(&cache).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+
+    // Human mode prints the same object on stdout.
+    let human = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+        .args(["index-nodes", "--input"])
+        .arg(fixture())
+        .arg("--verify")
+        .arg(&cache)
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    assert!(human.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&human.stdout).unwrap();
+    assert_eq!(report, build_report);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // A missing input is not the cache's fault.
+    let no_input = index_nodes_verify(&dir.path().join("absent.osm.pbf"), &cache)
+        .output()
+        .unwrap();
+    let failed = failure(&no_input, 1);
+    assert_eq!(
+        (&failed["code"], &failed["class"]),
+        (&"indexing_failed".into(), &"environment".into())
+    );
+
+    // Building and verifying are separate invocations; one of them is required.
+    for extra in [vec!["--output", "x.nodecache"], vec!["--input-sha256"]] {
+        let usage = index_nodes_verify(&fixture(), &cache)
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert_eq!(failure(&usage, 2)["code"], "invalid_arguments", "{extra:?}");
+    }
+    let neither = command()
+        .args(["index-nodes", "--input"])
+        .arg(fixture())
+        .output()
+        .unwrap();
+    assert_eq!(failure(&neither, 2)["code"], "invalid_arguments");
 }

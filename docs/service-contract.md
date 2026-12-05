@@ -47,7 +47,7 @@ when the input/configuration does not need them.
 6. `finalizing_outputs`
 
 With `convert --node-cache-file`, `prescanning_nodes` and `indexing_nodes` are
-never emitted. `scanning_relations` then also covers reading the member ways of
+never emitted (and no phase at all when the file is rejected). `scanning_relations` then also covers reading the member ways of
 the selected relations (which otherwise happens during `indexing_nodes`).
 `index-nodes` emits only `indexing_nodes`.
 
@@ -146,6 +146,7 @@ bug, but `input` and `environment` are deliberate.
 | `validation_failed` | 1 | `validate` failed. | `input`, with `diagnostics`; `environment` when the filters file is missing or cannot be read |
 | `conversion_failed` | 1 | `convert` failed at any point after argument parsing. | any |
 | `indexing_failed` | 1 | `index-nodes` failed at any point after argument parsing. | any |
+| `node_cache_unusable` | 1 | The persisted node cache file given to `convert --node-cache-file` or `index-nodes --verify` cannot be used: missing, unreadable, truncated, corrupt, unsupported version, or built from a different input. Takes precedence over the two codes above. | always `environment` |
 | `internal_error` | 101 | A panic. | always `internal` |
 
 `conversion_failed` covers several things that `class` distinguishes:
@@ -166,9 +167,13 @@ bug, but `input` and `environment` are deliberate.
   unwritable output or manifest directory, an output path that exists but is not
   a directory, and insufficient space for the dense node cache are `environment`.
 - A `--node-cache-file` that is missing, unreadable, truncated, corrupt, of an
-  unsupported version, or built from a different input is `environment`: the
-  file is provisioned by the operator, not by the request. The run fails before
-  any pass over the input and never falls back to building a cache.
+  unsupported version, or built from a different input is not
+  `conversion_failed` but `node_cache_unusable`, class `environment`: the file
+  is provisioned by the operator, not by the request. The run fails before any
+  output is created (an existing output file is not touched) and before any
+  pass over the input, and never falls back to building a cache. Retrying
+  cannot succeed until the file is rebuilt, so treat this code as "this input's
+  cache is unavailable" rather than backing off and retrying.
 
 #### `failed.diagnostics`
 
@@ -329,6 +334,24 @@ version. It emits the `indexing_nodes` phase, `indexed_nodes` progress with a
 `--json-events` the `node_cache` object is printed to stdout. Failures use code
 `indexing_failed` with the usual classes.
 
+### Checking: `index-nodes --verify FILE`
+
+```sh
+cosmo --json-events index-nodes --input region.osm.pbf --verify region.nodecache
+```
+
+Runs exactly the verification `convert --node-cache-file` performs before a job
+(below), and nothing else: both files are opened read-only, nothing is created
+or written anywhere, and the cost does not depend on file size. `--verify`
+replaces `--output` and cannot be combined with it or with `--input-sha256`.
+
+On success it emits no phases or progress and ends with the same `completed`
+record as a build: `node_cache` describes the file as its header records it
+(`path` is the `--verify` path; `input_sha256` is the digest stored at build
+time, or `null`; it is reported, not recomputed). On failure it ends with
+`failed`, code `node_cache_unusable`, class `environment`, and the same message
+a job would get. A missing input file is `indexing_failed`/`environment`.
+
 ### Using: `convert --node-cache-file PATH`
 
 - The file is opened read-only and memory-mapped shared; Cosmo never writes,
@@ -348,8 +371,8 @@ version. It emits the `indexing_nodes` phase, `indexed_nodes` progress with a
   tables turn out not to need node coordinates.
 
 **Verification at open** costs the same for any input size (a few MiB of reads)
-and happens before any pass. The run fails with class `environment` unless all
-of the following hold:
+and happens before any output is created. The run fails with code
+`node_cache_unusable`, class `environment`, unless all of the following hold:
 
 1. the file starts with the cache magic, has a supported format version and
    layout, and its header checksum matches;
@@ -377,7 +400,7 @@ may have mapped (replace by rename instead): truncating a mapped file kills its
 readers with a bus error.
 
 A cache file is tied to its format version. A Cosmo that does not support the
-file's version rejects it (`environment`); rebuild caches when upgrading across
+file's version rejects it (`node_cache_unusable`); rebuild caches when upgrading across
 a format change. Version 1 has one layout (`sparse`: sorted array, binary
 search); the header reserves layout numbers for others.
 

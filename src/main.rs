@@ -19,9 +19,9 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use app::{
-    index_nodes, init_sink, init_sinks, needs_node_store_compiled, node_cache_report, process_pbf,
-    summarize_filters_compiled, Cli, Commands, ConvertArgs, IndexNodesArgs, OutputFormat,
-    ValidateArgs,
+    index_nodes, init_sink, init_sinks, needs_node_store_compiled, node_cache_report,
+    open_node_cache_file, process_pbf, summarize_filters_compiled, verify_node_cache, Cli,
+    Commands, ConvertArgs, IndexNodesArgs, OutputFormat, ValidateArgs,
 };
 use config::{FiltersConfig, RuntimeConfig};
 
@@ -55,7 +55,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if events::enabled() {
-                events::emit(events::failed(failure_code, &e));
+                // The cause can name a more specific code than the command does.
+                let code = failure::code(&e).unwrap_or(failure_code);
+                events::emit(events::failed(code, &e));
             } else {
                 eprintln!("Error: {e:#}");
             }
@@ -118,15 +120,26 @@ fn run_index_nodes(args: IndexNodesArgs) -> Result<()> {
             .build_global()
             .context("CLI: Failed to initialize thread pool")?;
     }
-    if events::enabled() && args.output.to_str().is_none() {
+    // Clap guarantees exactly one of --output (build) and --verify (check).
+    let path = args
+        .verify
+        .as_ref()
+        .or(args.output.as_ref())
+        .context("CLI: index-nodes needs --output or --verify")
+        .map_err(failure::input)?;
+    if events::enabled() && path.to_str().is_none() {
         return Err(failure::input(anyhow::anyhow!(
             "CLI: the node cache path must be valid UTF-8 with --json-events"
         )));
     }
     let start = std::time::Instant::now();
-    let info = index_nodes(&args)?;
+    let info = if args.verify.is_some() {
+        verify_node_cache(path, &args.input)?
+    } else {
+        index_nodes(&args.input, path, args.input_sha256)?
+    };
     let elapsed = start.elapsed();
-    let report = node_cache_report(&args.output, &info);
+    let report = node_cache_report(path, &info);
     if events::enabled() {
         // `completed` is the terminal record: nothing is emitted after it.
         events::emit(serde_json::json!({
@@ -321,6 +334,10 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     }
     let geoparquet_version = args.geoparquet_version.unwrap_or_default();
 
+    // A supplied node cache file is verified before any output is created
+    // and before anything reads the input.
+    let persisted_nodes = open_node_cache_file(&args)?;
+
     /*
     ************************
     Initialize sink(s)
@@ -385,6 +402,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
         runtime,
         sinks.clone(),
         needs_nodes,
+        persisted_nodes,
     )?;
 
     /*
