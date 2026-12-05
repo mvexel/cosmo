@@ -4,8 +4,9 @@ use osmpbf::{BlobDecode, BlobType, Element, PrimitiveBlock, RelMemberType};
 use rayon::iter::Either;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::app::cache::{NodeCacheStats, NodeIdRun, NodeSample};
@@ -759,6 +760,84 @@ pub(crate) fn extraction_kinds(config: &CompiledConfig) -> Kinds {
     kinds
 }
 
+/// Consecutive blocks a worker takes at a time in [`for_each_blob_in_order`].
+/// One keeps the workers within a block per thread of each other, so little
+/// finished output waits for an earlier block; the price is a file open and
+/// seek per block, which is small next to decoding it.
+const IN_ORDER_RUN_BLOCKS: usize = 1;
+
+/// Call `visit` for every blob of the given block ranges of an indexed file,
+/// from the rayon workers, each reading its own blobs.
+///
+/// `visit` gets the blob's sequence number: `first_seq` for the first block
+/// of the first range, counting up through the ranges in the order given.
+/// Workers take blocks in that order, which is what
+/// [`super::sink_writer::SinkSender::commit_block`] needs to write output in
+/// input order without holding much back. A read failure is passed to `visit`
+/// as the blob, so that it reaches the same error handling as the work
+/// itself. After the first error no further blocks are taken.
+pub(crate) fn for_each_blob_in_order<F>(
+    index: &SectionIndex,
+    ranges: &[Range<usize>],
+    first_seq: u64,
+    visit: F,
+) -> Result<()>
+where
+    F: Fn(u64, Result<NodeBlob>) -> Result<()> + Sync,
+{
+    let mut runs: Vec<(u64, Range<usize>)> = Vec::new();
+    let mut seq = first_seq;
+    for range in ranges {
+        for start in range.clone().step_by(IN_ORDER_RUN_BLOCKS) {
+            let run = start..(start + IN_ORDER_RUN_BLOCKS).min(range.end);
+            let blocks = run.len() as u64;
+            runs.push((seq, run));
+            seq += blocks;
+        }
+    }
+
+    let read_run = |first: u64, run: &Range<usize>| -> Result<()> {
+        let mut seq = first;
+        match NodeBlobs::from_section(index, run.clone()) {
+            Ok(blobs) => {
+                for blob in blobs {
+                    visit(seq, blob.map_err(anyhow::Error::from))?;
+                    seq += 1;
+                }
+            }
+            Err(error) => return visit(seq, Err(error)),
+        }
+        if seq != first + run.len() as u64 {
+            return visit(
+                seq,
+                Err(anyhow!(
+                    "Pipeline: input ended inside data blocks {}..{}",
+                    run.start,
+                    run.end
+                )),
+            );
+        }
+        Ok(())
+    };
+
+    let next_run = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    (0..rayon::current_num_threads())
+        .into_par_iter()
+        .try_for_each(|_| -> Result<()> {
+            while !failed.load(Ordering::Relaxed) {
+                let Some((first, run)) = runs.get(next_run.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                if let Err(error) = read_run(*first, run) {
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(error);
+                }
+            }
+            Ok(())
+        })
+}
+
 /// Run `processor` over the input's data blocks and stream its rows to the
 /// sinks.
 ///
@@ -804,39 +883,44 @@ where
     let output = writer.sender();
 
     let processor = processor.clone();
-    let process_blob = |blob: NodeBlob| -> Result<()> {
-        let block = match blocks.decode(blob)? {
-            DecodedBlob::Header => return Ok(()),
-            DecodedBlob::Block(block) => Some(block),
-            // What the processor would have returned for it: no rows.
-            DecodedBlob::Skipped => None,
-            DecodedBlob::Unknown(unknown) => {
-                tracing::info!("Unknown blob: {}", unknown);
-                return Ok(());
+    // `seq` is the blob's position in input order among the blobs this pass
+    // reads; the writer commits them in that order.
+    let process_blob = |seq: u64, blob: Result<NodeBlob>| -> Result<()> {
+        output.commit_block(seq, || {
+            let block = match blocks.decode(blob?)? {
+                DecodedBlob::Header => return Ok(Vec::new()),
+                DecodedBlob::Block(block) => Some(block),
+                // What the processor would have returned for it: no rows.
+                DecodedBlob::Skipped => None,
+                DecodedBlob::Unknown(unknown) => {
+                    tracing::info!("Unknown blob: {}", unknown);
+                    return Ok(Vec::new());
+                }
+            };
+
+            progress.inc(1);
+            #[cfg(debug_assertions)]
+            crate::events::debug_panic_trigger();
+
+            match block {
+                Some(block) => processor.process_block(block),
+                None => Ok(Vec::new()),
             }
-        };
-
-        progress.inc(1);
-        #[cfg(debug_assertions)]
-        crate::events::debug_panic_trigger();
-
-        let Some(block) = block else {
-            return Ok(());
-        };
-        output.send_block(processor.process_block(block)?)
+        })
     };
     let decode_result = match &selected {
-        // Workers read their own blobs.
-        Some((index, ranges)) => {
-            par_node_blobs(index, ranges).try_for_each(|entry| process_blob(entry?.1))
-        }
-        // One reader feeds the workers.
+        // Workers read their own blobs, taking them in input order.
+        Some((index, ranges)) => for_each_blob_in_order(index, ranges, 0, process_blob),
+        // One reader feeds the workers, in input order.
         None => NodeBlobs::from_path(input.path)
             .map_err(anyhow::Error::from)
             .and_then(|reader| {
                 reader
+                    .enumerate()
                     .par_bridge()
-                    .try_for_each(|blob_result| process_blob(blob_result?))
+                    .try_for_each(|(seq, blob_result)| {
+                        process_blob(seq as u64, blob_result.map_err(anyhow::Error::from))
+                    })
             }),
     };
 

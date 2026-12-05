@@ -246,9 +246,11 @@ impl GeoParquetEncoder {
 
 impl BatchEncoder for GeoParquetEncoder {
     fn encode(&self, rows: Vec<FeatureRow>) -> Result<EncodedBatch> {
+        let payload = self.encode_rows(&rows)?;
         Ok(EncodedBatch {
             rows: rows.len(),
-            payload: EncodedPayload::Other(Box::new(self.encode_rows(&rows)?)),
+            bytes: payload.batch.get_array_memory_size(),
+            payload: EncodedPayload::Other(Box::new(payload)),
         })
     }
 }

@@ -150,6 +150,9 @@ pub struct FeatureRow {
 pub struct EncodedBatch {
     /// Number of features in the batch (reported in per-table counts).
     pub rows: usize,
+    /// Approximate memory the payload holds, for bounding what waits to be
+    /// written.
+    pub bytes: usize,
     pub payload: EncodedPayload,
 }
 
@@ -190,6 +193,19 @@ pub enum TableBatch {
     Encoded(EncodedBatch),
     /// The sink has no encoder: the writer calls `add_feature` per row.
     Rows(Vec<FeatureRow>),
+}
+
+/// Guess at the memory of a row that was not encoded.
+const UNENCODED_ROW_BYTES: usize = 512;
+
+impl TableBatch {
+    /// Approximate memory held until the batch is written.
+    pub fn held_bytes(&self) -> usize {
+        match self {
+            TableBatch::Encoded(batch) => batch.bytes,
+            TableBatch::Rows(rows) => rows.len() * UNENCODED_ROW_BYTES,
+        }
+    }
 }
 
 /// Per-table encoders, looked up by table name. A table without an entry (or

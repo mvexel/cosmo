@@ -107,9 +107,11 @@ struct CsvWktEncoder {
 impl BatchEncoder for CsvWktEncoder {
     fn encode(&self, rows: Vec<FeatureRow>) -> Result<EncodedBatch> {
         let count = rows.len();
+        let out = encode_records(&self.columns, rows)?;
         Ok(EncodedBatch {
             rows: count,
-            payload: EncodedPayload::Bytes(encode_records(&self.columns, rows)?),
+            bytes: out.len(),
+            payload: EncodedPayload::Bytes(out),
         })
     }
 }
