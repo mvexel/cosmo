@@ -206,7 +206,7 @@ cosmo convert -i utah-latest.osm.pbf -f config.yaml -o pois.geojsonl \
 
 ## Output Formats
 
-The order of features within an output is not stable across runs when more than one thread is used; `--jobs 1` writes features in input file order.
+Features are written in input file order. The output does not depend on `--jobs`: the same input and configuration give the same bytes on every run.
 
 ### GeoJSON
 Complete FeatureCollection in a single file. Best for small extracts and web mapping.

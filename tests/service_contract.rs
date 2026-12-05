@@ -226,6 +226,84 @@ fn filters_in(dir: &Path, yaml: &str) -> std::path::PathBuf {
     fs::write(&path, yaml).unwrap();
     path
 }
+/// Output is written in input order: the bytes do not depend on `--jobs`, on
+/// the default path and with the needed-nodes strategy turned off.
+///
+/// The fixture has three data blocks, too few for threads to finish them out
+/// of order often, so the same is asked of a generated file with many small
+/// node blocks, where arrival order differs from input order on most runs.
+#[test]
+fn output_bytes_do_not_depend_on_jobs() {
+    const FIXTURE_FILTERS: &str = "tables:\n  features:\n    filter: 'natural=tree | highway | building'\n    geometry:\n      node: true\n      way: linestring\n      closed_way: polygon\n      relation: true\n    columns:\n      - name: id\n        source: 'meta:id'\n        type: integer\n";
+    const EVERYTHING: &str = "tables:\n  features:\n    filter: {}\n    geometry:\n      node: true\n      way: linestring\n    columns:\n      - name: id\n        source: 'meta:id'\n        type: integer\n";
+    let dir = tempfile::tempdir().unwrap();
+
+    // 96 blocks of 50 to 400 nodes, then ways over them.
+    let mut next_id = 1i64;
+    let node_blocks: Vec<Vec<i64>> = (0..96)
+        .map(|block| {
+            let count = 50 + (block * 37 % 8) * 50;
+            let ids: Vec<i64> = (next_id..next_id + count).collect();
+            next_id += count;
+            ids
+        })
+        .collect();
+    let node_blocks: Vec<&[i64]> = node_blocks.iter().map(Vec::as_slice).collect();
+    let way_refs: Vec<Vec<i64>> = (0..200i64)
+        .map(|way| vec![1 + way * 7, 2 + way * 11, 3 + way * 13])
+        .collect();
+    let ways: Vec<(i64, bool, &[i64])> = way_refs
+        .iter()
+        .enumerate()
+        .map(|(index, refs)| (index as i64 + 1, true, refs.as_slice()))
+        .collect();
+    let generated = dir.path().join("generated.osm.pbf");
+    fs::write(&generated, test_pbf(true, &node_blocks, &ways)).unwrap();
+
+    let inputs = [
+        (
+            "fixture",
+            fixture(),
+            filters_in(dir.path(), FIXTURE_FILTERS),
+        ),
+        ("generated", generated, {
+            let path = dir.path().join("everything.yaml");
+            fs::write(&path, EVERYTHING).unwrap();
+            path
+        }),
+    ];
+    for (name, input, filters) in &inputs {
+        for selective in [None, Some("off")] {
+            for extension in ["geojsonl", "parquet"] {
+                let run = |jobs: &str| {
+                    let output = dir.path().join(format!(
+                        "{name}-{}-j{jobs}.{extension}",
+                        selective.unwrap_or("default")
+                    ));
+                    let mut command = convert_plain(input, filters, &output);
+                    command.env_remove("COSMO_SELECTIVE").args(["--jobs", jobs]);
+                    if let Some(selective) = selective {
+                        command.args(["--selective", selective]);
+                    }
+                    let result = command.output().unwrap();
+                    assert!(result.status.success(), "{:?}", events(&result));
+                    let bytes = fs::read(&output).unwrap();
+                    fs::remove_file(&output).unwrap();
+                    bytes
+                };
+                let single = run("1");
+                assert!(!single.is_empty());
+                for jobs in ["4", "4", "4", "8"] {
+                    assert!(
+                        run(jobs) == single,
+                        "{name} {extension} at --jobs {jobs} differs from --jobs 1 (selective: {selective:?})"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A convert command with no manifest and explicit input/output.
 fn convert_plain(input: &Path, filters: &Path, output: &Path) -> Command {
     let mut command = command();
