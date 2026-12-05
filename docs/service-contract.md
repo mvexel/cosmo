@@ -258,15 +258,19 @@ Terminal record of a successful `convert`; nothing is emitted after it.
 - `parquet_row_group_rows`: integer, present only when `format` is
   `geoparquet`. The most rows a row group of any table holds: every row group
   of a file has exactly this many rows, except the last one. The default is
-  `1048576`. Set with `convert --parquet-row-group-rows N` or
+  `131072`. Set with `convert --parquet-row-group-rows N` or
   `COSMO_PARQUET_ROW_GROUP_ROWS`; `N` is at least 1000. The value changes how
   the rows are divided into row groups, and with that the bytes of the file;
   the rows, their order and their values do not depend on it. Added after
   `parquet_compression`: a record without the field was written by a version
-  that always used `1048576`.
+  that always used `1048576`. The default was `1048576` before this version
+  too: with the default, the output bytes of a table with more than 131,072
+  rows differ from that version's, while its rows, their order and their
+  values are identical. `--parquet-row-group-rows 1048576` restores the
+  earlier layout.
 
 ```json
-{"event":"completed","schema_version":1,"cosmo_version":"0.3.0","format":"geoparquet","elapsed_seconds":12.8,"artifacts":[{"table":"roads","path":"out/roads.parquet","features":39850,"bytes":4521984}],"missing_node_refs":0,"ways_with_missing_nodes":0,"missing_nodes":"drop","ways_dropped_missing_nodes":0,"parquet_compression":"none","parquet_row_group_rows":1048576,"resources":{"peak_rss_bytes":63438848,"peak_rss_anon_bytes":41943040,"peak_rss_file_bytes":20971520,"peak_rss_shmem_bytes":0}}
+{"event":"completed","schema_version":1,"cosmo_version":"0.3.0","format":"geoparquet","elapsed_seconds":12.8,"artifacts":[{"table":"roads","path":"out/roads.parquet","features":39850,"bytes":4521984}],"missing_node_refs":0,"ways_with_missing_nodes":0,"missing_nodes":"drop","ways_dropped_missing_nodes":0,"parquet_compression":"none","parquet_row_group_rows":131072,"resources":{"peak_rss_bytes":63438848,"peak_rss_anon_bytes":41943040,"peak_rss_file_bytes":20971520,"peak_rss_shmem_bytes":0}}
 ```
 
 A successful `index-nodes` also ends with `completed`, carrying

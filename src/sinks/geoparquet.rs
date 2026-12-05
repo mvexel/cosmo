@@ -112,9 +112,11 @@ impl std::str::FromStr for ParquetCompression {
     }
 }
 
-/// Rows per row group unless `--parquet-row-group-rows` says otherwise: the
-/// Parquet writer's own default, set explicitly so that it stays what it is.
-pub const DEFAULT_ROW_GROUP_ROWS: usize = 1024 * 1024;
+/// Rows per row group unless `--parquet-row-group-rows` says otherwise.
+/// Cosmo's own choice, not the Parquet writer's default (1,048,576): a reader
+/// holds a row group at a time and scans row groups in parallel, the writer
+/// holds fewer encoded pages, and it is about what DuckDB and GDAL write.
+pub const DEFAULT_ROW_GROUP_ROWS: usize = 128 * 1024;
 
 /// Smallest `--parquet-row-group-rows`. Every row group costs a thread
 /// start, a set of column writers and footer metadata for each column; below
@@ -1929,11 +1931,8 @@ mod tests {
     #[test]
     fn row_group_rows_are_validated() {
         assert_eq!(parse_row_group_rows("1000"), Ok(1_000));
-        assert_eq!(parse_row_group_rows("1048576"), Ok(DEFAULT_ROW_GROUP_ROWS));
-        assert_eq!(
-            DEFAULT_ROW_GROUP_ROWS,
-            parquet::file::properties::DEFAULT_MAX_ROW_GROUP_SIZE
-        );
+        assert_eq!(parse_row_group_rows("131072"), Ok(DEFAULT_ROW_GROUP_ROWS));
+        assert_eq!(parse_row_group_rows("1048576"), Ok(1_048_576));
         for bad in ["0", "999", "-1", "1e6", "65536 ", "", "many"] {
             assert!(parse_row_group_rows(bad).is_err(), "{bad:?}");
         }
@@ -1962,6 +1961,82 @@ mod tests {
             0
         )
         .is_err());
+    }
+
+    #[test]
+    fn default_row_groups_hold_131072_rows_not_the_parquet_default() {
+        assert_eq!(DEFAULT_ROW_GROUP_ROWS, 131_072);
+        // The Parquet writer's own default is another size (1,048,576 at
+        // the time of writing): Cosmo's is set, not inherited.
+        assert_ne!(
+            DEFAULT_ROW_GROUP_ROWS,
+            parquet::file::properties::DEFAULT_MAX_ROW_GROUP_SIZE
+        );
+
+        // A sink that is given no size: its writer properties carry 131,072.
+        let file = NamedTempFile::with_suffix(".parquet").unwrap();
+        let columns = vec![ColumnSpec {
+            name: "id".to_string(),
+            col_type: ColumnType::Integer,
+        }];
+        let mut sink = GeoParquetSink::new(file.path(), columns).unwrap();
+        let writer = sink.writer.as_ref().unwrap();
+        assert_eq!(writer.row_group_rows, 131_072);
+        assert_eq!(
+            writer
+                .shared
+                .output
+                .lock()
+                .unwrap()
+                .writer
+                .properties()
+                .max_row_group_size(),
+            131_072
+        );
+
+        // And a table with more rows than that has row groups of exactly
+        // 131,072 rows, except the last.
+        const ROWS: usize = 2 * 131_072 + 5_000;
+        for index in 0..ROWS {
+            let mut columns = HashMap::new();
+            columns.insert("id".to_string(), ColumnValue::Integer(index as i64));
+            sink.add_feature(FeatureRow {
+                geometry: Point::new(index as f64 * 1e-5, 51.0).into(),
+                columns,
+                extras: Map::new(),
+            })
+            .unwrap();
+        }
+        sink.finish().unwrap();
+        let reader = SerializedFileReader::new(file.reopen().unwrap()).unwrap();
+        let groups: Vec<i64> = reader
+            .metadata()
+            .row_groups()
+            .iter()
+            .map(|group| group.num_rows())
+            .collect();
+        assert_eq!(groups, [131_072, 131_072, 5_000]);
+        // The rows are in order across the row group boundaries.
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            file.reopen().unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let mut next = 0i64;
+        for batch in reader {
+            let batch = batch.unwrap();
+            let ids = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            for id in ids.values() {
+                assert_eq!(*id, next);
+                next += 1;
+            }
+        }
+        assert_eq!(next as usize, ROWS);
     }
 
     #[test]

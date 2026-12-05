@@ -83,8 +83,9 @@ thread; workers block when the writer falls behind, which bounds memory.
 
 Encoding and compressing Parquet pages is serial within a row group (a page
 depends on the pages before it) and is most of the cost of writing the file,
-so the writer thread does not do it. Every row group (1,048,576 rows, the
-Parquet writer's default) has its own column writers on its own thread; the
+so the writer thread does not do it. Every row group (131,072 rows by default,
+`DEFAULT_ROW_GROUP_ROWS`; `--parquet-row-group-rows` sets another size) has
+its own column writers on its own thread; the
 writer thread only cuts the 10,000-row batches and hands them over. A
 finished row group is appended to the file by its encoder thread when the
 ones before it are in (so the writer thread does not wait for the disk

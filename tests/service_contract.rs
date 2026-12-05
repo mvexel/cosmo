@@ -160,8 +160,8 @@ fn parquet_compression_is_optional_recorded_and_applied() {
         .is_none());
 }
 /// `--parquet-row-group-rows` changes how the rows are divided into row
-/// groups and nothing else: the default is the Parquet writer's, and for
-/// another size the file has the same rows in the same order, in bytes that
+/// groups and nothing else: the default is 131,072 rows, and for another
+/// size the file has the same rows in the same order, in bytes that
 /// do not depend on `--jobs`.
 #[test]
 fn parquet_row_group_rows_is_optional_recorded_and_applied() {
@@ -232,16 +232,23 @@ fn parquet_row_group_rows_is_optional_recorded_and_applied() {
         (groups, rows)
     };
 
-    // Default: the Parquet writer's 1,048,576 rows, and the same bytes as
-    // asking for that size.
+    // Default: 131,072 rows, and the same bytes as asking for that size.
+    // This input has fewer rows, so it is one row group (a table with more
+    // rows than the default is covered by the sink's unit tests).
+    assert!(features < 131_072);
     let (completed, default_bytes) = run("default", None, None, "4");
-    assert_eq!(completed["parquet_row_group_rows"], 1_048_576);
+    assert_eq!(completed["parquet_row_group_rows"], 131_072);
     let (default_groups, default_rows) = read("default");
     assert_eq!(default_groups, [features as i64]);
     assert_eq!(default_rows.num_rows(), features);
-    let (completed, explicit_bytes) = run("explicit", Some("1048576"), None, "4");
-    assert_eq!(completed["parquet_row_group_rows"], 1_048_576);
+    let (completed, explicit_bytes) = run("explicit", Some("131072"), None, "4");
+    assert_eq!(completed["parquet_row_group_rows"], 131_072);
     assert!(explicit_bytes == default_bytes);
+    // The default of earlier versions is still accepted and reported. The
+    // size is not stored in the file, so one row group is the same bytes.
+    let (completed, earlier_bytes) = run("earlier", Some("1048576"), None, "4");
+    assert_eq!(completed["parquet_row_group_rows"], 1_048_576);
+    assert!(earlier_bytes == default_bytes);
 
     // Sizes that divide the sink's 10,000-row batches, that do not, and one
     // from the environment.
