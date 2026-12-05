@@ -15,7 +15,7 @@ use crate::pipeline::{
     observe_skipped_block, BlockProcessor, NodesOnlyProcessor, ObservedElements, PrefilterScope,
     StandardProcessor, WayStore,
 };
-use crate::sinks::FeatureRow;
+
 use crate::storage::{NodeStoreReader, NodeStoreWriter};
 use crate::utils::{CounterKind, ProgressCounter};
 
@@ -23,6 +23,7 @@ use super::nodeblock::{par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringT
 use super::reporting::log_sorted_header;
 use super::sections::{Kinds, SectionIndex};
 use super::sink_setup::SinkMap;
+use super::sink_writer::SinkWriter;
 
 /// Decides, from a block's string table alone, that a pass can leave the
 /// block unparsed: the prefilter rules it out and the pass would not have
@@ -791,7 +792,6 @@ where
         }
         None => input.data_blocks,
     };
-    let (tx, rx) = bounded::<Vec<(String, FeatureRow)>>(64);
     let progress = Arc::new(ProgressCounter::new(
         label,
         CounterKind::PROCESSED_BLOCKS,
@@ -799,25 +799,9 @@ where
         100,
     ));
 
-    let sinks_clone = sinks.clone();
-    let writer = std::thread::spawn(move || -> Result<HashMap<String, u64>> {
-        let mut match_counts: HashMap<String, u64> = HashMap::new();
-
-        for batch in rx {
-            for (table_name, row) in batch {
-                if let Some(sink_handle) = sinks_clone.get(&table_name) {
-                    let mut sink = sink_handle
-                        .lock()
-                        .map_err(|e| anyhow!("Sink lock poisoned: {e}"))?;
-                    sink.add_feature(row)?;
-                    *match_counts.entry(table_name).or_insert(0) += 1;
-                } else {
-                    tracing::warn!("Unknown table name in feature batch: {}", table_name);
-                }
-            }
-        }
-        Ok(match_counts)
-    });
+    // Workers serialize their own rows; the writer thread only appends.
+    let writer = SinkWriter::spawn(sinks, label)?;
+    let output = writer.sender();
 
     let processor = processor.clone();
     let process_blob = |blob: NodeBlob| -> Result<()> {
@@ -839,13 +823,7 @@ where
         let Some(block) = block else {
             return Ok(());
         };
-        let batch = processor.process_block(block)?;
-        if !batch.is_empty() {
-            tx.send(batch)
-                .map_err(|err| anyhow!("Pipeline: Failed to send feature batch: {err}"))?;
-        }
-
-        Ok(())
+        output.send_block(processor.process_block(block)?)
     };
     let decode_result = match &selected {
         // Workers read their own blobs.
@@ -862,31 +840,7 @@ where
             }),
     };
 
-    drop(tx);
-
-    let writer_join = writer.join();
-
-    let match_counts = match writer_join {
-        Ok(Ok(result)) => result,
-        Ok(Err(writer_err)) => {
-            return if decode_result.is_err() {
-                Err(writer_err
-                    .context("Pipeline: Sink writer thread failed (caused channel disconnect)"))
-            } else {
-                Err(writer_err)
-            };
-        }
-        Err(panic_payload) => {
-            let panic_msg = panic_payload
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| panic_payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".to_string());
-            return Err(anyhow!(
-                "Pipeline: Sink writer thread panicked: {panic_msg}"
-            ));
-        }
-    };
+    let match_counts = writer.finish(decode_result.is_err())?;
 
     decode_result?;
 
@@ -1005,6 +959,7 @@ pub(crate) fn pass_nodes_only(
 mod tests {
     use super::*;
     use crate::config::FiltersConfig;
+    use crate::sinks::FeatureRow;
     use osmpbf::BlobReader;
     use std::ops::Range;
 

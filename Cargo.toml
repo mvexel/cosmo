@@ -16,6 +16,7 @@ exclude = [".github/**", ".mise.toml", "AGENTS.md", "CLAUDE.md", "docs/worklog.m
 anyhow = "1.0.100"
 arrow-array = "57.1.0"
 arrow-schema = "57.1.0"
+arrow-select = "57.1.0"
 clap = { version = "4.5.53", features = ["derive", "env"] }
 crossbeam-channel = "0.5.15"
 # Same crate and zlib backend osmpbf already uses; needed to inflate node

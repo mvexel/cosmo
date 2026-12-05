@@ -496,6 +496,7 @@ dependencies = [
  "anyhow",
  "arrow-array",
  "arrow-schema",
+ "arrow-select",
  "cel",
  "clap",
  "crossbeam-channel",

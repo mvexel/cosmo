@@ -22,20 +22,16 @@
 //! builds a node cache as usual, reusing the pass 0 result; the work lost is
 //! the part of the way section read so far.
 //!
-//! Seams other work is expected to touch:
-//! - [`SinkWriter`] is a private copy of the sink-writing half of
-//!   `passes::run_pass`; replace it with the shared one once that exists.
+//! Seam other work is expected to touch:
 //! - [`cache_would_accept`] reproduces the input failures of the node cache
 //!   the normal path would have written.
 
 use anyhow::{anyhow, Result};
-use crossbeam_channel::{bounded, Sender};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 
 use crate::app::cache::{NodeCacheStats, NodeIdRun, ResolvedNodeCacheMode};
 use crate::config::{CompiledConfig, NodeCacheMode, RuntimeConfig};
@@ -45,7 +41,6 @@ use crate::pipeline::{
     way_matches_any_table, BlockProcessor, ObservedElements, PrefilterScope, StandardProcessor,
     TagBuffer, WayStore,
 };
-use crate::sinks::FeatureRow;
 use crate::storage::SubsetNodeStore;
 use crate::utils::{CounterKind, ProgressCounter};
 
@@ -54,6 +49,7 @@ use super::nodeblock::{par_node_blobs, DecodedBlob, NodeBlob};
 use super::passes::{needs_way_store, BlockSkipper};
 use super::sections::SectionIndex;
 use super::sink_setup::SinkMap;
+use super::sink_writer::{SinkSender, SinkWriter};
 
 /// Budgeted bytes per needed node: 8 for its ID, 8 for its coordinates and
 /// one presence bit, rounded up. The scan's ID list, duplicates included,
@@ -173,9 +169,11 @@ fn run(
         .filter(|block| index.ways().contains(block) || index.relations().contains(block))
         .collect();
 
-    let writer = SinkWriter::spawn(sinks.clone());
+    // One writer for the node features (B) and for ways and relations (C);
+    // rows are serialized by the workers that produce them.
+    let writer = SinkWriter::spawn(sinks.clone(), "Needed nodes")?;
     let work = (|| -> Result<()> {
-        let tx = writer.sender()?;
+        let output = writer.sender();
 
         let Needed {
             node_ids,
@@ -191,7 +189,7 @@ fn run(
             node_tables,
             &shared_blocks,
             metadata_availability.map(Arc::as_ref),
-            tx,
+            output,
         )?;
         cache_would_accept(input.cache, &stats).map_err(|error| {
             if input.cache_from_sample {
@@ -223,10 +221,11 @@ fn run(
             way_store: Arc::new(way_store),
             metadata_availability: metadata_availability.cloned(),
         };
-        extract(index, &blocks, &processor, tx)?;
+        extract(index, &blocks, &processor, output)?;
         super::passes::log_extraction_summaries(&processor)
     })();
-    let counts = writer.finish(work)?;
+    let counts = writer.finish(work.is_err())?;
+    work?;
     Ok(Attempt::Completed(counts))
 }
 
@@ -418,7 +417,7 @@ fn read_nodes(
     node_tables: Option<(&CompiledConfig, &RuntimeConfig)>,
     shared_blocks: &BTreeSet<usize>,
     metadata_availability: Option<&MetadataAvailability>,
-    tx: &Sender<Vec<(String, FeatureRow)>>,
+    output: &SinkSender,
 ) -> Result<(NodeCacheStats, u64)> {
     // Counts coordinates kept, so the final total is not known in advance:
     // a needed node may be missing from the input.
@@ -465,7 +464,7 @@ fn read_nodes(
                         runtime,
                         metadata_availability,
                     )?;
-                    send(tx, rows)?;
+                    output.send_block(rows)?;
                 }
             }
 
@@ -519,7 +518,7 @@ fn extract(
     index: &SectionIndex,
     blocks: &BTreeSet<usize>,
     processor: &StandardProcessor,
-    tx: &Sender<Vec<(String, FeatureRow)>>,
+    output: &SinkSender,
 ) -> Result<()> {
     let progress = ProgressCounter::new(
         "Needed nodes: blocks",
@@ -544,7 +543,7 @@ fn extract(
         #[cfg(debug_assertions)]
         crate::events::debug_panic_trigger();
         match block {
-            Some(block) => send(tx, processor.process_block(block)?),
+            Some(block) => output.send_block(processor.process_block(block)?),
             None => Ok(()),
         }
     })?;
@@ -561,14 +560,6 @@ fn contiguous_runs(blocks: &BTreeSet<usize>) -> Vec<Range<usize>> {
         }
     }
     runs
-}
-
-fn send(tx: &Sender<Vec<(String, FeatureRow)>>, rows: Vec<(String, FeatureRow)>) -> Result<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    tx.send(rows)
-        .map_err(|err| anyhow!("Pipeline: Failed to send feature batch: {err}"))
 }
 
 /// What the node read takes from one block: the ID statistics of all its
@@ -634,79 +625,6 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// The sink-writing half of an extraction pass: one thread that owns the
-/// sinks while blocks are processed in parallel.
-///
-/// PRIVATE COPY of the writer inside `passes::run_pass`, kept here so that
-/// nodes (B) and ways/relations (C) feed one writer. Replace with the shared
-/// writer when extraction gets one.
-struct SinkWriter {
-    tx: Option<Sender<Vec<(String, FeatureRow)>>>,
-    handle: JoinHandle<Result<HashMap<String, u64>>>,
-}
-
-impl SinkWriter {
-    fn spawn(sinks: SinkMap) -> Self {
-        let (tx, rx) = bounded::<Vec<(String, FeatureRow)>>(64);
-        let handle = std::thread::spawn(move || -> Result<HashMap<String, u64>> {
-            let mut match_counts: HashMap<String, u64> = HashMap::new();
-            for batch in rx {
-                for (table_name, row) in batch {
-                    if let Some(sink_handle) = sinks.get(&table_name) {
-                        let mut sink = sink_handle
-                            .lock()
-                            .map_err(|e| anyhow!("Sink lock poisoned: {e}"))?;
-                        sink.add_feature(row)?;
-                        *match_counts.entry(table_name).or_insert(0) += 1;
-                    } else {
-                        tracing::warn!("Unknown table name in feature batch: {}", table_name);
-                    }
-                }
-            }
-            Ok(match_counts)
-        });
-        Self {
-            tx: Some(tx),
-            handle,
-        }
-    }
-
-    fn sender(&self) -> Result<&Sender<Vec<(String, FeatureRow)>>> {
-        self.tx
-            .as_ref()
-            .ok_or_else(|| anyhow!("Pipeline: Sink writer already finished"))
-    }
-
-    /// Close the channel, wait for the writer and combine its result with the
-    /// result of the work that fed it.
-    fn finish(mut self, work: Result<()>) -> Result<HashMap<String, u64>> {
-        self.tx = None;
-        let counts = match self.handle.join() {
-            Ok(Ok(counts)) => counts,
-            Ok(Err(writer_err)) => {
-                return if work.is_err() {
-                    Err(writer_err
-                        .context("Pipeline: Sink writer thread failed (caused channel disconnect)"))
-                } else {
-                    Err(writer_err)
-                };
-            }
-            Err(panic_payload) => {
-                let panic_msg = panic_payload
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic_payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_string());
-                return Err(anyhow!(
-                    "Pipeline: Sink writer thread panicked: {panic_msg}"
-                ));
-            }
-        };
-        work?;
-        Ok(counts)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +635,7 @@ mod tests {
     use crate::app::sections::testpbf::{self, Elem};
     use crate::config::FiltersConfig;
     use crate::sinks::DataSink;
+    use crate::sinks::FeatureRow;
     use crate::storage::NodeStoreWriter;
     use std::path::Path;
 
