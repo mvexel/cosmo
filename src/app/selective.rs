@@ -2101,6 +2101,7 @@ tables:
             crate::config::MissingNodeCounts {
                 missing_node_refs: 1,
                 ways_with_missing_nodes: 1,
+                ways_dropped_missing_nodes: 0,
             }
         );
     }

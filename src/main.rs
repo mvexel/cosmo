@@ -317,6 +317,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             .unwrap_or(runtime_defaults.node_cache_max_nodes),
         all_tags: args.all_tags,
         bbox: args.bbox,
+        missing_node_policy: args.missing_nodes,
         missing_nodes: Arc::default(),
     });
 
@@ -417,6 +418,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     */
     let needs_nodes = needs_node_store_compiled(&compiled);
     let missing_nodes = Arc::clone(&runtime.missing_nodes);
+    let missing_node_policy = runtime.missing_node_policy;
     let start = std::time::Instant::now();
     let match_counts = process_pbf(
         &args,
@@ -466,6 +468,8 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             "elapsed_seconds": elapsed.as_secs_f64(), "artifacts": artifacts,
             "missing_node_refs": missing_nodes.missing_node_refs,
             "ways_with_missing_nodes": missing_nodes.ways_with_missing_nodes,
+            "missing_nodes": missing_node_policy.as_str(),
+            "ways_dropped_missing_nodes": missing_nodes.ways_dropped_missing_nodes,
             "resources": resources::finish()
         });
         // Format-level detail, present only for GeoParquet output.

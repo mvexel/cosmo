@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::{
-    ClosedWayMode, ColumnSource, CompiledColumn, CompiledConfig, MissingNodeCounts, RuntimeConfig,
-    WayGeometryMode,
+    ClosedWayMode, ColumnSource, CompiledColumn, CompiledConfig, MissingNodeCounts,
+    MissingNodePolicy, RuntimeConfig, WayGeometryMode,
 };
 use crate::dsl::{evaluate_filter, evaluate_filter_with_context, FilterContext, TagSource};
 use crate::expr::{cel_value_to_string, evaluate_cel};
@@ -621,6 +621,51 @@ pub fn build_way_geometry(
     })
 }
 
+/// What a table gets for a way; see [`way_geometry`].
+#[derive(Debug, PartialEq)]
+pub enum WayGeometry {
+    /// The geometry to write.
+    Written(Geometry<f64>),
+    /// Nothing is written because the way has missing nodes and the policy
+    /// is [`MissingNodePolicy::Drop`]; this is what
+    /// [`MissingNodePolicy::Shorten`] would have written.
+    Withheld(Geometry<f64>),
+    /// Nothing is written under either policy.
+    Nothing,
+}
+
+/// The geometry of a way for one table, from the coordinates found for its
+/// `ref_count` node references (in order, the missing ones left out).
+///
+/// With every node found this is [`build_way_geometry`], or nothing for a
+/// way of fewer than two nodes. With nodes missing,
+/// [`MissingNodePolicy::Shorten`] builds the same from the coordinates that
+/// remain: nothing when fewer than two remain, and nothing when what remains
+/// is a kind of way (open or closed, judged by its first and last remaining
+/// coordinate) that the table does not take. [`MissingNodePolicy::Drop`]
+/// writes nothing for a way with a missing node, whatever remains.
+pub fn way_geometry(
+    policy: MissingNodePolicy,
+    geometry_cfg: &crate::config::GeometryConfig,
+    ref_count: usize,
+    coords: Vec<(f64, f64)>,
+) -> WayGeometry {
+    let complete = coords.len() >= ref_count;
+    let geometry = match coords.first() {
+        Some(&first_coord) if coords.len() >= 2 => {
+            build_way_geometry(geometry_cfg, LineString::from(coords), first_coord)
+        }
+        _ => None,
+    };
+    match geometry {
+        Some(geometry) if complete || policy == MissingNodePolicy::Shorten => {
+            WayGeometry::Written(geometry)
+        }
+        Some(geometry) => WayGeometry::Withheld(geometry),
+        None => WayGeometry::Nothing,
+    }
+}
+
 /// Assemble a multipolygon geometry from an OSM relation.
 ///
 /// Collects outer and inner member ways, resolves their node references to
@@ -874,6 +919,7 @@ fn process_elements<'a>(
                 }
                 let mut metadata: Option<MetadataFields> = None;
                 let mut missing_nodes_counted = false;
+                let mut drop_counted = false;
 
                 for (table_name, table) in &config.tables {
                     if !table.geometry.processes_ways() {
@@ -924,42 +970,47 @@ fn process_elements<'a>(
                             );
                         }
                     }
-                    if coords.len() >= 2 {
-                        let first_coord = coords[0];
-                        let line_string = LineString::from(coords);
-                        if let Some(geometry) =
-                            build_way_geometry(&table.geometry, line_string, first_coord)
+                    let geometry = match way_geometry(
+                        runtime.missing_node_policy,
+                        &table.geometry,
+                        ref_count,
+                        coords,
+                    ) {
+                        WayGeometry::Written(geometry)
+                            if geometry_intersects_bbox(&geometry, runtime.bbox) =>
                         {
-                            if geometry_intersects_bbox(&geometry, runtime.bbox) {
-                                let row_metadata = if columns_need_metadata(&table.columns) {
-                                    let metadata_ref = get_or_insert_observed_metadata(
-                                        &mut metadata,
-                                        metadata_availability,
-                                        || {
-                                            build_metadata_from_info(
-                                                way.id(),
-                                                ElementType::Way,
-                                                &way.info(),
-                                            )
-                                        },
-                                    );
-                                    Some(metadata_ref)
-                                } else {
-                                    None
-                                };
-                                let row = build_feature_row(
-                                    geometry,
-                                    tag_map.owned(),
-                                    &table.columns,
-                                    runtime,
-                                    row_metadata,
-                                    Some(refs),
-                                    config,
-                                );
-                                rows.push((table_name.clone(), row));
-                            }
+                            geometry
                         }
-                    }
+                        WayGeometry::Withheld(geometry) => {
+                            // Once per way, however many tables selected it.
+                            if !drop_counted && geometry_intersects_bbox(&geometry, runtime.bbox) {
+                                drop_counted = true;
+                                missing_nodes.ways_dropped_missing_nodes += 1;
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    let row_metadata = if columns_need_metadata(&table.columns) {
+                        let metadata_ref = get_or_insert_observed_metadata(
+                            &mut metadata,
+                            metadata_availability,
+                            || build_metadata_from_info(way.id(), ElementType::Way, &way.info()),
+                        );
+                        Some(metadata_ref)
+                    } else {
+                        None
+                    };
+                    let row = build_feature_row(
+                        geometry,
+                        tag_map.owned(),
+                        &table.columns,
+                        runtime,
+                        row_metadata,
+                        Some(refs),
+                        config,
+                    );
+                    rows.push((table_name.clone(), row));
                 }
             }
             Element::Relation(rel) => {
@@ -1416,6 +1467,151 @@ mod tests {
             row.columns.get("version"),
             Some(ColumnValue::Integer(7))
         ));
+    }
+
+    /// A table that takes open ways as lines and closed ways as polygons.
+    fn lines_and_polygons() -> crate::config::GeometryConfig {
+        crate::config::GeometryConfig {
+            way: crate::config::WaySetting::Enabled(WayGeometryMode::Linestring),
+            closed_way: crate::config::ClosedWaySetting::Enabled(ClosedWayMode::Polygon),
+            node: false,
+            relation: false,
+        }
+    }
+
+    /// What each policy makes of a way of `ref_count` refs of which `coords`
+    /// were found: (shorten, drop).
+    fn under_both_policies(
+        geometry_cfg: &crate::config::GeometryConfig,
+        ref_count: usize,
+        coords: &[(f64, f64)],
+    ) -> (WayGeometry, WayGeometry) {
+        let run = |policy| way_geometry(policy, geometry_cfg, ref_count, coords.to_vec());
+        (
+            run(MissingNodePolicy::Shorten),
+            run(MissingNodePolicy::Drop),
+        )
+    }
+
+    const A: (f64, f64) = (0.0, 0.0);
+    const B: (f64, f64) = (1.0, 0.0);
+    const C: (f64, f64) = (1.0, 1.0);
+    const D: (f64, f64) = (0.0, 1.0);
+
+    #[test]
+    fn a_complete_way_is_written_under_either_policy() {
+        let line = Geometry::LineString(LineString::from(vec![A, B, C]));
+        let (shorten, drop) = under_both_policies(&lines_and_polygons(), 3, &[A, B, C]);
+        assert_eq!(shorten, WayGeometry::Written(line.clone()));
+        assert_eq!(drop, WayGeometry::Written(line));
+
+        let (shorten, drop) = under_both_policies(&lines_and_polygons(), 5, &[A, B, C, D, A]);
+        assert!(matches!(
+            shorten,
+            WayGeometry::Written(Geometry::Polygon(_))
+        ));
+        assert_eq!(drop, shorten);
+
+        // A way of one node, all of them found: nothing, and not "withheld".
+        let (shorten, drop) = under_both_policies(&lines_and_polygons(), 1, &[A]);
+        assert_eq!(
+            (shorten, drop),
+            (WayGeometry::Nothing, WayGeometry::Nothing)
+        );
+    }
+
+    #[test]
+    fn a_way_with_missing_nodes_is_shortened_or_withheld() {
+        // A, B, C, D with C missing: the line jumps from B to D.
+        let line = Geometry::LineString(LineString::from(vec![A, B, D]));
+        let (shorten, drop) = under_both_policies(&lines_and_polygons(), 4, &[A, B, D]);
+        assert_eq!(shorten, WayGeometry::Written(line.clone()));
+        assert_eq!(drop, WayGeometry::Withheld(line));
+    }
+
+    #[test]
+    fn a_way_with_fewer_than_two_nodes_left_is_written_under_neither_policy() {
+        for coords in [&[A][..], &[]] {
+            let (shorten, drop) = under_both_policies(&lines_and_polygons(), 3, coords);
+            assert_eq!(
+                (shorten, drop),
+                (WayGeometry::Nothing, WayGeometry::Nothing)
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_way_that_loses_its_closing_node_is_an_open_way_when_shortened() {
+        // A, B, C, D, A without A (both ends are the same node): B, C, D.
+        let line = Geometry::LineString(LineString::from(vec![B, C, D]));
+        let (shorten, drop) = under_both_policies(&lines_and_polygons(), 5, &[B, C, D]);
+        assert_eq!(shorten, WayGeometry::Written(line.clone()));
+        assert_eq!(drop, WayGeometry::Withheld(line));
+
+        // A table that takes only closed ways gets nothing from it either way.
+        let polygons_only = crate::config::GeometryConfig {
+            way: crate::config::WaySetting::Disabled,
+            ..lines_and_polygons()
+        };
+        let (shorten, drop) = under_both_policies(&polygons_only, 5, &[B, C, D]);
+        assert_eq!(
+            (shorten, drop),
+            (WayGeometry::Nothing, WayGeometry::Nothing)
+        );
+    }
+
+    #[test]
+    fn a_closed_way_that_loses_an_inner_node_is_a_smaller_polygon_when_shortened() {
+        use geo::Area;
+        // The square A, B, C, D, A without B is still closed: the triangle
+        // A, C, D, half the area, written as if it were the building.
+        let (shorten, drop) = under_both_policies(&lines_and_polygons(), 5, &[A, C, D, A]);
+        let WayGeometry::Written(Geometry::Polygon(polygon)) = &shorten else {
+            panic!("expected a polygon, got {shorten:?}");
+        };
+        assert_eq!(polygon.exterior().0.len(), 4);
+        assert!((polygon.unsigned_area() - 0.5).abs() < 1e-12);
+        assert!(matches!(drop, WayGeometry::Withheld(Geometry::Polygon(_))));
+
+        // Down to A, B, A it is still "closed" and written as a polygon
+        // without area.
+        let (shorten, _) = under_both_policies(&lines_and_polygons(), 5, &[A, B, A]);
+        let WayGeometry::Written(Geometry::Polygon(polygon)) = &shorten else {
+            panic!("expected a polygon, got {shorten:?}");
+        };
+        assert_eq!(polygon.unsigned_area(), 0.0);
+    }
+
+    #[test]
+    fn centroids_of_ways_with_missing_nodes_follow_the_policy_too() {
+        let centroids = crate::config::GeometryConfig {
+            way: crate::config::WaySetting::Enabled(WayGeometryMode::Centroid),
+            closed_way: crate::config::ClosedWaySetting::Enabled(ClosedWayMode::Centroid),
+            node: false,
+            relation: false,
+        };
+        // Open: the centroid of what is left of A, B, C (B missing).
+        let (shorten, drop) = under_both_policies(&centroids, 3, &[A, C]);
+        let point = Geometry::Point(Point::new(0.5, 0.5));
+        assert_eq!(shorten, WayGeometry::Written(point.clone()));
+        assert_eq!(drop, WayGeometry::Withheld(point));
+
+        // Closed: the centroid of the triangle left of the square, which is
+        // not the centroid of the square (0.5, 0.5).
+        let (shorten, drop) = under_both_policies(&centroids, 5, &[A, C, D, A]);
+        let WayGeometry::Written(Geometry::Point(point)) = &shorten else {
+            panic!("expected a point, got {shorten:?}");
+        };
+        assert!((point.x() - 1.0 / 3.0).abs() < 1e-12 && (point.y() - 2.0 / 3.0).abs() < 1e-12);
+        assert!(matches!(drop, WayGeometry::Withheld(Geometry::Point(_))));
+
+        // Complete: written under both.
+        let (shorten, drop) = under_both_policies(&centroids, 5, &[A, B, C, D, A]);
+        assert_eq!(
+            shorten,
+            WayGeometry::Written(Geometry::Point(Point::new(0.5, 0.5)))
+        );
+        assert_eq!(drop, shorten);
     }
 
     #[test]

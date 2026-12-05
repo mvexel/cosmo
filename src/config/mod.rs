@@ -239,11 +239,37 @@ pub struct RuntimeConfig {
     pub all_tags: bool,
     /// Optional bounding box filter: [min_lon, min_lat, max_lon, max_lat]
     pub bbox: Option<[f64; 4]>,
+    /// What becomes of a way with node references the input does not hold.
+    #[serde(default)]
+    pub missing_node_policy: MissingNodePolicy,
     /// Run totals of way node references the node store could not resolve.
     /// Not configuration: it travels with the runtime because extraction
     /// already has it everywhere, and `completed` reports it.
     #[serde(skip)]
     pub missing_nodes: Arc<MissingNodeTotals>,
+}
+
+/// What `convert --missing-nodes` chooses for a way some of whose node
+/// references are not in the input (typical of an extract cut without
+/// complete ways).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum MissingNodePolicy {
+    /// Build the way from the nodes that were found, in order (the default).
+    #[default]
+    Shorten,
+    /// Write no feature for the way, in any table.
+    Drop,
+}
+
+impl MissingNodePolicy {
+    /// The spelling of the option value, as recorded in `completed`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MissingNodePolicy::Shorten => "shorten",
+            MissingNodePolicy::Drop => "drop",
+        }
+    }
 }
 
 /// Way node references that the node store could not resolve (the same in
@@ -254,16 +280,29 @@ pub struct RuntimeConfig {
 pub struct MissingNodeCounts {
     pub missing_node_refs: u64,
     pub ways_with_missing_nodes: u64,
+    /// Of `ways_with_missing_nodes`, the ways that [`MissingNodePolicy::Drop`]
+    /// kept out of the output and [`MissingNodePolicy::Shorten`] would have
+    /// written to at least one table. Always 0 under `Shorten`.
+    pub ways_dropped_missing_nodes: u64,
 }
 
 impl MissingNodeCounts {
     /// The one per-run diagnostic, or `None` for a clean run. No paths, no IDs.
-    pub fn summary(self) -> Option<String> {
+    pub fn summary(self, policy: MissingNodePolicy) -> Option<String> {
         (self.ways_with_missing_nodes > 0).then(|| {
+            let outcome = match policy {
+                MissingNodePolicy::Shorten => "Those ways were written from the nodes that \
+                     remain, or dropped when too few remained."
+                    .to_string(),
+                MissingNodePolicy::Drop => format!(
+                    "None of those ways was written (--missing-nodes drop); {} of them \
+                     would have been written from the nodes that remain.",
+                    self.ways_dropped_missing_nodes
+                ),
+            };
             format!(
                 "{} way(s) reference {} node(s) that are not in the input (typical of an \
-                 extract cut without complete ways). Those ways were written from the nodes \
-                 that remain, or dropped when too few remained.",
+                 extract cut without complete ways). {outcome}",
                 self.ways_with_missing_nodes, self.missing_node_refs
             )
         })
@@ -276,6 +315,7 @@ impl MissingNodeCounts {
 pub struct MissingNodeTotals {
     missing_node_refs: AtomicU64,
     ways_with_missing_nodes: AtomicU64,
+    ways_dropped_missing_nodes: AtomicU64,
 }
 
 impl MissingNodeTotals {
@@ -285,6 +325,8 @@ impl MissingNodeTotals {
                 .fetch_add(block.missing_node_refs, Ordering::Relaxed);
             self.ways_with_missing_nodes
                 .fetch_add(block.ways_with_missing_nodes, Ordering::Relaxed);
+            self.ways_dropped_missing_nodes
+                .fetch_add(block.ways_dropped_missing_nodes, Ordering::Relaxed);
         }
     }
 
@@ -292,6 +334,7 @@ impl MissingNodeTotals {
         MissingNodeCounts {
             missing_node_refs: self.missing_node_refs.load(Ordering::Relaxed),
             ways_with_missing_nodes: self.ways_with_missing_nodes.load(Ordering::Relaxed),
+            ways_dropped_missing_nodes: self.ways_dropped_missing_nodes.load(Ordering::Relaxed),
         }
     }
 }
@@ -304,6 +347,7 @@ impl Default for RuntimeConfig {
             node_cache_max_nodes: DEFAULT_MAX_NODES,
             all_tags: false,
             bbox: None,
+            missing_node_policy: MissingNodePolicy::default(),
             missing_nodes: Arc::default(),
         }
     }
@@ -1123,28 +1167,49 @@ table:
     fn missing_node_totals_sum_blocks_and_summarize_only_when_non_zero() {
         let totals = MissingNodeTotals::default();
         assert_eq!(totals.snapshot(), MissingNodeCounts::default());
-        assert_eq!(totals.snapshot().summary(), None);
+        assert_eq!(totals.snapshot().summary(MissingNodePolicy::Shorten), None);
+        assert_eq!(totals.snapshot().summary(MissingNodePolicy::Drop), None);
 
         totals.add(MissingNodeCounts::default());
         totals.add(MissingNodeCounts {
             missing_node_refs: 3,
             ways_with_missing_nodes: 2,
+            ways_dropped_missing_nodes: 1,
         });
         totals.add(MissingNodeCounts {
             missing_node_refs: 1,
             ways_with_missing_nodes: 1,
+            ways_dropped_missing_nodes: 1,
         });
         let counts = totals.snapshot();
         assert_eq!(counts.missing_node_refs, 4);
         assert_eq!(counts.ways_with_missing_nodes, 3);
+        assert_eq!(counts.ways_dropped_missing_nodes, 2);
 
-        let summary = counts.summary().unwrap();
-        assert!(
-            summary.starts_with("3 way(s) reference 4 node(s)"),
-            "{summary}"
-        );
-        assert!(!summary.contains('/') && !summary.contains(".pbf"));
-        assert!(!summary.contains("  "), "{summary}");
+        for policy in [MissingNodePolicy::Shorten, MissingNodePolicy::Drop] {
+            let summary = counts.summary(policy).unwrap();
+            assert!(
+                summary.starts_with("3 way(s) reference 4 node(s)"),
+                "{summary}"
+            );
+            assert!(!summary.contains('/') && !summary.contains(".pbf"));
+            assert!(!summary.contains("  "), "{summary}");
+            // What happened to the ways depends on the policy.
+            assert_eq!(
+                summary.contains("were written from the nodes that remain"),
+                policy == MissingNodePolicy::Shorten,
+                "{summary}"
+            );
+            assert_eq!(
+                summary
+                    .contains("None of those ways was written (--missing-nodes drop); 2 of them"),
+                policy == MissingNodePolicy::Drop,
+                "{summary}"
+            );
+        }
+        assert_eq!(MissingNodePolicy::default(), MissingNodePolicy::Shorten);
+        assert_eq!(MissingNodePolicy::Shorten.as_str(), "shorten");
+        assert_eq!(MissingNodePolicy::Drop.as_str(), "drop");
 
         // A clone of the runtime shares the run's totals.
         let runtime = RuntimeConfig::default();

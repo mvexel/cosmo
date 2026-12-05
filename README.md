@@ -88,6 +88,7 @@ cosmo convert [OPTIONS]
 | `--all-tags` | | Include all OSM tags as JSON in addition to configured columns | false |
 | `--verbose` | `-v` | Enable detailed logging | false |
 | `--jobs <N>` | `-j` | Parallel processing threads | All CPUs |
+| `--missing-nodes <POLICY>` | | What to do with a way that references nodes the input does not contain: `shorten` or `drop` (see [Ways with missing nodes](#ways-with-missing-nodes)) | `shorten` |
 
 `--bbox` filters completed output geometries by intersection. It does not clip geometries, produce smaller PBF extracts, or preserve topology outside the input; use `osmium extract` before Cosmo when you need those guarantees.
 
@@ -140,6 +141,22 @@ Validate a filter configuration without processing data:
 
 ```bash
 cosmo validate <config.yaml> [--verbose]
+```
+
+### Ways with missing nodes
+
+An extract that was cut without complete ways (for example `osmium extract --strategy simple`, or a rectangle cut from a larger file) contains ways that reference nodes outside the cut, which are not in the file. `--missing-nodes` (or `COSMO_MISSING_NODES`) chooses what Cosmo does with a way that some table selects and that has at least one such node:
+
+- `shorten` (default): the way is built from the nodes that were found, in their order, as if the others had never been part of it. It is not written when fewer than two nodes remain. What remains is treated like any other way: if its first and last remaining coordinates are equal it is a closed way (`closed_way` applies), otherwise an open way (`way` applies). So a road is written with a straight jump across the gap; a building that loses a corner is written as a polygon with that corner cut off; and a building that loses the node it starts and ends at is no longer closed, and becomes a line (or nothing, in a table with `way: false`).
+- `drop`: the way is not written, in any table and whatever the geometry setting (including centroids). Use it when a wrong shape is worse than a missing feature.
+
+Multipolygon relations do not depend on the option: a relation is skipped whole under either choice when one of its `outer`/`inner` member ways is not in the input or has a node that is not in the input.
+
+Cosmo warns about the first few affected ways and prints one summary at the end. With `--manifest` (or `--json-events`) the completion record has the numbers: `ways_with_missing_nodes`, `missing_node_refs`, the policy used (`missing_nodes`), and `ways_dropped_missing_nodes`, the number of ways that `drop` left out and `shorten` would have written. See [docs/service-contract.md](docs/service-contract.md#missing-way-nodes).
+
+```bash
+cosmo convert -i clipped.osm.pbf -f examples/buildings.yaml -o buildings.parquet \
+  --missing-nodes drop --manifest manifest.json
 ```
 
 ### Environment Variables

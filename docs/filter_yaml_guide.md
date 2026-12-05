@@ -830,6 +830,15 @@ To emit closed-way polygons while dropping open ways, set `way: false` and
 `closed_way: polygon`. To exclude all ways (e.g. a node-only extract), set both
 `way: false` and `closed_way: false`.
 
+Whether a way is open or closed is judged from the nodes Cosmo found for it.
+In an extract that was cut without complete ways, a way can reference nodes
+that are not in the file. By default such a way is built from the nodes that
+remain, so a closed way that loses the node it starts and ends at is handled
+by `way`, not `closed_way`, and one that loses another node keeps its type
+with a corner cut off. Run `cosmo convert --missing-nodes drop` to leave such
+ways out instead; see
+[Ways with missing nodes](../README.md#ways-with-missing-nodes).
+
 ### Relation Geometry
 
 ```yaml

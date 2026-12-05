@@ -242,6 +242,10 @@ Terminal record of a successful `convert`; nothing is emitted after it.
 - `missing_node_refs`, `ways_with_missing_nodes`: integers, always present, both
   `0` for a run in which every way node was found. See
   [Missing way nodes](#missing-way-nodes).
+- `missing_nodes`: `"shorten"` or `"drop"`, always present: the
+  `--missing-nodes` policy the run used. `ways_dropped_missing_nodes`: integer,
+  always present, `0` under `shorten`. See
+  [Missing way nodes](#missing-way-nodes).
 - `resources`: an object, always present, with the peak memory of the cosmo
   process. See [Peak memory](#peak-memory).
 
@@ -253,7 +257,7 @@ Terminal record of a successful `convert`; nothing is emitted after it.
   `COSMO_PARQUET_COMPRESSION`; levels are 1-22.
 
 ```json
-{"event":"completed","schema_version":1,"cosmo_version":"0.3.0","format":"geoparquet","elapsed_seconds":12.8,"artifacts":[{"table":"roads","path":"out/roads.parquet","features":39850,"bytes":4521984}],"missing_node_refs":0,"ways_with_missing_nodes":0,"parquet_compression":"none","resources":{"peak_rss_bytes":63438848,"peak_rss_anon_bytes":41943040,"peak_rss_file_bytes":20971520,"peak_rss_shmem_bytes":0}}
+{"event":"completed","schema_version":1,"cosmo_version":"0.3.0","format":"geoparquet","elapsed_seconds":12.8,"artifacts":[{"table":"roads","path":"out/roads.parquet","features":39850,"bytes":4521984}],"missing_node_refs":0,"ways_with_missing_nodes":0,"missing_nodes":"shorten","ways_dropped_missing_nodes":0,"parquet_compression":"none","resources":{"peak_rss_bytes":63438848,"peak_rss_anon_bytes":41943040,"peak_rss_file_bytes":20971520,"peak_rss_shmem_bytes":0}}
 ```
 
 A successful `index-nodes` also ends with `completed`, carrying
@@ -300,37 +304,61 @@ digests of the artifacts it publishes.
 #### Missing way nodes
 
 An input can contain ways that reference nodes it does not contain (an extract
-cut without complete ways, typically). Cosmo does not fail on them: a way is
-written from the nodes that were found, in order, or dropped when fewer than
-two remain or the remaining nodes no longer form a geometry its table accepts.
-Which ways are written and with what geometry is not changed by the reporting
-described here.
+cut without complete ways, typically). Cosmo does not fail on them. What it
+writes for such a way is chosen with `convert --missing-nodes shorten|drop`
+(`COSMO_MISSING_NODES`); any other value is `invalid_arguments`.
 
+- `shorten`, the default: a way is written from the nodes that were found, in
+  order, or not at all when fewer than two remain or the remaining nodes no
+  longer form a geometry its table accepts. Open or closed is judged from what
+  remains (first coordinate equal to the last): a closed way that loses an
+  inner node is still closed and is written with that corner missing; one that
+  loses its closing node is an open way, written by a table that takes open
+  ways and by no other.
+- `drop`: a way with at least one unresolved node reference is written to no
+  table, whatever the table's geometry settings (lines, polygons, centroids).
+
+- `missing_nodes`: the policy the run used, `"shorten"` or `"drop"`.
 - `ways_with_missing_nodes`: the number of ways selected by at least one table's
   filter that had one or more node references Cosmo could not resolve. A way
   counts once, however many tables selected it, and whether it was then written
-  shortened, dropped, or excluded by `--bbox`.
+  shortened, dropped, or excluded by `--bbox`. The same under both policies.
 - `missing_node_refs`: the unresolved node references of those ways, summed. A
   missing node that a way visits twice counts twice, and one that two ways
-  share counts for each.
+  share counts for each. The same under both policies.
+- `ways_dropped_missing_nodes`: under `drop`, the number of those ways that
+  `shorten` would have written to at least one table (two or more nodes
+  remain, they form a geometry the table accepts, and it passes `--bbox`): the
+  features the policy cost, counted per way, not per table. Always `0` under
+  `shorten`. `ways_with_missing_nodes - ways_dropped_missing_nodes` is then the
+  number of affected ways that neither policy writes.
 
 Ways no table selected are never looked up and are not counted. Relations are
-not part of these totals: a relation with a missing member node or way is
-skipped whole, and the number of skipped relations is reported per reason as
-`WARN` diagnostics.
+not part of these totals and do not depend on the policy: under both, a
+relation is skipped whole when a member way with role `outer`, `inner` or no
+role is not in the input, or has a node that is not in the input, and the
+number of skipped relations is reported per reason (`missing way`, `missing
+node`, ...) as `WARN` diagnostics. Member ways with any other role are not
+part of the geometry and are not looked up.
 
 When the totals are non-zero, exactly one `WARN` diagnostic summarizing them is
 emitted at the end of `extracting_features`; its message contains the two
-totals and no path. (The first few affected ways are also reported one by one,
-with their IDs, as before.) Prefer the fields to parsing the message.
+totals (under `drop` also `ways_dropped_missing_nodes`) and no path. (The first
+few affected ways are also reported one by one, with their IDs, as before.)
+Prefer the fields to parsing the message.
 
-The totals do not depend on the node cache: sparse, compact, dense, memory, and a
-persisted cache (`--node-cache-file`) all report a node that is not in the
-input as missing, so the same input and filters give the same two numbers in
-every mode. A nodes-only run looks up no way nodes and reports `0` for both.
+The totals and the output do not depend on the node cache: sparse, compact,
+dense, memory, a persisted cache (`--node-cache-file`) and the needed-nodes
+strategy all report a node that is not in the input as missing, so the same
+input, filters and policy give the same numbers and the same output bytes in
+every mode, at any `--jobs`. A nodes-only run looks up no way nodes and reports
+`0` for the three counts.
 
-These fields were added within schema version 1; consumers ignore unknown
-fields, so a consumer that predates them is unaffected.
+`missing_node_refs` and `ways_with_missing_nodes`, and later `missing_nodes`
+and `ways_dropped_missing_nodes`, were added within schema version 1; consumers
+ignore unknown fields, so a consumer that predates them is unaffected. A run
+without `--missing-nodes` behaves and writes exactly as before the option
+existed.
 
 ### `failed`
 
