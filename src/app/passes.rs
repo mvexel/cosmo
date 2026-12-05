@@ -1,10 +1,9 @@
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::bounded;
-use osmpbf::{Blob, BlobDecode, BlobReader, BlobType, Element, PrimitiveBlock, RelMemberType};
+use osmpbf::{BlobDecode, BlobType, Element, PrimitiveBlock, RelMemberType};
 use rayon::iter::Either;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -20,19 +19,63 @@ use crate::sinks::FeatureRow;
 use crate::storage::{NodeStoreReader, NodeStoreWriter};
 use crate::utils::{CounterKind, ProgressCounter};
 
-use super::nodeblock::{par_node_blobs, NodeBlob, NodeBlobs};
+use super::nodeblock::{par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable};
 use super::reporting::log_sorted_header;
 use super::sections::{Kinds, SectionIndex};
 use super::sink_setup::SinkMap;
 
-type BlobIter = Box<dyn Iterator<Item = osmpbf::Result<Blob>> + Send>;
+/// Decides, from a block's string table alone, that a pass can leave the
+/// block unparsed: the prefilter rules it out and the pass would not have
+/// taken any metadata observation from it either.
+pub(crate) struct BlockSkipper<'a> {
+    config: &'a CompiledConfig,
+    metadata_availability: Option<&'a MetadataAvailability>,
+    scope: PrefilterScope,
+    /// Some table's filter uses metadata, so a block the prefilter rules out
+    /// may still have to be iterated by `observe_skipped_block`.
+    metadata_tables: bool,
+}
 
-/// Blobs a pass has to read: the given data blocks of an indexed (sorted)
-/// file, or every blob of the file when there is no index.
-fn open_blobs(path: &Path, section: Option<(&SectionIndex, Range<usize>)>) -> Result<BlobIter> {
-    match section {
-        Some((index, blocks)) => Ok(Box::new(index.blobs(blocks)?)),
-        None => Ok(Box::new(BlobReader::from_path(path)?)),
+impl<'a> BlockSkipper<'a> {
+    pub(crate) fn new(
+        config: &'a CompiledConfig,
+        metadata_availability: Option<&'a MetadataAvailability>,
+        scope: PrefilterScope,
+    ) -> Self {
+        Self {
+            config,
+            metadata_availability,
+            scope,
+            metadata_tables: config
+                .tables
+                .values()
+                .any(|table| table.filter_uses_metadata),
+        }
+    }
+
+    /// Decode `blob`, without parsing a block this pass has no use for.
+    ///
+    /// A block is only left unparsed when the pass, given the parsed block,
+    /// would have returned from its prefilter check without looking at any
+    /// element: `observe_skipped_block` does nothing when availability is
+    /// not tracked or already saturated, or when no table's filter uses
+    /// metadata. In every other case the block is parsed and the pass makes
+    /// the decision (and the observations) itself.
+    pub(crate) fn decode(&self, blob: NodeBlob) -> osmpbf::Result<DecodedBlob> {
+        let prefilter = &self.config.block_prefilter;
+        let observes = self.metadata_tables
+            && self
+                .metadata_availability
+                .is_some_and(|availability| !availability.is_saturated());
+        if observes || !prefilter.can_rule_out(self.scope) {
+            return blob.decode(None);
+        }
+        let rules_out = |strings: StringTable<'_>| prefilter.rules_out_entries(strings, self.scope);
+        let decoded = blob.decode(Some(&rules_out))?;
+        if matches!(decoded, DecodedBlob::Skipped) && self.scope == PrefilterScope::Extraction {
+            prefilter.record_extraction_skip();
+        }
+        Ok(decoded)
     }
 }
 
@@ -254,7 +297,8 @@ pub(crate) fn pass0_scan_relations(
     config: &CompiledConfig,
     metadata_availability: Option<&MetadataAvailability>,
 ) -> Result<HashSet<i64>> {
-    let reader = open_blobs(path, sections.map(|index| (index, index.relations())))?;
+    let reader = NodeBlobs::open(path, sections.map(|index| (index, index.relations())))?;
+    let blocks = BlockSkipper::new(config, metadata_availability, PrefilterScope::RelationScan);
     let way_ids: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
     let progress = Arc::new(ProgressCounter::new(
         "Pass 0: scanning relations",
@@ -268,9 +312,8 @@ pub(crate) fn pass0_scan_relations(
     reader
         .par_bridge()
         .try_for_each(move |blob_result| -> Result<()> {
-            let blob = blob_result?;
-            match blob.decode() {
-                Ok(BlobDecode::OsmData(block)) => {
+            match blocks.decode(blob_result?) {
+                Ok(DecodedBlob::Block(block)) => {
                     // No relation-enabled table can select anything here.
                     if config
                         .block_prefilter
@@ -726,6 +769,7 @@ pub(crate) fn extraction_kinds(config: &CompiledConfig) -> Kinds {
 pub(crate) fn run_pass<P>(
     input: ExtractionInput<'_>,
     kinds: Kinds,
+    blocks: BlockSkipper<'_>,
     processor: Arc<P>,
     sinks: SinkMap,
     label: &'static str,
@@ -776,21 +820,25 @@ where
     });
 
     let processor = processor.clone();
-    let process_blob = |blob: Blob| -> Result<()> {
-        let block = match blob.decode() {
-            Ok(BlobDecode::OsmHeader(_)) => return Ok(()),
-            Ok(BlobDecode::OsmData(block)) => block,
-            Ok(BlobDecode::Unknown(unknown)) => {
+    let process_blob = |blob: NodeBlob| -> Result<()> {
+        let block = match blocks.decode(blob)? {
+            DecodedBlob::Header => return Ok(()),
+            DecodedBlob::Block(block) => Some(block),
+            // What the processor would have returned for it: no rows.
+            DecodedBlob::Skipped => None,
+            DecodedBlob::Unknown(unknown) => {
                 tracing::info!("Unknown blob: {}", unknown);
                 return Ok(());
             }
-            Err(error) => return Err(error.into()),
         };
 
         progress.inc(1);
         #[cfg(debug_assertions)]
         crate::events::debug_panic_trigger();
 
+        let Some(block) = block else {
+            return Ok(());
+        };
         let batch = processor.process_block(block)?;
         if !batch.is_empty() {
             tx.send(batch)
@@ -801,11 +849,11 @@ where
     };
     let decode_result = match &selected {
         // Workers read their own blobs.
-        Some((index, ranges)) => index
-            .par_blobs(ranges)
-            .try_for_each(|entry| process_blob(entry?.1)),
+        Some((index, ranges)) => {
+            par_node_blobs(index, ranges).try_for_each(|entry| process_blob(entry?.1))
+        }
         // One reader feeds the workers.
-        None => BlobReader::from_path(input.path)
+        None => NodeBlobs::from_path(input.path)
             .map_err(anyhow::Error::from)
             .and_then(|reader| {
                 reader
@@ -879,6 +927,11 @@ pub(crate) fn pass2_process(
     let counts = run_pass(
         input,
         kinds,
+        BlockSkipper::new(
+            &processor.config,
+            processor.metadata_availability.as_deref(),
+            PrefilterScope::Extraction,
+        ),
         Arc::clone(&processor),
         sinks,
         "Pass 2/2: blocks",
@@ -923,6 +976,11 @@ pub(crate) fn pass_nodes_only(
         runtime,
         metadata_availability,
     });
+    let blocks = BlockSkipper::new(
+        &config,
+        processor.metadata_availability.as_deref(),
+        PrefilterScope::Extraction,
+    );
     // On a sorted input only the node section is read. Otherwise no earlier
     // pass has read the input, so the block total is unknown.
     let sections = SectionIndex::try_build(path);
@@ -931,7 +989,14 @@ pub(crate) fn pass_nodes_only(
         sections: sections.as_ref(),
         data_blocks: None,
     };
-    let counts = run_pass(input, kinds, processor, sinks, "Single pass: blocks")?;
+    let counts = run_pass(
+        input,
+        kinds,
+        blocks,
+        Arc::clone(&processor),
+        sinks,
+        "Single pass: blocks",
+    )?;
     config.block_prefilter.log_extraction_stats();
     Ok(counts)
 }
@@ -940,6 +1005,8 @@ pub(crate) fn pass_nodes_only(
 mod tests {
     use super::*;
     use crate::config::FiltersConfig;
+    use osmpbf::BlobReader;
+    use std::ops::Range;
 
     fn scan(filter: &str, enabled: bool) -> HashSet<i64> {
         let yaml = format!(

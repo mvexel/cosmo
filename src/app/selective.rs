@@ -30,7 +30,6 @@
 
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{bounded, Sender};
-use osmpbf::{Blob, BlobDecode, PrimitiveBlock};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -51,8 +50,8 @@ use crate::storage::SubsetNodeStore;
 use crate::utils::{CounterKind, ProgressCounter};
 
 use super::cli::{ConvertArgs, SelectiveMode};
-use super::nodeblock::{par_node_blobs, NodeBlob};
-use super::passes::needs_way_store;
+use super::nodeblock::{par_node_blobs, DecodedBlob, NodeBlob};
+use super::passes::{needs_way_store, BlockSkipper};
 use super::sections::SectionIndex;
 use super::sink_setup::SinkMap;
 
@@ -291,15 +290,24 @@ fn scan_ways(
     let exceeded = AtomicBool::new(false);
     let untagged_may_match = untagged_ways_may_match(config);
 
+    // A block the prefilter rules out is not even parsed, provided this
+    // scan would do nothing more with it: no member ways to search for by
+    // ID, and no metadata observation to take (which `BlockSkipper` checks).
+    let unparsed_skips = (any_way_table && member_ways.is_empty())
+        .then(|| BlockSkipper::new(config, metadata_availability, PrefilterScope::WayScan));
+
     if any_way_table || !member_ways.is_empty() {
-        index
-            .par_blobs(std::slice::from_ref(&index.ways()))
-            .try_for_each(|entry| -> Result<()> {
+        par_node_blobs(index, std::slice::from_ref(&index.ways())).try_for_each(
+            |entry| -> Result<()> {
                 let (block_index, blob) = entry?;
                 if exceeded.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                let Some(block) = decode_data(&blob)? else {
+                let decoded = match &unparsed_skips {
+                    Some(skipper) => skipper.decode(blob)?,
+                    None => blob.decode(None)?,
+                };
+                let DecodedBlob::Block(block) = decoded else {
                     return Ok(());
                 };
                 // The string table can show that no table selects a way of
@@ -379,7 +387,8 @@ fn scan_ways(
                     exceeded.store(true, Ordering::Relaxed);
                 }
                 Ok(())
-            })?;
+            },
+        )?;
     }
 
     if exceeded.load(Ordering::Relaxed) {
@@ -438,7 +447,7 @@ fn read_nodes(
             if !decoded_raw {
                 // Whatever the raw decoder produced before giving up is void.
                 nodes = BlockNodes::new(coords.ids());
-                let Some(block) = decode_data(&blob.into_osmpbf()?)? else {
+                let DecodedBlob::Block(block) = blob.decode(None)? else {
                     return Ok(runs);
                 };
                 for group in block.groups() {
@@ -518,19 +527,27 @@ fn extract(
         Some(blocks.len() as u64),
         100,
     );
-    index
-        .par_blobs(&contiguous_runs(blocks))
-        .try_for_each(|entry| -> Result<()> {
-            let (_, blob) = entry?;
-            let block = match blob.decode()? {
-                BlobDecode::OsmData(block) => block,
-                _ => return Err(anyhow!("Needed-nodes extraction: expected an OSMData blob")),
-            };
-            progress.inc(1);
-            #[cfg(debug_assertions)]
-            crate::events::debug_panic_trigger();
-            send(tx, processor.process_block(block)?)
-        })?;
+    let skipper = BlockSkipper::new(
+        &processor.config,
+        processor.metadata_availability.as_deref(),
+        PrefilterScope::Extraction,
+    );
+    par_node_blobs(index, &contiguous_runs(blocks)).try_for_each(|entry| -> Result<()> {
+        let (_, blob) = entry?;
+        let block = match skipper.decode(blob)? {
+            DecodedBlob::Block(block) => Some(block),
+            // What the processor would have returned for it: no rows.
+            DecodedBlob::Skipped => None,
+            _ => return Err(anyhow!("Needed-nodes extraction: expected an OSMData blob")),
+        };
+        progress.inc(1);
+        #[cfg(debug_assertions)]
+        crate::events::debug_panic_trigger();
+        match block {
+            Some(block) => send(tx, processor.process_block(block)?),
+            None => Ok(()),
+        }
+    })?;
     progress.finish();
     Ok(())
 }
@@ -544,13 +561,6 @@ fn contiguous_runs(blocks: &BTreeSet<usize>) -> Vec<Range<usize>> {
         }
     }
     runs
-}
-
-fn decode_data(blob: &Blob) -> Result<Option<PrimitiveBlock>> {
-    match blob.decode()? {
-        BlobDecode::OsmData(block) => Ok(Some(block)),
-        _ => Ok(None),
-    }
 }
 
 fn send(tx: &Sender<Vec<(String, FeatureRow)>>, rows: Vec<(String, FeatureRow)>) -> Result<()> {

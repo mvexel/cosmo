@@ -16,10 +16,15 @@
 //! The caller then takes the `osmpbf` path, so odd inputs behave and fail the
 //! way they always did. The one thing the fast path cannot notice is damage
 //! inside a field it skips (string table, node tags, node metadata).
+//!
+//! The passes that need whole elements (relation scan, extraction) read the
+//! same raw blobs and call [`NodeBlob::decode`]: the block is inflated here,
+//! its string table can be shown to the caller before anything is parsed,
+//! and the parsing itself is still `osmpbf`'s.
 
 use anyhow::{Context, Result};
 use flate2::{Decompress, FlushDecompress, Status};
-use osmpbf::{Blob, BlobReader};
+use osmpbf::{Blob, BlobDecode, BlobReader, PrimitiveBlock};
 use rayon::iter::Either;
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -59,7 +64,51 @@ pub(crate) enum NodeBlob {
     Osmpbf(Blob),
 }
 
+/// What [`NodeBlob::decode`] found in a blob.
+pub(crate) enum DecodedBlob {
+    Block(PrimitiveBlock),
+    /// A data block the caller's `skip` ruled out; it was not parsed.
+    Skipped,
+    Header,
+    /// A blob of a type `osmpbf` does not know, with that type's name.
+    Unknown(String),
+}
+
 impl NodeBlob {
+    /// Decode the blob for a pass that needs whole elements: what
+    /// `osmpbf`'s `Blob::decode` gives, with the block inflated through
+    /// [`inflate_zlib`] and parsed from memory.
+    ///
+    /// `skip` is asked first, with the string table of a data block, whether
+    /// the block is needed at all; on `true` nothing else of the block is
+    /// parsed and the result is [`DecodedBlob::Skipped`]. It is not asked
+    /// about a block this module leaves to `osmpbf`. Pass `None` when no
+    /// block can be skipped.
+    ///
+    /// Any block the fast path cannot inflate or `osmpbf` cannot parse from
+    /// memory is decoded by `osmpbf` from the original blob, so a damaged
+    /// block is reported exactly as before. The exception is a block that is
+    /// skipped: damage outside its string table goes unnoticed.
+    pub(crate) fn decode(
+        self,
+        skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
+    ) -> osmpbf::Result<DecodedBlob> {
+        if let NodeBlob::Raw(raw) = &self {
+            match raw.decode_block(skip) {
+                BlockDecode::Block(block) => return Ok(DecodedBlob::Block(block)),
+                BlockDecode::Skipped => return Ok(DecodedBlob::Skipped),
+                BlockDecode::Declined => {}
+            }
+        }
+        let blob = self.into_osmpbf()?;
+        let decoded = match blob.decode()? {
+            BlobDecode::OsmData(block) => DecodedBlob::Block(block),
+            BlobDecode::OsmHeader(_) => DecodedBlob::Header,
+            BlobDecode::Unknown(name) => DecodedBlob::Unknown(name.to_string()),
+        };
+        Ok(decoded)
+    }
+
     /// The blob as `osmpbf` would have read it.
     pub(crate) fn into_osmpbf(self) -> osmpbf::Result<Blob> {
         match self {
@@ -141,13 +190,117 @@ impl RawBlob {
                 // failed borrow must not panic: fall back instead.
                 let mut scratch = cell.try_borrow_mut().ok()?;
                 let len = inflate_zlib(data, raw_size, &mut scratch)?;
-                f(scratch.buffer.get(..len)?)
+                f(scratch.block(len)?)
             }),
+        }
+    }
+
+    /// The fast path of [`NodeBlob::decode`].
+    ///
+    /// [`BlockDecode::Declined`] means the block has to be decoded by
+    /// `osmpbf` itself: that covers blobs that are not zlib-compressed and
+    /// every kind of failure.
+    fn decode_block(&self, skip: Option<&dyn Fn(StringTable<'_>) -> bool>) -> BlockDecode {
+        if !self.is_data {
+            return BlockDecode::Declined;
+        }
+        let ruled_out = |block: &[u8]| match (skip, StringTable::of_block(block)) {
+            (Some(skip), Some(strings)) => skip(strings),
+            _ => false,
+        };
+        match blob_payload(&self.frame[self.body_start..]) {
+            // Stored uncompressed: `osmpbf` parses these bytes directly.
+            Some(Payload::Raw(bytes)) if ruled_out(bytes) => BlockDecode::Skipped,
+            Some(Payload::Zlib { data, raw_size }) => INFLATE.with(|cell| {
+                let Ok(mut scratch) = cell.try_borrow_mut() else {
+                    return BlockDecode::Declined;
+                };
+                let Some(len) = inflate_zlib(data, raw_size, &mut scratch) else {
+                    return BlockDecode::Declined;
+                };
+                if scratch.block(len).is_some_and(ruled_out) {
+                    return BlockDecode::Skipped;
+                }
+                match scratch.parse_block(len) {
+                    Some(block) => BlockDecode::Block(block),
+                    None => BlockDecode::Declined,
+                }
+            }),
+            _ => BlockDecode::Declined,
         }
     }
 }
 
-/// Inflate state and output buffer, reused across blocks.
+/// Outcome of [`RawBlob::decode_block`].
+enum BlockDecode {
+    /// The caller's `skip` ruled the block out from its string table.
+    Skipped,
+    Block(PrimitiveBlock),
+    /// Not handled here: decode the blob with `osmpbf`.
+    Declined,
+}
+
+/// The entries of a serialized `PrimitiveBlock`'s string table, in order.
+///
+/// Only built for a string table this module fully understands, so the
+/// entries are exactly what `PrimitiveBlock::raw_stringtable` returns for
+/// the parsed block.
+pub(crate) struct StringTable<'a> {
+    entries: Wire<'a>,
+}
+
+impl<'a> StringTable<'a> {
+    /// `None` when the block or its string table is not plainly encoded
+    /// (malformed, repeated or missing table, unexpected fields).
+    fn of_block(block: &'a [u8]) -> Option<Self> {
+        let mut cursor = Wire::new(block);
+        let mut table = None;
+        while !cursor.is_empty() {
+            let tag = cursor.varint()?;
+            if tag == 0x0A {
+                if table.is_some() {
+                    // A second occurrence would be merged into the first.
+                    return None;
+                }
+                table = Some(cursor.bytes()?);
+            } else {
+                cursor.skip(tag, &[1])?;
+            }
+        }
+        let table = table?;
+        // Check the whole table once so iteration cannot stop half way.
+        let mut entries = Wire::new(table);
+        while !entries.is_empty() {
+            if entries.varint()? != 0x0A {
+                return None;
+            }
+            entries.bytes()?;
+        }
+        Some(Self {
+            entries: Wire::new(table),
+        })
+    }
+}
+
+impl<'a> Iterator for StringTable<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.entries.varint()?;
+        self.entries.bytes()
+    }
+}
+
+/// Room kept in front of an inflated block for the frame that hands it to
+/// `osmpbf` (see [`InflateScratch::parse_block`]): 4 length bytes, a
+/// `BlobHeader` of at most 15 bytes and at most 6 bytes of `Blob` framing.
+const FRAME_HEADROOM: usize = 32;
+
+/// Inflate state and output buffer, reused across blocks. The inflated
+/// block starts `FRAME_HEADROOM` bytes into the buffer.
 pub(crate) struct InflateScratch {
     one_shot: libdeflater::Decompressor,
     streaming: Decompress,
@@ -162,6 +315,62 @@ impl InflateScratch {
             buffer: Vec::new(),
         }
     }
+
+    /// The block [`inflate_zlib`] left in this scratch, given its length.
+    pub(crate) fn block(&self, len: usize) -> Option<&[u8]> {
+        self.buffer
+            .get(FRAME_HEADROOM..FRAME_HEADROOM.checked_add(len)?)
+    }
+
+    /// Parse the inflated block of `len` bytes with `osmpbf`.
+    ///
+    /// `osmpbf` builds a `PrimitiveBlock` only from a blob it has read
+    /// itself, so the block is presented to it as an uncompressed blob: the
+    /// frame of one (length, `BlobHeader`, `Blob` with a `raw` field) is
+    /// written into the headroom in front of the block, and `osmpbf` reads
+    /// and parses that. `None` on any error.
+    pub(crate) fn parse_block(&mut self, len: usize) -> Option<PrimitiveBlock> {
+        let end = FRAME_HEADROOM.checked_add(len)?;
+        if end > self.buffer.len() || len >= MAX_BLOB_MESSAGE_SIZE {
+            return None;
+        }
+        let mut prefix = [0u8; FRAME_HEADROOM];
+        let mut at = 4;
+        // BlobHeader: type = "OSMData", datasize = size of the Blob message.
+        let mut blob_framing = [0u8; 8];
+        blob_framing[0] = 0x0A;
+        let blob_framing_len = 1 + put_varint(&mut blob_framing[1..], len as u64);
+        prefix[at] = 0x0A;
+        prefix[at + 1] = 7;
+        prefix[at + 2..at + 9].copy_from_slice(b"OSMData");
+        prefix[at + 9] = 0x18;
+        at += 10;
+        at += put_varint(&mut prefix[at..], (blob_framing_len + len) as u64);
+        let header_len = u32::try_from(at - 4).ok()?;
+        prefix[..4].copy_from_slice(&header_len.to_be_bytes());
+        // Blob: raw = the block.
+        prefix[at..at + blob_framing_len].copy_from_slice(&blob_framing[..blob_framing_len]);
+        at += blob_framing_len;
+
+        let start = FRAME_HEADROOM - at;
+        self.buffer[start..FRAME_HEADROOM].copy_from_slice(&prefix[..at]);
+        let frame = &self.buffer[start..end];
+        let blob = BlobReader::new(Cursor::new(frame)).next()?.ok()?;
+        blob.to_primitiveblock().ok()
+    }
+}
+
+/// Write `value` as a varint at the start of `out`; returns its length.
+/// `out` must hold the encoding (at most 10 bytes).
+fn put_varint(out: &mut [u8], mut value: u64) -> usize {
+    let mut len = 0;
+    while value >= 0x80 {
+        out[len] = (value as u8) | 0x80;
+        value >>= 7;
+        len += 1;
+    }
+    out[len] = value as u8;
+    len + 1
 }
 
 thread_local! {
@@ -169,9 +378,9 @@ thread_local! {
     static INFLATE: RefCell<InflateScratch> = RefCell::new(InflateScratch::new());
 }
 
-/// Inflate a zlib stream into `scratch.buffer` and return how many bytes of
-/// it are the result. `None` on any error and on output at or beyond
-/// `osmpbf`'s message size limit.
+/// Inflate a zlib stream into `scratch` and return the length of the result,
+/// which [`InflateScratch::block`] then gives access to. `None` on any error
+/// and on output at or beyond `osmpbf`'s message size limit.
 ///
 /// This is the one place that chooses the inflate backend. A blob that
 /// states its uncompressed size (they all do in practice) is inflated in one
@@ -188,23 +397,25 @@ pub(crate) fn inflate_zlib(
         .and_then(|size| usize::try_from(size).ok())
         .filter(|size| (1..MAX_BLOB_MESSAGE_SIZE).contains(size));
     if let Some(size) = size {
-        if scratch.buffer.len() < size {
-            scratch.buffer.resize(size, 0);
+        let end = FRAME_HEADROOM + size;
+        if scratch.buffer.len() < end {
+            scratch.buffer.resize(end, 0);
         }
         if let Ok(len) = scratch
             .one_shot
-            .zlib_decompress(data, &mut scratch.buffer[..size])
+            .zlib_decompress(data, &mut scratch.buffer[FRAME_HEADROOM..end])
         {
             return Some(len);
         }
     }
     inflate_streaming(data, size, &mut scratch.streaming, &mut scratch.buffer)?;
-    Some(scratch.buffer.len())
+    Some(scratch.buffer.len() - FRAME_HEADROOM)
 }
 
-/// Inflate a zlib stream of unknown size into `out` with flate2. `None` on
-/// any error, on a stream that does not end, and on output at or beyond
-/// `osmpbf`'s message size limit.
+/// Inflate a zlib stream of unknown size with flate2, appending to the
+/// first `FRAME_HEADROOM` bytes of `out`. `None` on any error, on a stream
+/// that does not end, and on output at or beyond `osmpbf`'s message size
+/// limit.
 fn inflate_streaming(
     data: &[u8],
     size_hint: Option<usize>,
@@ -212,7 +423,7 @@ fn inflate_streaming(
     out: &mut Vec<u8>,
 ) -> Option<()> {
     inflater.reset(true);
-    out.clear();
+    out.resize(FRAME_HEADROOM, 0);
     let hint = size_hint.unwrap_or(0);
     // A little slack lets the stream trailer be consumed in the same call.
     out.reserve(hint.max(64 * 1024) + 64);
@@ -226,7 +437,7 @@ fn inflate_streaming(
         {
             Status::StreamEnd => break,
             Status::Ok | Status::BufError => {
-                if out.len() >= MAX_BLOB_MESSAGE_SIZE {
+                if out.len() - FRAME_HEADROOM >= MAX_BLOB_MESSAGE_SIZE {
                     return None;
                 }
                 if out.len() == out.capacity() {
@@ -240,7 +451,7 @@ fn inflate_streaming(
             }
         }
     }
-    if out.len() >= MAX_BLOB_MESSAGE_SIZE {
+    if out.len() - FRAME_HEADROOM >= MAX_BLOB_MESSAGE_SIZE {
         return None;
     }
     Some(())

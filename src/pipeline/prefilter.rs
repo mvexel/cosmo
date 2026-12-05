@@ -258,11 +258,34 @@ impl BlockPrefilter {
     }
 
     fn rules_out_strings(&self, string_table: &[Vec<u8>], scope: PrefilterScope) -> bool {
-        let requirement = match scope {
+        self.rules_out_entries(string_table.iter().map(Vec::as_slice), scope)
+    }
+
+    fn requirement(&self, scope: PrefilterScope) -> &Requirement<usize> {
+        match scope {
             PrefilterScope::Extraction => &self.extraction,
             PrefilterScope::RelationScan => &self.relation_scan,
             PrefilterScope::WayScan => &self.way_scan,
-        };
+        }
+    }
+
+    /// False when no string table can rule out a block in this scope, so a
+    /// caller holding a block in another form need not extract its strings.
+    pub fn can_rule_out(&self, scope: PrefilterScope) -> bool {
+        *self.requirement(scope) != Requirement::Unknown
+    }
+
+    /// The decision of [`Self::rules_out`] from the entries of a block's
+    /// string table, for a caller that has not parsed the block. Counts
+    /// nothing: a caller that skips the block on a `true` reports it with
+    /// [`Self::record_extraction_skip`], and one that goes on to parse it
+    /// lets [`Self::rules_out`] do the counting.
+    pub fn rules_out_entries<'a>(
+        &self,
+        string_table: impl IntoIterator<Item = &'a [u8]>,
+        scope: PrefilterScope,
+    ) -> bool {
+        let requirement = self.requirement(scope);
         match requirement {
             Requirement::Unknown => false,
             Requirement::Never => true,
@@ -273,8 +296,17 @@ impl BlockPrefilter {
         }
     }
 
+    /// Count an extraction block skipped on [`Self::rules_out_entries`], as
+    /// [`Self::rules_out`] would have counted it.
+    pub fn record_extraction_skip(&self) {
+        self.extraction_blocks_tested
+            .fetch_add(1, Ordering::Relaxed);
+        self.extraction_blocks_skipped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// For each required string, whether the string table contains it.
-    fn present_strings(&self, string_table: &[Vec<u8>]) -> Vec<bool> {
+    fn present_strings<'a>(&self, string_table: impl IntoIterator<Item = &'a [u8]>) -> Vec<bool> {
         let mut present = vec![false; self.strings.len()];
         let mut missing = present.len();
         for entry in string_table {
@@ -283,12 +315,12 @@ impl BlockPrefilter {
             }
             if self.strings.len() <= LINEAR_SCAN_MAX {
                 for (position, required) in self.strings.iter().enumerate() {
-                    if !present[position] && entry == required {
+                    if !present[position] && entry == required.as_slice() {
                         present[position] = true;
                         missing -= 1;
                     }
                 }
-            } else if let Some(&position) = self.index.get(entry.as_slice()) {
+            } else if let Some(&position) = self.index.get(entry) {
                 if !present[position] {
                     present[position] = true;
                     missing -= 1;

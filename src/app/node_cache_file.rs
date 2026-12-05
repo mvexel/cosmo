@@ -3,7 +3,7 @@
 //! live in `crate::storage::persisted`.
 
 use anyhow::{anyhow, Context, Result};
-use osmpbf::{Blob, BlobDecode, BlobReader};
+use osmpbf::BlobDecode;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -21,13 +21,11 @@ use crate::storage::NodeStoreReader;
 use crate::utils::{CounterKind, ProgressCounter};
 
 use super::cli::ConvertArgs;
-use super::nodeblock::{NodeBlob, NodeBlobs};
+use super::nodeblock::{DecodedBlob, NodeBlob, NodeBlobs};
 use super::passes::{needs_way_store, pass0_scan_relations, pass2_process, ExtractionInput};
 use super::reporting::log_sorted_header;
 use super::sections::SectionIndex;
 use super::sink_setup::SinkMap;
-
-type BlobIter = Box<dyn Iterator<Item = osmpbf::Result<Blob>> + Send>;
 
 fn require_input(input: &Path) -> Result<()> {
     if !input.exists() {
@@ -306,20 +304,17 @@ fn collect_relation_ways(
     sections: Option<&SectionIndex>,
     way_ids: &HashSet<i64>,
 ) -> Result<(WayStore, u64)> {
-    let (blobs, total): (BlobIter, Option<u64>) = match sections {
+    let (blobs, total) = match sections {
         Some(index) => {
             let ways = index.ways();
             let total = ways.len() as u64;
             (
-                Box::new(
-                    index
-                        .blobs(ways)
-                        .context("Relation ways: failed to open the way section")?,
-                ),
+                NodeBlobs::from_section(index, ways)
+                    .context("Relation ways: failed to open the way section")?,
                 Some(total),
             )
         }
-        None => (Box::new(BlobReader::from_path(path)?), None),
+        None => (NodeBlobs::from_path(path)?, None),
     };
     let progress = ProgressCounter::new(
         "Pass 0: relation member ways, blocks",
@@ -332,7 +327,7 @@ fn collect_relation_ways(
     let found = blobs
         .par_bridge()
         .try_fold(Vec::new, |mut found, blob| -> Result<_> {
-            if let BlobDecode::OsmData(block) = blob?.decode()? {
+            if let DecodedBlob::Block(block) = blob?.decode(None)? {
                 blocks_read.fetch_add(1, Ordering::Relaxed);
                 progress.inc(1);
                 for group in block.groups() {

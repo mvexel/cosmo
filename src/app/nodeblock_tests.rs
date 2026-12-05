@@ -752,3 +752,271 @@ fn section_reader_yields_exactly_the_requested_blocks() {
     }
     assert!(NodeBlobs::from_section(&index, 0..blocks.len() + 1).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Whole-block decoding for the passes that need elements
+
+/// Everything a pass can read from a parsed block.
+fn block_outline(block: &PrimitiveBlock) -> Vec<String> {
+    let mut lines = vec![format!("strings {:?}", block.raw_stringtable())];
+    for element in block.elements() {
+        lines.push(match element {
+            Element::Node(node) => format!(
+                "node {} {:x} {:x} {:?} v{:?} t{:?} u{:?}",
+                node.id(),
+                node.lat().to_bits(),
+                node.lon().to_bits(),
+                node.tags().collect::<Vec<_>>(),
+                node.info().version(),
+                node.info().milli_timestamp(),
+                node.info().uid(),
+            ),
+            Element::DenseNode(node) => format!(
+                "dense {} {:x} {:x} {:?} {:?}",
+                node.id(),
+                node.lat().to_bits(),
+                node.lon().to_bits(),
+                node.tags().collect::<Vec<_>>(),
+                node.info().map(|info| (
+                    info.version(),
+                    info.milli_timestamp(),
+                    info.uid(),
+                    info.user().map(str::to_string).ok()
+                )),
+            ),
+            Element::Way(way) => format!(
+                "way {} {:?} {:?} v{:?} t{:?}",
+                way.id(),
+                way.tags().collect::<Vec<_>>(),
+                way.refs().collect::<Vec<_>>(),
+                way.info().version(),
+                way.info().milli_timestamp(),
+            ),
+            Element::Relation(relation) => format!(
+                "relation {} {:?} {:?} v{:?}",
+                relation.id(),
+                relation.tags().collect::<Vec<_>>(),
+                relation
+                    .members()
+                    .map(|member| (member.member_id, member.role().map(str::to_string).ok()))
+                    .collect::<Vec<_>>(),
+                relation.info().version(),
+            ),
+        });
+    }
+    lines
+}
+
+fn outline_of(decoded: osmpbf::Result<DecodedBlob>) -> Result<Vec<String>, String> {
+    match decoded {
+        Ok(DecodedBlob::Block(block)) => Ok(block_outline(&block)),
+        Ok(DecodedBlob::Skipped) => Ok(vec!["skipped".to_string()]),
+        Ok(DecodedBlob::Header) => Ok(vec!["header".to_string()]),
+        Ok(DecodedBlob::Unknown(name)) => Ok(vec![format!("unknown {name}")]),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// What `osmpbf` alone makes of every blob of a file.
+fn osmpbf_outlines(path: &Path) -> Vec<Result<Vec<String>, String>> {
+    BlobReader::from_path(path)
+        .unwrap()
+        .map(|blob| match blob.unwrap().decode() {
+            Ok(BlobDecode::OsmData(block)) => Ok(block_outline(&block)),
+            Ok(BlobDecode::OsmHeader(_)) => Ok(vec!["header".to_string()]),
+            Ok(BlobDecode::Unknown(name)) => Ok(vec![format!("unknown {name}")]),
+            Err(error) => Err(error.to_string()),
+        })
+        .collect()
+}
+
+fn decoded_outlines(path: &Path) -> Vec<Result<Vec<String>, String>> {
+    NodeBlobs::from_path(path)
+        .unwrap()
+        .map(|blob| outline_of(blob.unwrap().decode(None)))
+        .collect()
+}
+
+#[test]
+fn whole_block_decoding_matches_osmpbf_on_the_fixture() {
+    let expected = osmpbf_outlines(&fixture());
+    let actual = decoded_outlines(&fixture());
+    assert_eq!(actual.len(), expected.len());
+    assert!(actual == expected);
+    // Nodes, ways and relations were all compared.
+    let lines: Vec<&String> = expected.iter().flatten().flatten().collect();
+    for kind in ["dense ", "way ", "relation "] {
+        assert!(lines.iter().any(|line| line.starts_with(kind)), "{kind}");
+    }
+}
+
+/// A block whose string table holds `strings` and whose only group has one
+/// way, padded with `padding` bytes of an unknown field.
+fn block_with_strings(strings: &[&[u8]], padding: usize) -> Vec<u8> {
+    let mut table = Vec::new();
+    for string in strings {
+        field_bytes(&mut table, 1, string);
+    }
+    let mut group = Vec::new();
+    field_bytes(&mut group, 3, &way(7, &[1, 2, 3]));
+    let mut block = Vec::new();
+    field_bytes(&mut block, 1, &table);
+    field_bytes(&mut block, 2, &group);
+    if padding > 0 {
+        field_bytes(&mut block, 99, &vec![0x55; padding]);
+    }
+    block
+}
+
+#[test]
+fn whole_block_decoding_matches_osmpbf_for_every_packing_and_size() {
+    // Sizes around the points where the frame handed to osmpbf changes
+    // length (one, two and three byte varints).
+    for padding in [0, 60, 100, 127, 128, 200, 16_300, 16_384, 70_000, 2_200_000] {
+        let block = block_with_strings(&[b"", b"highway", b"primary"], padding);
+        for packing in PACKINGS {
+            let file = pbf(&[block.clone(), block.clone()], packing);
+            let expected = osmpbf_outlines(file.path());
+            assert_eq!(expected.len(), 3);
+            assert!(expected.iter().all(Result::is_ok));
+            assert!(
+                decoded_outlines(file.path()) == expected,
+                "padding {padding}"
+            );
+        }
+    }
+}
+
+#[test]
+fn skip_sees_exactly_the_string_table() {
+    let strings: [&[u8]; 5] = [b"", b"amenity", b"fire_station", b"\xff\x00binary", b""];
+    let block = block_with_strings(&strings, 10);
+    for packing in PACKINGS {
+        let file = pbf(&[block.clone()], packing);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let decline = |table: StringTable<'_>| {
+            seen.borrow_mut()
+                .push(table.map(<[u8]>::to_vec).collect::<Vec<_>>());
+            false
+        };
+        let outlines: Vec<_> = NodeBlobs::from_path(file.path())
+            .unwrap()
+            .map(|blob| outline_of(blob.unwrap().decode(Some(&decline))))
+            .collect();
+        // Not skipped: decoded like osmpbf does, and asked once, for the
+        // data block only.
+        assert!(outlines == osmpbf_outlines(file.path()));
+        let expected: Vec<Vec<u8>> = strings.iter().map(|s| s.to_vec()).collect();
+        assert_eq!(*seen.borrow(), vec![expected]);
+
+        let accept = |_: StringTable<'_>| true;
+        let outlines: Vec<_> = NodeBlobs::from_path(file.path())
+            .unwrap()
+            .map(|blob| outline_of(blob.unwrap().decode(Some(&accept))))
+            .collect();
+        assert_eq!(
+            outlines,
+            vec![
+                Ok(vec!["header".to_string()]),
+                Ok(vec!["skipped".to_string()])
+            ]
+        );
+    }
+}
+
+#[test]
+fn skip_is_not_asked_about_string_tables_it_could_misread() {
+    let table = |strings: &[&[u8]]| {
+        let mut table = Vec::new();
+        for string in strings {
+            field_bytes(&mut table, 1, string);
+        }
+        table
+    };
+    let mut group = Vec::new();
+    field_bytes(&mut group, 3, &way(7, &[1, 2, 3]));
+
+    // Two string table fields: protobuf merges them.
+    let mut repeated = Vec::new();
+    field_bytes(&mut repeated, 1, &table(&[b"", b"a"]));
+    field_bytes(&mut repeated, 2, &group);
+    field_bytes(&mut repeated, 1, &table(&[b"b"]));
+    // An unknown field inside the string table.
+    let mut odd_table = table(&[b"", b"a"]);
+    field_varint(&mut odd_table, 2, 5);
+    let mut unknown_inside = Vec::new();
+    field_bytes(&mut unknown_inside, 1, &odd_table);
+    field_bytes(&mut unknown_inside, 2, &group);
+    // No string table at all (osmpbf rejects the block: it is required).
+    let mut missing = Vec::new();
+    field_bytes(&mut missing, 2, &group);
+    // A string table cut short.
+    let mut cut = Vec::new();
+    field_bytes(&mut cut, 1, &[0x0A, 0x05, b'a']);
+    field_bytes(&mut cut, 2, &group);
+
+    for (label, block) in [
+        ("repeated", repeated),
+        ("unknown field", unknown_inside),
+        ("missing", missing),
+        ("cut short", cut),
+    ] {
+        for packing in PACKINGS {
+            let file = pbf(&[block.clone()], packing);
+            let asked = std::cell::Cell::new(0);
+            let skip = |_: StringTable<'_>| {
+                asked.set(asked.get() + 1);
+                true
+            };
+            let outlines: Vec<_> = NodeBlobs::from_path(file.path())
+                .unwrap()
+                .map(|blob| outline_of(blob.unwrap().decode(Some(&skip))))
+                .collect();
+            assert_eq!(asked.get(), 0, "{label}");
+            // Decoded, or failed, exactly as osmpbf does.
+            assert!(outlines == osmpbf_outlines(file.path()), "{label}");
+        }
+    }
+}
+
+#[test]
+fn damaged_blocks_fail_like_osmpbf() {
+    let good = block_with_strings(&[b"", b"a"], 0);
+    // Valid zlib around bytes that are not a PrimitiveBlock: an invalid wire
+    // type, and a field running past the end of the data.
+    let mut not_a_block = Vec::new();
+    field_varint(&mut not_a_block, 2, 3);
+    field_bytes(&mut not_a_block, 3, &zlib(b"\x0f\x01\x02"));
+    let mut overlong = Vec::new();
+    field_varint(&mut overlong, 2, 5);
+    field_bytes(&mut overlong, 3, &zlib(b"\x0a\xff\xff\xff\x7f"));
+    // A stream cut short, and one that is not zlib at all.
+    let stream = zlib(&good);
+    let mut truncated = Vec::new();
+    field_varint(&mut truncated, 2, good.len() as u64);
+    field_bytes(&mut truncated, 3, &stream[..stream.len() - 6]);
+    let mut garbage = Vec::new();
+    field_bytes(&mut garbage, 3, b"this is not a zlib stream");
+    // A compression osmpbf does not support, and an empty blob.
+    let mut zstd = Vec::new();
+    field_bytes(&mut zstd, 7, &good);
+
+    // (label, blob, whether osmpbf rejects it). Reading from a stream,
+    // osmpbf accepts the overlong field (as an empty block) and the stream
+    // missing its last bytes; inflating in one shot or parsing from
+    // memory does not, and osmpbf's own reading is what has to be matched.
+    for (label, blob, fails) in [
+        ("not a block", not_a_block, true),
+        ("overlong field", overlong, false),
+        ("truncated stream", truncated, false),
+        ("garbage", garbage, true),
+        ("zstd", zstd, true),
+        ("no data", Vec::new(), true),
+    ] {
+        let file = pbf_of_blobs(&[blob_message(&good, Packing::Zlib), blob]);
+        let expected = osmpbf_outlines(file.path());
+        assert!(expected[1].is_ok(), "{label}");
+        assert_eq!(expected[2].is_err(), fails, "{label}");
+        assert!(decoded_outlines(file.path()) == expected, "{label}");
+    }
+}

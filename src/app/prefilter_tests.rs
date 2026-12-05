@@ -12,7 +12,11 @@ use crate::metadata::MetadataAvailability;
 use crate::pipeline::{process_block_collect, process_block_nodes_only_collect, BlockPrefilter};
 use crate::sinks::FeatureRow;
 
-use super::passes::{pass0_scan_relations, pass1_index_nodes};
+use super::passes::{
+    pass0_scan_relations, pass1_index_nodes, pass2_process, pass_nodes_only, ExtractionInput,
+};
+use super::sections::SectionIndex;
+use super::sink_setup::SinkMap;
 
 #[derive(Debug, PartialEq)]
 struct Extraction {
@@ -208,4 +212,168 @@ fn skipped_blocks_still_record_metadata_availability() {
     let (extraction, skipped) = extract(&[("no_such_key", true)], true);
     assert!(skipped > 0);
     assert_eq!(extraction.availability, [false; 4]);
+}
+
+/// Sink that records every row it is given.
+struct Recorder(Arc<Mutex<Vec<String>>>);
+
+impl crate::sinks::DataSink for Recorder {
+    fn add_feature(&mut self, row: FeatureRow) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push(normalized(String::new(), row));
+        Ok(())
+    }
+
+    fn finish(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// What the extraction passes themselves produce: rows of the standard pass
+/// and of the nodes-only pass, what each learned about metadata, and how
+/// many blocks the standard pass skipped.
+#[derive(Debug, PartialEq)]
+struct PassOutput {
+    rows: Vec<String>,
+    node_rows: Vec<String>,
+    availability: [[bool; 4]; 2],
+}
+
+fn availability_flags(availability: &MetadataAvailability) -> [bool; 4] {
+    let snapshot = availability.snapshot();
+    [
+        snapshot.inspected > 0,
+        snapshot.with_timestamp > 0,
+        snapshot.with_user_name > 0,
+        snapshot.with_nonzero_uid > 0,
+    ]
+}
+
+fn run_passes(filter: &str, prefilter: bool) -> (PassOutput, u64) {
+    let yaml = format!(
+        "tables:\n  t:\n    filter: '{filter}'\n    geometry:\n      node: true\n      way: linestring\n      relation: true\n    columns:\n      - name: tags\n        source: tags\n        type: json\n"
+    );
+    let parsed: crate::config::FiltersConfig = serde_yaml::from_str(&yaml).unwrap();
+    let mut config = parsed.compile().unwrap();
+    if !prefilter {
+        config.block_prefilter = BlockPrefilter::default();
+    }
+    let config = Arc::new(config);
+    let runtime = Arc::new(RuntimeConfig::default());
+
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture/library_square.osm.pbf");
+    // The fixture does not declare a sort order, so there is no section
+    // index: the passes read the whole file.
+    assert!(SectionIndex::try_build(&path).is_none());
+    let sections = None;
+
+    let recording = || {
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let sink: Box<dyn crate::sinks::DataSink> = Box::new(Recorder(Arc::clone(&rows)));
+        let mut sinks = SinkMap::new();
+        sinks.insert("t".to_string(), Arc::new(Mutex::new(sink)));
+        (sinks, rows)
+    };
+    let sorted = |rows: Arc<Mutex<Vec<String>>>| {
+        let mut rows = rows.lock().unwrap().clone();
+        rows.sort();
+        rows
+    };
+
+    let availability = Arc::new(MetadataAvailability::default());
+    let way_ids = pass0_scan_relations(&path, sections, &config, Some(&availability)).unwrap();
+    let indexed = pass1_index_nodes(
+        &path,
+        sections,
+        crate::storage::NodeStoreWriter::new_memory(),
+        true,
+        Some(Arc::new(way_ids)),
+        None,
+    )
+    .unwrap();
+    let (sinks, rows) = recording();
+    pass2_process(
+        ExtractionInput {
+            path: &path,
+            sections,
+            data_blocks: Some(indexed.data_blocks),
+        },
+        Arc::clone(&config),
+        Arc::clone(&runtime),
+        Arc::new(indexed.node_store.finalize().unwrap()),
+        Arc::new(indexed.way_store),
+        sinks,
+        Some(Arc::clone(&availability)),
+    )
+    .unwrap();
+    let (_, skipped) = config.block_prefilter.extraction_stats();
+
+    let node_availability = Arc::new(MetadataAvailability::default());
+    let (sinks, node_rows) = recording();
+    pass_nodes_only(
+        &path,
+        Arc::clone(&config),
+        runtime,
+        sinks,
+        Some(Arc::clone(&node_availability)),
+    )
+    .unwrap();
+
+    (
+        PassOutput {
+            rows: sorted(rows),
+            node_rows: sorted(node_rows),
+            availability: [
+                availability_flags(&availability),
+                availability_flags(&node_availability),
+            ],
+        },
+        skipped,
+    )
+}
+
+/// The passes decide from the string table of a block they have not parsed.
+/// That must give the rows, the metadata observations and the skip count of
+/// the decision taken on the parsed block.
+#[test]
+fn passes_skip_unparsed_blocks_without_changing_anything() {
+    // (filter, whether blocks may be skipped)
+    let cases = [
+        ("amenity=cafe", true),
+        ("amenity=cafe|restaurant|library", true),
+        ("amenity=no_such_value", true),
+        ("no_such_key", true),
+        ("building & name", true),
+        ("type=multipolygon", true),
+        ("highway=primary", true),
+        ("meta:user=mvexel", true),
+        ("meta:user=nobody_at_all", true),
+        ("amenity=cafe | meta:user=dknelson9876", true),
+        ("!name", false),
+        ("meta:version>=2", false),
+    ];
+    let mut skipping = 0;
+    let mut matching = 0;
+    for (filter, may_skip) in cases {
+        let (expected, baseline_skipped) = run_passes(filter, false);
+        let (actual, skipped) = run_passes(filter, true);
+        assert_eq!(baseline_skipped, 0, "{filter}");
+        assert!(actual == expected, "{filter}");
+        assert!(may_skip || skipped == 0, "{filter}");
+        skipping += usize::from(skipped > 0);
+        matching += usize::from(!expected.rows.is_empty());
+    }
+    assert!(skipping >= 7, "only {skipping} runs skipped blocks");
+    assert!(matching >= 7, "only {matching} runs matched anything");
+
+    // With nothing to observe, a block the prefilter rules out is counted as
+    // skipped whether or not it was parsed: the same count as the decision
+    // on parsed blocks, taken here block by block.
+    for filter in ["amenity=no_such_value", "no_such_key"] {
+        let (_, on_parsed_blocks) = extract(&[(filter, true)], true);
+        // `extract` runs two processors over every block.
+        let (_, in_the_pass) = run_passes(filter, true);
+        assert_eq!(in_the_pass * 2, on_parsed_blocks, "{filter}");
+        assert!(in_the_pass > 0, "{filter}");
+    }
 }
