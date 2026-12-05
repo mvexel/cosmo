@@ -75,6 +75,19 @@ pub(crate) enum DecodedBlob {
 }
 
 impl NodeBlob {
+    /// What `skip` says about the string table of this data block, without
+    /// parsing the block. `None` when `skip` could not be asked (see
+    /// [`NodeBlob::decode`]).
+    pub(crate) fn string_table_decision(
+        &self,
+        skip: &dyn Fn(StringTable<'_>) -> bool,
+    ) -> Option<bool> {
+        let NodeBlob::Raw(raw) = self else {
+            return None;
+        };
+        raw.with_block(|block| Some(skip(StringTable::of_block(block)?)))
+    }
+
     /// Decode the blob for a pass that needs whole elements: what
     /// `osmpbf`'s `Blob::decode` gives, with the block inflated through
     /// [`inflate_zlib`] and parsed from memory.
@@ -173,6 +186,119 @@ impl RawBlob {
         self.with_block(|block| walk_block(block, false, &mut IdsOnly { visit: &mut visit }))
     }
 
+    /// [`RawBlob::decode_nodes`] and [`NodeBlob::decode`] from one inflate,
+    /// for a pass that takes coordinates from every node block and
+    /// evaluates filters on some of them.
+    ///
+    /// The nodes go to `visit` first. Then `skip` is asked about the block's
+    /// string table as in [`NodeBlob::decode`]: the parsed block is returned
+    /// unless it says the block is not needed (`None` in the pair).
+    ///
+    /// Returns `None` when the blob has to go through `osmpbf` instead;
+    /// whatever `visit` has seen must then be discarded.
+    pub(crate) fn decode_nodes_and_block(
+        &self,
+        mut visit: impl FnMut(i64, f64, f64),
+        skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
+    ) -> Option<(BlockSummary, Option<PrimitiveBlock>)> {
+        if !self.is_data {
+            return None;
+        }
+        let Payload::Zlib { data, raw_size } = blob_payload(&self.frame[self.body_start..])? else {
+            return None;
+        };
+        INFLATE.with(|cell| {
+            let mut scratch = cell.try_borrow_mut().ok()?;
+            let len = inflate_zlib(data, raw_size, &mut scratch)?;
+            let block = scratch.block(len)?;
+            let summary = walk_block(
+                block,
+                false,
+                &mut Coordinates {
+                    visit: &mut visit,
+                    granularity: 0,
+                    lat_offset: 0,
+                    lon_offset: 0,
+                },
+            )?;
+            let ruled_out = match (skip, StringTable::of_block(block)) {
+                (Some(skip), Some(strings)) => skip(strings),
+                _ => false,
+            };
+            if ruled_out {
+                return Some((summary, None));
+            }
+            Some((summary, Some(scratch.parse_block(len)?)))
+        })
+    }
+
+    /// The ID of the first node of this data block, from as little of the
+    /// block as it takes to reach it: the stream is inflated only up to the
+    /// first node of the first group (the string table comes before it).
+    ///
+    /// `None` when that takes more than [`FIRST_ID_PREFIX_CAP`] bytes of the
+    /// block or the block does not start the way node blocks normally do
+    /// (no string table first, a first group without nodes, another
+    /// compression, damaged data). The caller then decodes the block.
+    pub(crate) fn first_node_id(&self) -> Option<i64> {
+        if !self.is_data {
+            return None;
+        }
+        match blob_payload(&self.frame[self.body_start..])? {
+            Payload::Raw(bytes) => match scan_first_node_id(bytes, true) {
+                FirstId::Found(id) => Some(id),
+                _ => None,
+            },
+            Payload::Zlib { data, .. } => INFLATE.with(|cell| {
+                let mut scratch = cell.try_borrow_mut().ok()?;
+                let scratch = &mut *scratch;
+                scratch.streaming.reset(true);
+                let mut target = FIRST_ID_PREFIX_START;
+                let mut ended = false;
+                loop {
+                    if scratch.prefix.len() < target {
+                        scratch.prefix.resize(target, 0);
+                    }
+                    // Inflate until `target` bytes are there or the stream ends.
+                    loop {
+                        let consumed = usize::try_from(scratch.streaming.total_in()).ok()?;
+                        let produced = usize::try_from(scratch.streaming.total_out()).ok()?;
+                        if ended || produced >= target {
+                            break;
+                        }
+                        let status = scratch
+                            .streaming
+                            .decompress(
+                                data.get(consumed..)?,
+                                &mut scratch.prefix[produced..target],
+                                FlushDecompress::None,
+                            )
+                            .ok()?;
+                        let progressed = scratch.streaming.total_in() as usize > consumed
+                            || scratch.streaming.total_out() as usize > produced;
+                        match status {
+                            Status::StreamEnd => ended = true,
+                            // No progress: the stream is cut short.
+                            _ if !progressed => return None,
+                            _ => {}
+                        }
+                    }
+                    let produced = usize::try_from(scratch.streaming.total_out()).ok()?;
+                    match scan_first_node_id(scratch.prefix.get(..produced)?, ended) {
+                        FirstId::Found(id) => return Some(id),
+                        FirstId::Unexpected => return None,
+                        FirstId::NeedsPrefix(len) => {
+                            if ended || len > FIRST_ID_PREFIX_CAP {
+                                return None;
+                            }
+                            target = len.max(target + 1);
+                        }
+                    }
+                }
+            }),
+        }
+    }
+
     /// Run `f` on the serialized `PrimitiveBlock` of this blob.
     fn with_block<T>(&self, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
         if !self.is_data {
@@ -228,6 +354,104 @@ impl RawBlob {
             }),
             _ => BlockDecode::Declined,
         }
+    }
+}
+
+/// Bytes of a block inflated at first by [`RawBlob::first_node_id`].
+const FIRST_ID_PREFIX_START: usize = 1024;
+/// The most [`RawBlob::first_node_id`] inflates before giving up: a string
+/// table larger than this means the block is decoded in full instead.
+const FIRST_ID_PREFIX_CAP: usize = 512 * 1024;
+
+enum FirstId {
+    Found(i64),
+    /// The first node lies beyond the bytes given; at least this many are
+    /// needed.
+    NeedsPrefix(usize),
+    /// Not a block whose first node can be read this way.
+    Unexpected,
+}
+
+/// Find the first node ID in the first `prefix.len()` bytes of a serialized
+/// `PrimitiveBlock`; `complete` says that those bytes are the whole block.
+///
+/// Strict: only the first group is looked at, and only if it starts with a
+/// `DenseNodes` message whose first field is its ID array, or with a `Node`
+/// whose first field is its ID.
+fn scan_first_node_id(prefix: &[u8], complete: bool) -> FirstId {
+    // Any read that runs off the end of an incomplete prefix asks for more.
+    let more = |wanted: usize| {
+        if complete {
+            FirstId::Unexpected
+        } else {
+            FirstId::NeedsPrefix(wanted.max(prefix.len() * 2))
+        }
+    };
+    let mut cursor = Wire::new(prefix);
+    loop {
+        if cursor.is_empty() {
+            return more(0);
+        }
+        let Some(tag) = cursor.varint() else {
+            return more(0);
+        };
+        if tag != 0x12 {
+            // Not a group: the string table, or a scalar field written first.
+            if tag & 7 == WIRE_LEN {
+                let Some(len) = cursor.varint().and_then(|len| usize::try_from(len).ok()) else {
+                    return more(0);
+                };
+                let Some(end) = cursor.pos.checked_add(len) else {
+                    return FirstId::Unexpected;
+                };
+                if end > prefix.len() {
+                    // Enough for the field and the start of what follows.
+                    return more(end.saturating_add(64));
+                }
+                if tag >> 3 == 0 {
+                    return FirstId::Unexpected;
+                }
+                cursor.pos = end;
+            } else if cursor.skip(tag, &[]).is_none() {
+                return if matches!(tag & 7, WIRE_VARINT | WIRE_FIXED64 | WIRE_FIXED32) {
+                    more(0)
+                } else {
+                    FirstId::Unexpected
+                };
+            }
+            continue;
+        }
+        // The first group: its length, then its first field.
+        let first = (|| {
+            let group_len = cursor.varint()?;
+            let kind = cursor.varint()?;
+            let message_len = cursor.varint()?;
+            let field = cursor.varint()?;
+            Some((group_len, kind, message_len, field))
+        })();
+        let Some((group_len, kind, message_len, field)) = first else {
+            return more(0);
+        };
+        if group_len == 0 || message_len == 0 {
+            return FirstId::Unexpected;
+        }
+        return match (kind, field) {
+            // DenseNodes { id (packed sint64) ... }
+            (0x12, 0x0A) => match cursor.varint() {
+                Some(0) => FirstId::Unexpected,
+                Some(_) => match cursor.sint64() {
+                    Some(id) => FirstId::Found(id),
+                    None => more(0),
+                },
+                None => more(0),
+            },
+            // Node { id (sint64) ... }
+            (0x0A, 0x08) => match cursor.sint64() {
+                Some(id) => FirstId::Found(id),
+                None => more(0),
+            },
+            _ => FirstId::Unexpected,
+        };
     }
 }
 
@@ -305,6 +529,8 @@ pub(crate) struct InflateScratch {
     one_shot: libdeflater::Decompressor,
     streaming: Decompress,
     buffer: Vec<u8>,
+    /// The start of a block, for [`RawBlob::first_node_id`].
+    prefix: Vec<u8>,
 }
 
 impl InflateScratch {
@@ -313,6 +539,7 @@ impl InflateScratch {
             one_shot: libdeflater::Decompressor::new(),
             streaming: Decompress::new(true),
             buffer: Vec::new(),
+            prefix: Vec::new(),
         }
     }
 

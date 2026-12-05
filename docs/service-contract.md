@@ -107,6 +107,37 @@ and whose layout Cosmo verified, when a table extracts ways or relations, and
 not when `--node-cache <PATH>` or `--node-cache-file` is given. Output is the
 same set of features as with a node cache. It writes no scratch file.
 
+By default it is attempted only for selective way filters, because it reads
+the way section twice and pays off when little of that section is wanted.
+Before the scan Cosmo reads the string tables of up to 32 evenly spaced way
+blocks and attempts the strategy when at most a quarter of them can hold a way
+that some table's filter selects (always, when no table takes ways by their own
+tags and only relation member ways need nodes; never, when a way filter names
+no tag key or value a block could lack). The decision depends on the input and
+the filters only, not on the host or on timing, and one `INFO` diagnostic
+states it with the two counts.
+
+When no table emits node features, the read of the node section decodes only
+the node blocks that can hold a needed node: a block is left undecoded when no
+needed ID lies between its first node ID and the first node ID of the next
+block. `indexed_nodes` still counts coordinates kept, and is re-emitted with an
+unchanged `count` while blocks are passed over. An `INFO` diagnostic gives the
+number of blocks skipped.
+
+This changes what is checked on an input that declares `Sort.Type_then_ID` but
+is not sorted. The first node ID of every node block, and every node ID of
+every decoded block (the last node block always is), are still checked to be
+in ascending order, and a violation is handled as before: the same `input`
+failure when the node cache Cosmo would otherwise have built requires sorted
+IDs, otherwise every node block is read. Node IDs out of order strictly inside
+a skipped block are not seen. With such a file a run without the strategy
+fails with that `input` error while a run with it completes; a way node hidden
+by such disorder is then counted in `missing_node_refs` and
+`ways_with_missing_nodes` like any other absent node, never dropped silently.
+Likewise the dense cache's "node ID exceeds `--node-cache-max-nodes`" failure
+is reproduced from the IDs that were read, which on a sorted file include the
+largest.
+
 It runs after the pre-scan (which on such inputs is normally a short sample)
 and after `scanning_relations`, whose result it uses, so the counters of those
 phases keep their meaning. A run that abandons the strategy repeats neither.

@@ -58,6 +58,12 @@ impl ProgressCounter {
         }
     }
 
+    /// Report the current count again: a sign of life from work that is
+    /// advancing without the count changing.
+    pub fn heartbeat(&self) {
+        self.print(self.count.load(Ordering::SeqCst));
+    }
+
     pub fn finish(&self) {
         self.print(self.count.load(Ordering::SeqCst));
         if !crate::events::enabled() {
