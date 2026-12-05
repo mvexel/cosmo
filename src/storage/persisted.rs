@@ -445,6 +445,8 @@ pub struct PersistedNodeCacheWriter {
     destination: PathBuf,
     count: u64,
     last_id: Option<u64>,
+    /// Scratch buffer of `put_packed_batch`, kept to avoid reallocating it.
+    batch: Vec<u8>,
 }
 
 impl PersistedNodeCacheWriter {
@@ -454,25 +456,43 @@ impl PersistedNodeCacheWriter {
             destination: destination.to_path_buf(),
             count: 0,
             last_id: None,
+            batch: Vec::new(),
         })
     }
 
     /// Append one node. IDs must not decrease.
+    #[cfg(test)]
     pub fn put_packed(&mut self, id: u64, packed: i64) -> Result<()> {
-        if self.last_id.is_some_and(|last| id < last) {
-            return Err(failure::input(anyhow!(
-                "Node IDs are out of order; a node cache file needs an input sorted by type then id (run `osmium sort`)"
-            )));
+        self.put_packed_batch(&[(id, packed)])
+    }
+
+    /// Append a run of nodes with one write. IDs must not decrease, within
+    /// the run or relative to what was appended before; nothing of a run
+    /// that fails this is counted.
+    pub fn put_packed_batch(&mut self, entries: &[(u64, i64)]) -> Result<()> {
+        let mut bytes = std::mem::take(&mut self.batch);
+        bytes.clear();
+        bytes.reserve(entries.len() * SPARSE_ENTRY_SIZE);
+        let mut last_id = self.last_id;
+        for &(id, packed) in entries {
+            if last_id.is_some_and(|last| id < last) {
+                self.batch = bytes;
+                return Err(failure::input(anyhow!(
+                    "Node IDs are out of order; a node cache file needs an input sorted by type then id (run `osmium sort`)"
+                )));
+            }
+            last_id = Some(id);
+            bytes.extend_from_slice(&id.to_le_bytes());
+            bytes.extend_from_slice(&packed.to_le_bytes());
         }
-        self.last_id = Some(id);
-        self.count += 1;
-        let mut entry = [0u8; SPARSE_ENTRY_SIZE];
-        entry[0..8].copy_from_slice(&id.to_le_bytes());
-        entry[8..16].copy_from_slice(&packed.to_le_bytes());
-        self.writer
-            .write_all(&entry)
+        let written = self.writer.write_all(&bytes);
+        self.batch = bytes;
+        written
             .context("Cannot write node cache file")
-            .map_err(failure::environment)
+            .map_err(failure::environment)?;
+        self.last_id = last_id;
+        self.count += entries.len() as u64;
+        Ok(())
     }
 
     /// Write the header, sync, and publish under the destination name.

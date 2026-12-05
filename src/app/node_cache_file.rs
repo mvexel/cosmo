@@ -21,6 +21,7 @@ use crate::storage::NodeStoreReader;
 use crate::utils::{CounterKind, ProgressCounter};
 
 use super::cli::ConvertArgs;
+use super::nodeblock::{NodeBlob, NodeBlobs};
 use super::passes::{needs_way_store, pass0_scan_relations, pass2_process, ExtractionInput};
 use super::reporting::log_sorted_header;
 use super::sections::SectionIndex;
@@ -83,13 +84,10 @@ pub fn index_nodes(
     });
 
     let sections = SectionIndex::try_build(input);
-    let blobs: BlobIter = match sections.as_ref() {
-        Some(index) => Box::new(
-            index
-                .blobs(index.nodes())
-                .context("Node cache: failed to open the node section")?,
-        ),
-        None => Box::new(BlobReader::from_path(input)?),
+    let blobs = match sections.as_ref() {
+        Some(index) => NodeBlobs::from_section(index, index.nodes())
+            .context("Node cache: failed to open the node section")?,
+        None => NodeBlobs::from_path(input)?,
     };
 
     crate::events::phase("indexing_nodes");
@@ -121,15 +119,18 @@ pub fn index_nodes(
     writer.finish(identity, input_sha256)
 }
 
+/// Typical number of nodes in a block written by osmium/osmosis.
+const NODE_BLOCK_CAPACITY: usize = 8_000;
+
 /// Decode node blocks in parallel and append their nodes in file order.
 fn write_nodes(
-    mut blobs: BlobIter,
+    mut blobs: NodeBlobs,
     writer: &mut NodeCacheBuilder,
     progress: &ProgressCounter,
 ) -> Result<()> {
     let batch_size = rayon::current_num_threads().max(1) * 8;
     loop {
-        let batch: Vec<Blob> = blobs
+        let batch: Vec<NodeBlob> = blobs
             .by_ref()
             .take(batch_size)
             .collect::<osmpbf::Result<_>>()?;
@@ -138,9 +139,24 @@ fn write_nodes(
         }
         // `collect` keeps the batch order, so nodes are committed in file order.
         let decoded: Vec<Vec<(u64, i64)>> = batch
-            .par_iter()
+            .into_par_iter()
             .map(|blob| -> Result<_> {
                 let mut entries = Vec::new();
+                // Node blocks go through the minimal decoder; anything it
+                // declines is decoded by osmpbf as before.
+                if let NodeBlob::Raw(raw) = &blob {
+                    if raw.is_data() {
+                        entries.reserve(NODE_BLOCK_CAPACITY);
+                        let decoded = raw.decode_nodes(false, |id, lat, lon| {
+                            entries.push((id as u64, pack_entry_coords(lat, lon)));
+                        });
+                        if decoded.is_some() {
+                            return Ok(entries);
+                        }
+                        entries.clear();
+                    }
+                }
+                let blob = blob.into_osmpbf()?;
                 if let BlobDecode::OsmData(block) = blob.decode()? {
                     for group in block.groups() {
                         for node in group.nodes() {
@@ -162,9 +178,7 @@ fn write_nodes(
             .collect::<Result<_>>()?;
         for entries in decoded {
             let count = entries.len() as u64;
-            for (id, packed) in entries {
-                writer.put_packed(id, packed)?;
-            }
+            writer.put_packed_batch(&entries)?;
             if count > 0 {
                 progress.inc(count);
             }
