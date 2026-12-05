@@ -386,6 +386,11 @@ that needs the earlier output passes `--missing-nodes shorten`, and one that
 depends on a particular policy passes it explicitly and checks `missing_nodes`
 in `completed`.
 
+A service that must work with engines from before the option can detect it:
+`cosmo convert --help` lists `--missing-nodes` at the start of a line when the
+engine supports it. That listing is part of this contract; the option will not
+be hidden or renamed within schema version 1.
+
 ### `failed`
 
 Terminal record of an unsuccessful run.
