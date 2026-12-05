@@ -20,8 +20,8 @@ use crate::expr::{cel_value_to_string, evaluate_cel};
 use crate::mapping::evaluate_mapping;
 use crate::metadata::{
     build_metadata_from_dense_info, build_metadata_from_info, extract_meta_value,
-    format_timestamp_millis, ElementType, MetadataAvailability, MetadataFields,
-    MetadataObservations,
+    format_timestamp_millis, metadata_integer_value, ElementType, MetadataAvailability,
+    MetadataField, MetadataFields, MetadataObservations,
 };
 use crate::sinks::{ColumnType, ColumnValue, FeatureRow};
 use crate::storage::{nanodegrees_to_degrees, NodeLookup, NodeStoreReader};
@@ -205,6 +205,8 @@ impl BlockProcessor for NodesOnlyProcessor {
     }
 }
 
+/// A row from an owned tag map: [`build_row`] as the tests call it.
+#[cfg(test)]
 pub fn build_feature_row(
     geometry: Geometry<f64>,
     tags: &HashMap<String, String>,
@@ -214,23 +216,77 @@ pub fn build_feature_row(
     refs: Option<Vec<i64>>,
     config: &CompiledConfig,
 ) -> FeatureRow {
-    let mut column_values: HashMap<String, ColumnValue> = HashMap::new();
+    build_row(
+        geometry,
+        tags,
+        columns,
+        runtime,
+        metadata,
+        refs.as_deref(),
+        config,
+    )
+}
+
+/// The tags of the element a row is built from.
+trait RowTags {
+    /// The value of `key`; the last one when the element repeats the key.
+    fn value(&self, key: &str) -> Option<&str>;
+
+    /// All tags as an owned map, for what cannot read borrowed pairs
+    /// (mappings, expressions, the `tags` column). An element's map is built
+    /// at most once, and not at all for a table of plain tag columns.
+    fn map(&self) -> &HashMap<String, String>;
+}
+
+impl RowTags for HashMap<String, String> {
+    fn value(&self, key: &str) -> Option<&str> {
+        self.get(key).map(String::as_str)
+    }
+
+    fn map(&self) -> &HashMap<String, String> {
+        self
+    }
+}
+
+impl RowTags for ElementTags<'_, '_> {
+    fn value(&self, key: &str) -> Option<&str> {
+        self.pairs.tag(key)
+    }
+
+    fn map(&self) -> &HashMap<String, String> {
+        self.owned()
+    }
+}
+
+/// [`build_feature_row`] for any source of tags; `refs` is borrowed.
+fn build_row<T: RowTags>(
+    geometry: Geometry<f64>,
+    tags: &T,
+    columns: &[CompiledColumn],
+    runtime: &RuntimeConfig,
+    metadata: Option<&MetadataFields>,
+    refs: Option<&[i64]>,
+    config: &CompiledConfig,
+) -> FeatureRow {
+    let mut column_values: HashMap<String, ColumnValue> = HashMap::with_capacity(columns.len());
 
     for col in columns {
         let value = match &col.source {
-            ColumnSource::Tag(key) => tags.get(key).map(|v| match col.col_type {
+            ColumnSource::Tag(key) => tags.value(key).map(|v| match col.col_type {
                 ColumnType::Integer => v
                     .parse::<i64>()
                     .map(ColumnValue::Integer)
-                    .unwrap_or_else(|_| ColumnValue::String(v.clone())),
+                    .unwrap_or_else(|_| ColumnValue::String(v.to_string())),
                 ColumnType::Float => v
                     .parse::<f64>()
                     .map(ColumnValue::Float)
-                    .unwrap_or_else(|_| ColumnValue::String(v.clone())),
-                _ => ColumnValue::String(v.clone()),
+                    .unwrap_or_else(|_| ColumnValue::String(v.to_string())),
+                _ => ColumnValue::String(v.to_string()),
             }),
             ColumnSource::Meta(key) => {
-                if let Some(m) = metadata {
+                if let Some(value) = integer_meta_value(key, col.col_type, metadata) {
+                    Some(ColumnValue::Integer(value))
+                } else if let Some(m) = metadata {
                     extract_meta_value(key, Some(m)).map(|v| match col.col_type {
                         ColumnType::Integer => v
                             .parse::<i64>()
@@ -247,7 +303,7 @@ pub fn build_feature_row(
                 }
             }
             ColumnSource::AllTags => Some(ColumnValue::Json(
-                serde_json::to_value(tags).unwrap_or(Value::Null),
+                serde_json::to_value(tags.map()).unwrap_or(Value::Null),
             )),
             ColumnSource::AllMeta => {
                 if let Some(m) = metadata {
@@ -266,13 +322,13 @@ pub fn build_feature_row(
                     None
                 }
             }
-            ColumnSource::Refs => refs
-                .as_ref()
-                .map(|r| ColumnValue::Json(serde_json::to_value(r).unwrap_or(Value::Null))),
+            ColumnSource::Refs => {
+                refs.map(|r| ColumnValue::Json(serde_json::to_value(r).unwrap_or(Value::Null)))
+            }
             ColumnSource::Mapping(name) => config
                 .mappings
                 .get(name)
-                .and_then(|m| evaluate_mapping(m, tags))
+                .and_then(|m| evaluate_mapping(m, tags.map()))
                 .map(ColumnValue::String),
             ColumnSource::ConstString(value) => Some(ColumnValue::String(value.clone())),
             ColumnSource::ConstInteger(value) => Some(ColumnValue::Integer(*value)),
@@ -291,7 +347,7 @@ pub fn build_feature_row(
                     }
 
                     let ctx = crate::expr::CelContext {
-                        tags,
+                        tags: tags.map(),
                         meta: &meta_map,
                     };
                     match evaluate_cel(program, &ctx) {
@@ -304,7 +360,7 @@ pub fn build_feature_row(
                 }
                 None => {
                     let ctx = crate::expr::CelContext {
-                        tags,
+                        tags: tags.map(),
                         meta: &HashMap::new(),
                     };
                     match evaluate_cel(program, &ctx) {
@@ -326,6 +382,7 @@ pub fn build_feature_row(
     let mut extras = Map::new();
     if runtime.all_tags {
         let tags_map = tags
+            .map()
             .iter()
             .map(|(k, v)| (k.clone(), Value::String(v.clone())))
             .collect();
@@ -337,6 +394,22 @@ pub fn build_feature_row(
         columns: column_values,
         extras,
     }
+}
+
+/// The value of an integer column read from an integer metadata field
+/// (`id`, `version`, `changeset`, `uid`), when the element has one: what
+/// formatting the number and parsing it back gives, without the string.
+/// `None` for every other column, which takes the general path.
+fn integer_meta_value(
+    key: &str,
+    col_type: ColumnType,
+    metadata: Option<&MetadataFields>,
+) -> Option<i64> {
+    if col_type != ColumnType::Integer {
+        return None;
+    }
+    let field = key.parse::<MetadataField>().ok()?;
+    metadata_integer_value(field, metadata)
 }
 
 /// Tag pairs borrowed from a block; one buffer is reused for every element.
@@ -820,6 +893,8 @@ fn process_elements<'a>(
     let mut missing_nodes = MissingNodeCounts::default();
     // Consecutive refs are mostly neighbours in the node cache.
     let mut nodes = node_store.lookup();
+    // The node refs of the way at hand; one buffer for every way.
+    let mut refs: Vec<i64> = Vec::new();
 
     for element in elements {
         match element {
@@ -869,9 +944,9 @@ fn process_elements<'a>(
                             } else {
                                 None
                             };
-                            let row = build_feature_row(
+                            let row = build_row(
                                 geometry,
-                                tag_map.owned(),
+                                &tag_map,
                                 &table.columns,
                                 runtime,
                                 row_metadata,
@@ -927,9 +1002,9 @@ fn process_elements<'a>(
                             } else {
                                 None
                             };
-                            let row = build_feature_row(
+                            let row = build_row(
                                 geometry,
-                                tag_map.owned(),
+                                &tag_map,
                                 &table.columns,
                                 runtime,
                                 row_metadata,
@@ -970,10 +1045,12 @@ fn process_elements<'a>(
                         continue;
                     }
 
-                    let refs: Vec<i64> = way.refs().collect();
+                    refs.clear();
+                    refs.extend(way.refs());
                     let ref_count = refs.len();
-                    let coords: Vec<(f64, f64)> =
-                        refs.iter().filter_map(|&id| nodes.get(id as u64)).collect();
+                    // Sized for the usual case, every node found.
+                    let mut coords: Vec<(f64, f64)> = Vec::with_capacity(ref_count);
+                    coords.extend(refs.iter().filter_map(|&id| nodes.get(id as u64)));
 
                     if coords.len() < ref_count {
                         static MISSING_NODE_WARNINGS: AtomicU64 = AtomicU64::new(0);
@@ -1030,13 +1107,13 @@ fn process_elements<'a>(
                     } else {
                         None
                     };
-                    let row = build_feature_row(
+                    let row = build_row(
                         geometry,
-                        tag_map.owned(),
+                        &tag_map,
                         &table.columns,
                         runtime,
                         row_metadata,
-                        Some(refs),
+                        Some(&refs),
                         config,
                     );
                     rows.push((table_name.clone(), row));
@@ -1099,13 +1176,13 @@ fn process_elements<'a>(
                     } else {
                         None
                     };
-                    let row = build_feature_row(
+                    let row = build_row(
                         geometry,
-                        tag_map.owned(),
+                        &tag_map,
                         &table.columns,
                         runtime,
                         row_metadata,
-                        Some(member_ids),
+                        Some(&member_ids),
                         config,
                     );
                     rows.push((table_name.clone(), row));
@@ -1204,9 +1281,9 @@ pub fn process_block_nodes_only_collect(
                             } else {
                                 None
                             };
-                            let row = build_feature_row(
+                            let row = build_row(
                                 geometry,
-                                tag_map.owned(),
+                                &tag_map,
                                 &table.columns,
                                 runtime,
                                 row_metadata,
@@ -1262,9 +1339,9 @@ pub fn process_block_nodes_only_collect(
                             } else {
                                 None
                             };
-                            let row = build_feature_row(
+                            let row = build_row(
                                 geometry,
-                                tag_map.owned(),
+                                &tag_map,
                                 &table.columns,
                                 runtime,
                                 row_metadata,
@@ -1975,6 +2052,159 @@ mod tests {
             &config,
         );
         assert!(!row.columns.contains_key("lanes"));
+    }
+
+    /// Columns and extras of a row, in a comparable form.
+    fn row_values(row: &FeatureRow) -> (Vec<String>, String) {
+        let mut columns: Vec<String> = row
+            .columns
+            .iter()
+            .map(|(name, value)| format!("{name}={value:?}"))
+            .collect();
+        columns.sort();
+        (columns, Value::Object(row.extras.clone()).to_string())
+    }
+
+    #[test]
+    fn rows_from_borrowed_tags_are_the_rows_from_the_owned_map() {
+        let column = |name: &str, source: ColumnSource, col_type: ColumnType| CompiledColumn {
+            name: name.to_string(),
+            source,
+            col_type,
+        };
+        let tag = |key: &str| ColumnSource::Tag(key.to_string());
+        let meta = |key: &str| ColumnSource::Meta(key.to_string());
+        let all_columns = || {
+            vec![
+                column("name", tag("name"), ColumnType::String),
+                column("lanes", tag("lanes"), ColumnType::Integer),
+                column("lanes_text", tag("lanes"), ColumnType::String),
+                column("width", tag("width"), ColumnType::Float),
+                column("layer", tag("layer"), ColumnType::Integer),
+                column("absent", tag("absent"), ColumnType::String),
+                column("tags", ColumnSource::AllTags, ColumnType::Json),
+                column("refs", ColumnSource::Refs, ColumnType::Json),
+                column("id", meta("id"), ColumnType::Integer),
+                column("id_text", meta("id"), ColumnType::String),
+                column("id_float", meta("id"), ColumnType::Float),
+                column("version", meta("version"), ColumnType::Integer),
+                column("uid", meta("uid"), ColumnType::Integer),
+                column("changeset", meta("changeset"), ColumnType::Integer),
+                column("timestamp", meta("timestamp"), ColumnType::Integer),
+                column("user", meta("user"), ColumnType::Integer),
+                column("type", meta("type"), ColumnType::String),
+                column("unknown", meta("no_such_field"), ColumnType::Integer),
+            ]
+        };
+        let columns = all_columns();
+        // `lanes` is repeated: the last value is the element's.
+        let pairs = [
+            ("name", "Main Street"),
+            ("lanes", "2"),
+            ("width", "7.5"),
+            ("layer", "upper"),
+            ("lanes", "4"),
+        ];
+        let owned = build_tag_map(pairs.iter().copied());
+        let metadata = MetadataFields {
+            id: -9_007_199_254_740_993,
+            element_type: ElementType::Way,
+            visible: Some(true),
+            version: Some(3),
+            changeset: None,
+            timestamp_millis: Some(1_704_067_200_000),
+            uid: Some(7),
+            user: Some("12"),
+        };
+        let config = CompiledConfig {
+            tables: HashMap::new(),
+            mappings: HashMap::new(),
+            block_prefilter: BlockPrefilter::default(),
+        };
+        let refs = vec![5_i64, 6, 5];
+
+        for all_tags in [false, true] {
+            let runtime = RuntimeConfig {
+                all_tags,
+                ..RuntimeConfig::default()
+            };
+            for metadata in [Some(&metadata), None] {
+                for refs in [Some(&refs), None] {
+                    let mut buffer = TagBuffer::new();
+                    let borrowed = ElementTags::read(&mut buffer, pairs.iter().copied());
+                    let from_pairs = build_row(
+                        Geometry::Point(Point::new(1.0, 2.0)),
+                        &borrowed,
+                        &columns,
+                        &runtime,
+                        metadata,
+                        refs.map(Vec::as_slice),
+                        &config,
+                    );
+                    let from_map = build_feature_row(
+                        Geometry::Point(Point::new(1.0, 2.0)),
+                        &owned,
+                        &columns,
+                        &runtime,
+                        metadata,
+                        refs.cloned(),
+                        &config,
+                    );
+                    assert_eq!(row_values(&from_pairs), row_values(&from_map));
+
+                    let values = from_pairs.columns;
+                    assert!(matches!(values.get("lanes"), Some(ColumnValue::Integer(4))));
+                    assert!(
+                        matches!(values.get("layer"), Some(ColumnValue::String(v)) if v == "upper")
+                    );
+                    assert!(!values.contains_key("absent"));
+                    assert!(!values.contains_key("unknown"));
+                    assert!(!values.contains_key("changeset"));
+                    if metadata.is_some() {
+                        assert!(matches!(
+                            values.get("id"),
+                            Some(ColumnValue::Integer(-9_007_199_254_740_993))
+                        ));
+                        assert!(matches!(
+                            values.get("id_text"),
+                            Some(ColumnValue::String(v)) if v == "-9007199254740993"
+                        ));
+                        assert!(matches!(
+                            values.get("version"),
+                            Some(ColumnValue::Integer(3))
+                        ));
+                        // Not integer fields: formatted, then parsed if possible.
+                        assert!(matches!(
+                            values.get("timestamp"),
+                            Some(ColumnValue::String(v)) if v == "2024-01-01T00:00:00Z"
+                        ));
+                        assert!(matches!(values.get("user"), Some(ColumnValue::Integer(12))));
+                    } else {
+                        assert!(!values.contains_key("id"));
+                        assert!(!values.contains_key("type"));
+                    }
+                    // The `tags` column needs the owned map.
+                    assert!(borrowed.owned.get().is_some());
+                }
+            }
+        }
+
+        // Plain tag and metadata columns never build it.
+        let mut plain = all_columns();
+        plain.drain(6..8);
+        let mut buffer = TagBuffer::new();
+        let borrowed = ElementTags::read(&mut buffer, pairs.iter().copied());
+        let row = build_row(
+            Geometry::Point(Point::new(1.0, 2.0)),
+            &borrowed,
+            &plain,
+            &RuntimeConfig::default(),
+            Some(&metadata),
+            None,
+            &config,
+        );
+        assert_eq!(row.columns.len(), 13);
+        assert!(borrowed.owned.get().is_none());
     }
 
     #[test]
