@@ -1045,3 +1045,120 @@ fn index_nodes_failures_are_classified_and_publish_nothing() {
     let report: Value = serde_json::from_slice(&human.stdout).unwrap();
     assert_eq!(report["node_count"], 3119);
 }
+
+/// A minimal PBF of plain nodes, one uncompressed data block per entry of
+/// `blocks`, optionally declaring `Sort.Type_then_ID`.
+fn node_pbf(declare_sorted: bool, blocks: &[&[i64]]) -> Vec<u8> {
+    fn varint(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8 & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    fn bytes(out: &mut Vec<u8>, field: u64, payload: &[u8]) {
+        varint(out, field << 3 | 2);
+        varint(out, payload.len() as u64);
+        out.extend_from_slice(payload);
+    }
+    fn sint(out: &mut Vec<u8>, field: u64, value: i64) {
+        varint(out, field << 3);
+        varint(out, ((value << 1) ^ (value >> 63)) as u64);
+    }
+    fn blob(out: &mut Vec<u8>, blob_type: &str, payload: &[u8]) {
+        let mut blob = Vec::new();
+        bytes(&mut blob, 1, payload); // raw
+        let mut header = Vec::new();
+        bytes(&mut header, 1, blob_type.as_bytes());
+        varint(&mut header, 3 << 3);
+        varint(&mut header, blob.len() as u64);
+        out.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&blob);
+    }
+
+    let mut header = Vec::new();
+    bytes(&mut header, 4, b"OsmSchema-V0.6");
+    if declare_sorted {
+        bytes(&mut header, 5, b"Sort.Type_then_ID");
+    }
+    let mut out = Vec::new();
+    blob(&mut out, "OSMHeader", &header);
+    for ids in blocks {
+        let mut strings = Vec::new();
+        bytes(&mut strings, 1, b"");
+        let mut group = Vec::new();
+        for &id in *ids {
+            let mut node = Vec::new();
+            sint(&mut node, 1, id);
+            sint(&mut node, 8, id * 1000);
+            sint(&mut node, 9, -id * 1000);
+            bytes(&mut group, 1, &node);
+        }
+        let mut block = Vec::new();
+        bytes(&mut block, 1, &strings);
+        bytes(&mut block, 2, &group);
+        blob(&mut out, "OSMData", &block);
+    }
+    out
+}
+
+#[test]
+fn input_order_problems_are_reported_as_diagnostics() {
+    const UNSORTED: &str = "Input node IDs are not sorted.";
+    const UNDECLARED: &str = "Input node IDs are sorted, but the file header does not declare";
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), WAYS);
+    // Diagnostics about the input's order, as (level, message), from a
+    // default-mode (auto) run that needs the node cache.
+    let run = |name: &str, declare_sorted: bool, blocks: &[&[i64]], verbose: bool| {
+        let input = dir.path().join(name);
+        fs::write(&input, node_pbf(declare_sorted, blocks)).unwrap();
+        let mut command = convert_plain(&input, &filters, &dir.path().join("out.geojsonl"));
+        if verbose {
+            command.arg("-v");
+        }
+        let output = command.output().unwrap();
+        let events = events(&output);
+        assert!(output.status.success(), "{events:?}");
+        events
+            .iter()
+            .filter(|e| e["event"] == "diagnostic")
+            .filter_map(|e| {
+                let message = e["fields"]["message"].as_str()?;
+                (message.starts_with(UNSORTED) || message.starts_with(UNDECLARED))
+                    .then(|| (e["level"].as_str().unwrap().to_owned(), message.to_owned()))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Unsorted node IDs: a warning, without -v, whatever the header claims.
+    for declare_sorted in [false, true] {
+        let seen = run(
+            "unsorted.osm.pbf",
+            declare_sorted,
+            &[&[1, 2], &[5, 3]],
+            false,
+        );
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let (level, message) = &seen[0];
+        assert_eq!(level, "WARN");
+        assert!(message.starts_with(UNSORTED) && message.contains("osmium sort"));
+        // Forwardable: no input path, no slowdown figure.
+        assert!(!message.contains("unsorted.osm.pbf") && !message.contains('/'));
+        assert!(!message.chars().any(|c| c.is_ascii_digit()), "{message}");
+    }
+
+    // Sorted but undeclared: informational only, so silent without -v.
+    let sorted: &[&[i64]] = &[&[1, 2], &[3, 5]];
+    assert!(run("undeclared.osm.pbf", false, sorted, false).is_empty());
+    let seen = run("undeclared.osm.pbf", false, sorted, true);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, "INFO");
+    assert!(seen[0].1.starts_with(UNDECLARED) && seen[0].1.contains("osmium sort"));
+    assert!(!seen[0].1.contains("undeclared.osm.pbf") && !seen[0].1.contains('/'));
+
+    // Sorted and declared: nothing to say, even with -v.
+    assert!(run("sorted.osm.pbf", true, sorted, true).is_empty());
+    assert!(run("sorted.osm.pbf", true, sorted, false).is_empty());
+}

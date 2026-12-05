@@ -1,20 +1,22 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::{CompiledConfig, NodeCacheMode, RuntimeConfig};
 use crate::metadata::MetadataAvailability;
 use crate::storage::NodeStoreWriter;
 
-use super::cache::resolve_node_cache_mode;
+use super::cache::{resolve_node_cache_mode, NodeCacheStats};
 use super::cli::ConvertArgs;
 use super::node_cache_file::{extract_with_node_cache, open_node_cache_file};
 use super::passes::{
     needs_way_store, pass0_scan_relations, pass1_index_nodes, pass2_process, pass_nodes_only,
-    prescan_node_cache_stats, ExtractionInput, IndexedInput,
+    prescan_node_cache_stats, sample_node_section, ExtractionInput, IndexedInput,
+    NODE_SAMPLE_BLOCKS,
 };
-use super::reporting::user_metadata_warning;
-use super::sections::SectionIndex;
+use super::reporting::{user_metadata_warning, SortOrderNotice};
+use super::sections::{header_declares_sorted, SectionIndex};
 use super::sink_setup::SinkMap;
 
 pub fn process_pbf(
@@ -61,7 +63,11 @@ pub fn process_pbf(
         let node_cache_stats = if matches!(runtime.node_cache_mode, NodeCacheMode::Auto) {
             tracing::info!("Pre-scan: collecting node cache statistics...");
             crate::events::phase("prescanning_nodes");
-            Some(prescan_node_cache_stats(&args.input, sections.as_ref())?)
+            Some(auto_node_cache_stats(
+                &args.input,
+                sections.as_ref(),
+                runtime.node_cache_max_nodes,
+            )?)
         } else {
             None
         };
@@ -147,19 +153,35 @@ pub fn process_pbf(
         };
 
         crate::events::phase("indexing_nodes");
-        let IndexedInput {
-            node_store,
-            node_count,
-            way_store,
-            data_blocks,
-        } = pass1_index_nodes(
+        let sampled_stats = node_cache_stats.is_some_and(|stats| stats.estimated);
+        let indexed = pass1_index_nodes(
             &args.input,
             sections.as_ref(),
             node_store,
             use_parallel,
             way_filter,
-            node_cache_stats.as_ref().map(|stats| stats.node_count),
-        )?;
+            // Only a counted total is reported; an estimate never is.
+            node_cache_stats
+                .as_ref()
+                .and_then(|stats| stats.exact_node_count()),
+        );
+        let IndexedInput {
+            node_store,
+            node_count,
+            way_store,
+            data_blocks,
+        } = if sampled_stats {
+            // The cache writers reject what the sample could not rule out
+            // (out-of-order IDs in sparse mode, IDs above the sized maximum
+            // in dense mode); say why that can happen here.
+            indexed.context(
+                "Pass 1 failed after the node cache was chosen from a sample of the input, \
+                 trusting its declared Sort.Type_then_ID order; if the node IDs are not in \
+                 that order, sort the input with `osmium sort`",
+            )?
+        } else {
+            indexed?
+        };
         tracing::info!("Indexed {} nodes.", node_count);
         if needs_relations {
             tracing::info!("Indexed {} ways for relation assembly.", way_store.len());
@@ -209,4 +231,235 @@ pub fn process_pbf(
     }
 
     Ok(result)
+}
+
+/// Node statistics for `--node-cache-mode auto`, and the notices about the
+/// input's ordering that follow from them.
+///
+/// A large sorted input is sampled instead of read in full; see
+/// [`super::cache::NodeSample::estimate`] for when that is conclusive and why
+/// it is safe. Everything else gets the full pre-scan.
+fn auto_node_cache_stats(
+    path: &Path,
+    sections: Option<&SectionIndex>,
+    dense_max_nodes: u64,
+) -> Result<NodeCacheStats> {
+    let sampled = match sections {
+        Some(index) => sample_node_section(index, NODE_SAMPLE_BLOCKS)?
+            .and_then(|sample| sample.estimate(dense_max_nodes)),
+        None => None,
+    };
+    if let Some(stats) = sampled {
+        tracing::info!(
+            "Pre-scan: sampled {} node blocks instead of reading all nodes; \
+             about {} nodes; max node ID {}",
+            NODE_SAMPLE_BLOCKS,
+            stats.node_count,
+            stats.max_node_id
+        );
+        return Ok(stats);
+    }
+
+    let stats = prescan_node_cache_stats(path, sections)?;
+    let notice = SortOrderNotice::for_input(
+        stats.node_ids_sorted,
+        sections.is_some(),
+        sections.is_some() || header_declares_sorted(path),
+    );
+    if let Some(notice) = notice {
+        notice.emit();
+    }
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::reporting::{UNDECLARED_SORT_ORDER_INFO, UNSORTED_NODE_IDS_WARNING};
+    use crate::app::sections::testpbf::{self, Elem};
+    use crate::failure::{classify, FailureClass};
+    use std::sync::Mutex;
+    use tracing_subscriber::prelude::*;
+
+    struct Capture(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+    struct Message(String);
+
+    impl tracing::field::Visit for Message {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), message.0));
+        }
+    }
+
+    /// Auto-mode statistics of a test file, with the WARN and INFO events
+    /// emitted on the way.
+    fn stats_and_events(
+        declare_sorted: bool,
+        blocks: &[Vec<Elem>],
+    ) -> (NodeCacheStats, Vec<(tracing::Level, String)>) {
+        let file = testpbf::file(declare_sorted, blocks);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Capture(seen.clone()));
+        let stats = tracing::subscriber::with_default(subscriber, || {
+            let sections = SectionIndex::try_build(file.path());
+            assert_eq!(sections.is_some(), declare_sorted, "section index");
+            auto_node_cache_stats(file.path(), sections.as_ref(), 16_000_000_000).unwrap()
+        });
+        let events = seen.lock().unwrap().clone();
+        (stats, events)
+    }
+
+    fn has(events: &[(tracing::Level, String)], level: tracing::Level, message: &str) -> bool {
+        events
+            .iter()
+            .any(|(event_level, event)| *event_level == level && event == message)
+    }
+
+    fn mentions_order(events: &[(tracing::Level, String)]) -> bool {
+        events.iter().any(|(_, event)| {
+            event == UNSORTED_NODE_IDS_WARNING || event == UNDECLARED_SORT_ORDER_INFO
+        })
+    }
+
+    /// Node blocks with the middle two swapped: every block is sorted, the
+    /// file is not.
+    fn swapped_node_blocks() -> Vec<Vec<Elem>> {
+        let mut blocks = testpbf::sorted_blocks(64, 0, 0, 8, false);
+        blocks.swap(3, 4);
+        blocks.push(vec![Elem::Way(1, vec![1, 2])]);
+        blocks
+    }
+
+    #[test]
+    fn sorted_and_declared_input_is_silent() {
+        let blocks = testpbf::sorted_blocks(64, 10, 4, 8, false);
+        let (stats, events) = stats_and_events(true, &blocks);
+
+        assert!(stats.node_ids_sorted && !stats.estimated);
+        assert_eq!(stats.exact_node_count(), Some(64));
+        assert!(!mentions_order(&events), "{events:?}");
+    }
+
+    #[test]
+    fn sorted_but_undeclared_input_gets_an_info_note() {
+        let blocks = testpbf::sorted_blocks(64, 10, 4, 8, false);
+        let (stats, events) = stats_and_events(false, &blocks);
+
+        assert!(stats.node_ids_sorted);
+        assert!(
+            has(&events, tracing::Level::INFO, UNDECLARED_SORT_ORDER_INFO),
+            "{events:?}"
+        );
+        assert!(!has(
+            &events,
+            tracing::Level::WARN,
+            UNSORTED_NODE_IDS_WARNING
+        ));
+    }
+
+    #[test]
+    fn unsorted_node_ids_get_a_warning() {
+        // Undeclared, and declared with a type layout the section index accepts.
+        for declare_sorted in [false, true] {
+            let (stats, events) = stats_and_events(declare_sorted, &swapped_node_blocks());
+
+            assert!(!stats.node_ids_sorted);
+            assert!(
+                has(&events, tracing::Level::WARN, UNSORTED_NODE_IDS_WARNING),
+                "declared {declare_sorted}: {events:?}"
+            );
+            assert!(!has(
+                &events,
+                tracing::Level::INFO,
+                UNDECLARED_SORT_ORDER_INFO
+            ));
+        }
+    }
+
+    /// 600 node blocks of 4,000 nodes with IDs 100 apart: large enough to be
+    /// sampled, sparse enough for the sparse cache.
+    fn large_sparse_blocks() -> Vec<Vec<Elem>> {
+        let nodes: Vec<Elem> = (1..=2_400_000i64).map(|n| Elem::Node(n * 100)).collect();
+        nodes.chunks(4_000).map(<[Elem]>::to_vec).collect()
+    }
+
+    #[test]
+    fn large_sorted_input_is_sampled_not_scanned() {
+        let (stats, events) = stats_and_events(true, &large_sparse_blocks());
+
+        assert!(stats.estimated && stats.node_ids_sorted);
+        // Never offered as a progress total.
+        assert_eq!(stats.exact_node_count(), None);
+        // Uniform blocks: the estimate is the real count.
+        assert_eq!(stats.node_count, 2_400_000);
+        assert_eq!(stats.max_node_id, 240_000_000);
+        assert!(!mentions_order(&events), "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|(_, event)| event.contains("Pre-scan: found")),
+            "the full pre-scan ran: {events:?}"
+        );
+        let resolved =
+            resolve_node_cache_mode(NodeCacheMode::Auto, Some(&stats), 16_000_000_000).unwrap();
+        assert_eq!(resolved.mode, NodeCacheMode::Sparse);
+    }
+
+    #[test]
+    fn disorder_the_sample_misses_fails_pass_1_as_an_input_error() {
+        // Blocks 1 and 3 are not among the sampled blocks (0, 2, 4, ...), so
+        // the sample still looks sorted and sparse is selected.
+        let mut blocks = large_sparse_blocks();
+        blocks.swap(1, 3);
+        let file = testpbf::file(true, &blocks);
+        let sections = SectionIndex::try_build(file.path()).expect("section index");
+        let stats = auto_node_cache_stats(file.path(), Some(&sections), 16_000_000_000).unwrap();
+        assert!(stats.estimated);
+
+        let error = match pass1_index_nodes(
+            file.path(),
+            Some(&sections),
+            NodeStoreWriter::new_sparse().unwrap(),
+            false,
+            None,
+            stats.exact_node_count(),
+        ) {
+            Ok(_) => panic!("pass 1 accepted out-of-order node IDs"),
+            Err(error) => error,
+        };
+        assert_eq!(classify(&error), FailureClass::Input);
+        assert!(format!("{error:#}").contains("out of order"), "{error:#}");
+    }
+
+    #[test]
+    fn disorder_inside_the_sample_falls_back_to_the_full_pre_scan() {
+        let mut blocks = large_sparse_blocks();
+        blocks.swap(0, 2);
+        let (stats, events) = stats_and_events(true, &blocks);
+
+        assert!(!stats.estimated && !stats.node_ids_sorted);
+        assert_eq!(stats.exact_node_count(), Some(2_400_000));
+        assert!(has(
+            &events,
+            tracing::Level::WARN,
+            UNSORTED_NODE_IDS_WARNING
+        ));
+    }
 }

@@ -40,7 +40,7 @@ Terminal record of a successful `validate`.
 when the input/configuration does not need them.
 
 1. `initializing_outputs`
-2. `prescanning_nodes` (only with `--node-cache-mode auto`, the default, when ways or relations are extracted)
+2. `prescanning_nodes` (only with `--node-cache-mode auto`, the default, when ways or relations are extracted; a large input that declares `Sort.Type_then_ID` is sampled here instead of read in full, so the phase can be very short and emit no `prescanned_nodes` progress)
 3. `scanning_relations` (only when a table enables relation geometry)
 4. `indexing_nodes` (only when ways or relations are extracted)
 5. `extracting_features`
@@ -69,9 +69,9 @@ the selected relations (which otherwise happens during `indexing_nodes`).
 
 | `counter_id` | `unit` | Phase | Counts | `total` |
 |---|---|---|---|---|
-| `prescanned_nodes` | `nodes` | `prescanning_nodes` | nodes read by the auto-mode pre-scan | always `null` |
+| `prescanned_nodes` | `nodes` | `prescanning_nodes` | nodes read by the auto-mode pre-scan; absent when the input was sampled instead | always `null` |
 | `selected_relations` | `relations` | `scanning_relations` | relations matched by a relation-enabled table (not all relations read) | always `null` |
-| `indexed_nodes` | `nodes` | `indexing_nodes` | node coordinates written to the node cache | node count from the pre-scan when it ran, else `null` (always `null` for `index-nodes`) |
+| `indexed_nodes` | `nodes` | `indexing_nodes` | node coordinates written to the node cache | node count from the pre-scan when it read every node, else `null` (explicit cache mode, a sampled input, or `index-nodes`) |
 | `scanned_way_blocks` | `blocks` | `scanning_relations` | only with `--node-cache-file`, and only when a relation was selected: data blocks read to collect the member ways of selected relations | number of blocks in the way section when the input is sorted by type (`Sort.Type_then_ID`), else `null` |
 | `processed_blocks` | `blocks` | `extracting_features` | decoded PBF data blocks handed to extraction | data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; else `null` |
 

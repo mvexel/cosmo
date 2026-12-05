@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::app::cache::{NodeCacheStats, NodeIdRun};
+use crate::app::cache::{NodeCacheStats, NodeIdRun, NodeSample};
 use crate::config::{CompiledConfig, RuntimeConfig};
 use crate::metadata::MetadataAvailability;
 use crate::pipeline::{BlockProcessor, NodesOnlyProcessor, StandardProcessor, WayStore};
@@ -116,6 +116,86 @@ where
         stats.node_ids_sorted
     );
     Ok(stats)
+}
+
+/// Node blocks decoded by [`sample_node_section`] in place of the pre-scan.
+pub(crate) const NODE_SAMPLE_BLOCKS: usize = 256;
+
+/// Decode `samples` evenly spaced blocks of the node section of a sorted,
+/// section-indexed input, the last node block always among them.
+///
+/// Returns `Ok(None)` when the section is too small to be worth sampling
+/// (the full pre-scan is cheap then) or when the sample contradicts the
+/// declared order: an empty block, IDs out of order inside a sampled block,
+/// or sampled blocks out of order relative to each other. The caller then
+/// falls back to the full pre-scan, which reads every node ID.
+pub(crate) fn sample_node_section(
+    index: &SectionIndex,
+    samples: usize,
+) -> Result<Option<NodeSample>> {
+    let nodes = index.nodes();
+    let section_blocks = nodes.len();
+    if samples < 2 || section_blocks < samples.saturating_mul(2) {
+        return Ok(None);
+    }
+    let last_block = nodes.end - 1;
+    // Distinct and increasing because there are at least twice as many blocks
+    // as samples; the final one is the last node block.
+    let picks: Vec<usize> = (0..samples)
+        .map(|step| nodes.start + step * (section_blocks - 1) / (samples - 1))
+        .collect();
+
+    let runs = picks
+        .par_iter()
+        .map(|&block_index| -> Result<(usize, NodeIdRun, u64)> {
+            let blocks = block_index..block_index + 1;
+            let bytes = index.byte_range(&blocks)?;
+            let blob = index
+                .blobs(blocks)?
+                .next()
+                .ok_or_else(|| anyhow!("Pre-scan: node block {block_index} is missing"))?
+                .context("Pre-scan: failed to read sampled block")?;
+            let block = blob
+                .to_primitiveblock()
+                .context("Pre-scan: failed to decode sampled block")?;
+            Ok((block_index, prescan_block(&block), bytes.end - bytes.start))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut sample = NodeSample {
+        section_blocks: section_blocks as u64,
+        section_bytes: {
+            let bytes = index.byte_range(&nodes)?;
+            bytes.end - bytes.start
+        },
+        body_blocks: 0,
+        body_nodes: 0,
+        last_block_nodes: 0,
+        sampled_bytes: 0,
+        max_node_id: 0,
+    };
+    for (block_index, run, bytes) in &runs {
+        if run.count == 0 {
+            return Ok(None);
+        }
+        sample.sampled_bytes += bytes;
+        if *block_index == last_block {
+            sample.last_block_nodes = run.count;
+        } else {
+            sample.body_blocks += 1;
+            sample.body_nodes += run.count;
+        }
+    }
+    let observed = NodeCacheStats::from_indexed_runs(
+        runs.into_iter()
+            .map(|(block_index, run, _)| (block_index, run))
+            .collect(),
+    );
+    if !observed.node_ids_sorted {
+        return Ok(None);
+    }
+    sample.max_node_id = observed.max_node_id;
+    Ok(Some(sample))
 }
 
 /// Summarize the node IDs of one block. Ways and relations are never iterated.

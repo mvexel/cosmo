@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Header feature that declares the type-then-ID ordering.
-const SORT_FEATURE: &str = "Sort.Type_then_ID";
+pub(crate) const SORT_FEATURE: &str = "Sort.Type_then_ID";
 
 /// Read-buffer size for the header-only walk. A blob header is ~20 bytes and
 /// every blob body is skipped with a seek (which discards the buffer), so a
@@ -364,7 +364,22 @@ impl SectionIndex {
 /// `par_bridge()`.
 pub(crate) type SectionBlobs = std::iter::Take<BlobReader<BufReader<File>>>;
 
-fn declares_sorted(header: &HeaderBlock) -> bool {
+/// Whether the file's header declares `Sort.Type_then_ID`. `false` when the
+/// header cannot be read: callers use this for a hint only.
+pub(crate) fn header_declares_sorted(path: &Path) -> bool {
+    let Ok(mut reader) = BlobReader::from_path(path) else {
+        return false;
+    };
+    let Some(Ok(blob)) = reader.next() else {
+        return false;
+    };
+    match blob.decode() {
+        Ok(BlobDecode::OsmHeader(header)) => declares_sorted(&header),
+        _ => false,
+    }
+}
+
+pub(crate) fn declares_sorted(header: &HeaderBlock) -> bool {
     header
         .required_features()
         .iter()
