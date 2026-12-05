@@ -266,7 +266,7 @@ pub(crate) fn selecting_relation_tables<'a>(
     tags: &HashMap<String, String>,
     config: &'a CompiledConfig,
     metadata: &mut Option<MetadataFields>,
-    metadata_availability: Option<&MetadataAvailability>,
+    metadata_availability: Option<&MetadataObservations>,
 ) -> Vec<(&'a String, &'a crate::config::CompiledTable)> {
     if !crate::multipolygon::is_area_relation(tags) {
         return Vec::new();
@@ -302,17 +302,17 @@ fn columns_need_metadata(columns: &[CompiledColumn]) -> bool {
 }
 
 fn observe_metadata(
-    metadata_availability: Option<&MetadataAvailability>,
+    metadata_availability: Option<&MetadataObservations>,
     metadata: Option<&MetadataFields>,
 ) {
     if let Some(metadata_availability) = metadata_availability {
-        metadata_availability.record(metadata);
+        metadata_availability.observe(metadata);
     }
 }
 
 fn get_or_insert_observed_metadata<'a>(
     metadata: &'a mut Option<MetadataFields>,
-    metadata_availability: Option<&MetadataAvailability>,
+    metadata_availability: Option<&MetadataObservations>,
     build: impl FnOnce() -> MetadataFields,
 ) -> &'a MetadataFields {
     if metadata.is_none() {
@@ -367,7 +367,7 @@ pub(crate) fn observe_skipped_block(
     }
 
     // Counted locally and added once: the shared counters are contended.
-    let mut observations = MetadataObservations::default();
+    let observations = MetadataObservations::default();
     for element in block.elements() {
         match element {
             Element::Node(node) if nodes => {
@@ -502,6 +502,10 @@ pub fn process_block_collect(
     }
 
     let mut rows = Vec::new();
+    // Counted per block and added once, not per element on shared counters.
+    let metadata_totals = metadata_availability;
+    let metadata_observations = metadata_totals.map(|_| MetadataObservations::default());
+    let metadata_availability = metadata_observations.as_ref();
 
     for element in block.elements() {
         match element {
@@ -758,6 +762,9 @@ pub fn process_block_collect(
         }
     }
 
+    if let (Some(totals), Some(observations)) = (metadata_totals, metadata_observations.as_ref()) {
+        totals.record_all(observations);
+    }
     Ok(rows)
 }
 
@@ -785,6 +792,10 @@ pub fn process_block_nodes_only_collect(
     }
 
     let mut rows = Vec::new();
+    // Counted per block and added once, not per element on shared counters.
+    let metadata_totals = metadata_availability;
+    let metadata_observations = metadata_totals.map(|_| MetadataObservations::default());
+    let metadata_availability = metadata_observations.as_ref();
 
     for element in block.elements() {
         match element {
@@ -897,6 +908,9 @@ pub fn process_block_nodes_only_collect(
         }
     }
 
+    if let (Some(totals), Some(observations)) = (metadata_totals, metadata_observations.as_ref()) {
+        totals.record_all(observations);
+    }
     Ok(rows)
 }
 

@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::app::cache::{NodeCacheStats, NodeIdRun, NodeSample};
 use crate::config::{CompiledConfig, RuntimeConfig};
-use crate::metadata::MetadataAvailability;
+use crate::metadata::{MetadataAvailability, MetadataObservations};
 use crate::pipeline::{
     observe_skipped_block, BlockProcessor, NodesOnlyProcessor, ObservedElements, PrefilterScope,
     StandardProcessor, WayStore,
@@ -289,6 +289,9 @@ pub(crate) fn pass0_scan_relations(
                         return Ok(());
                     }
                     let mut local_ids: Vec<i64> = Vec::new();
+                    // Counted per block and added once, not per relation.
+                    let observations =
+                        metadata_availability.map(|_| MetadataObservations::default());
                     for element in block.elements() {
                         if let Element::Relation(rel) = element {
                             let tags = crate::utils::build_tag_map(rel.tags());
@@ -298,7 +301,7 @@ pub(crate) fn pass0_scan_relations(
                                 &tags,
                                 config,
                                 &mut metadata,
-                                metadata_availability,
+                                observations.as_ref(),
                             )
                             .is_empty()
                             {
@@ -315,6 +318,11 @@ pub(crate) fn pass0_scan_relations(
                                 progress_ref.inc(1);
                             }
                         }
+                    }
+                    if let (Some(totals), Some(observations)) =
+                        (metadata_availability, observations.as_ref())
+                    {
+                        totals.record_all(observations);
                     }
                     if !local_ids.is_empty() {
                         let mut set = way_ids_ref.lock().unwrap();

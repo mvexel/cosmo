@@ -1,4 +1,5 @@
 use osmpbf::{DenseNodeInfo, Info};
+use std::cell::Cell;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use time::format_description::well_known::Rfc3339;
@@ -104,43 +105,50 @@ pub struct MetadataAvailabilitySnapshot {
     pub with_nonzero_uid: u64,
 }
 
-/// Observations gathered locally (for instance over one block) before being
-/// added to a shared [`MetadataAvailability`] in one step.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Observations gathered locally, over one block on one thread, before being
+/// added to a shared [`MetadataAvailability`] in one step. Both the normal
+/// per-element path and the skipped-block path count here, so the shared
+/// counters are written once per block, never per element.
+///
+/// Counting takes `&self`: the per-element code hands the accumulator to
+/// nested closures that already hold other borrows.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MetadataObservations {
-    inspected: u64,
-    with_timestamp: u64,
-    with_user_name: u64,
-    with_nonzero_uid: u64,
+    inspected: Cell<u64>,
+    with_timestamp: Cell<u64>,
+    with_user_name: Cell<u64>,
+    with_nonzero_uid: Cell<u64>,
 }
 
 impl MetadataObservations {
-    pub fn observe(&mut self, metadata: Option<&MetadataFields>) {
-        self.inspected += 1;
+    pub fn observe(&self, metadata: Option<&MetadataFields>) {
+        let count = |counter: &Cell<u64>| counter.set(counter.get() + 1);
+        count(&self.inspected);
 
         let Some(metadata) = metadata else {
             return;
         };
 
         if metadata.timestamp_millis.is_some() {
-            self.with_timestamp += 1;
+            count(&self.with_timestamp);
         }
         if metadata
             .user
             .as_deref()
             .is_some_and(|user| !user.is_empty())
         {
-            self.with_user_name += 1;
+            count(&self.with_user_name);
         }
         if metadata.uid.is_some_and(|uid| uid != 0) {
-            self.with_nonzero_uid += 1;
+            count(&self.with_nonzero_uid);
         }
     }
 }
 
 impl MetadataAvailability {
+    #[cfg(test)]
     pub fn record(&self, metadata: Option<&MetadataFields>) {
-        let mut observations = MetadataObservations::default();
+        let observations = MetadataObservations::default();
         observations.observe(metadata);
         self.record_all(&observations);
     }
@@ -149,10 +157,10 @@ impl MetadataAvailability {
     /// observed element.
     pub fn record_all(&self, observations: &MetadataObservations) {
         for (counter, count) in [
-            (&self.inspected, observations.inspected),
-            (&self.with_timestamp, observations.with_timestamp),
-            (&self.with_user_name, observations.with_user_name),
-            (&self.with_nonzero_uid, observations.with_nonzero_uid),
+            (&self.inspected, observations.inspected.get()),
+            (&self.with_timestamp, observations.with_timestamp.get()),
+            (&self.with_user_name, observations.with_user_name.get()),
+            (&self.with_nonzero_uid, observations.with_nonzero_uid.get()),
         ] {
             if count > 0 {
                 counter.fetch_add(count, Ordering::Relaxed);
@@ -359,12 +367,16 @@ mod tests {
 
         let individually = MetadataAvailability::default();
         let batched = MetadataAvailability::default();
-        let mut observations = MetadataObservations::default();
-        for element in &elements {
-            individually.record(element.as_ref());
-            observations.observe(element.as_ref());
+        // One accumulator per block, added once per block, as the passes do.
+        for block in elements.chunks(3) {
+            let observations = MetadataObservations::default();
+            for element in block {
+                individually.record(element.as_ref());
+                observations.observe(element.as_ref());
+            }
+            batched.record_all(&observations);
         }
-        batched.record_all(&observations);
+        batched.record_all(&MetadataObservations::default());
 
         assert_eq!(batched.snapshot(), individually.snapshot());
         assert_eq!(
