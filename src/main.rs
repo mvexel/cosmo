@@ -8,6 +8,7 @@ mod mapping;
 mod metadata;
 mod multipolygon;
 mod pipeline;
+mod resources;
 mod sinks;
 mod storage;
 mod utils;
@@ -106,6 +107,10 @@ fn run(cli: Cli) -> Result<()> {
             .init();
     }
 
+    // Peak memory is reported by the commands that end with `completed`.
+    if !matches!(cli.command, Commands::Validate(_)) {
+        resources::start();
+    }
     match cli.command {
         Commands::Validate(args) => run_validate(args),
         Commands::Convert(args) => run_convert(args, cli.verbose),
@@ -143,7 +148,8 @@ fn run_index_nodes(args: IndexNodesArgs) -> Result<()> {
     if events::enabled() {
         // `completed` is the terminal record: nothing is emitted after it.
         events::emit(serde_json::json!({
-            "event": "completed", "elapsed_seconds": elapsed.as_secs_f64(), "node_cache": report
+            "event": "completed", "elapsed_seconds": elapsed.as_secs_f64(), "node_cache": report,
+            "resources": resources::finish()
         }));
     } else {
         println!("{report:#}");
@@ -444,7 +450,8 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             "format": format.metadata().canonical_name,
             "elapsed_seconds": elapsed.as_secs_f64(), "artifacts": artifacts,
             "missing_node_refs": missing_nodes.missing_node_refs,
-            "ways_with_missing_nodes": missing_nodes.ways_with_missing_nodes
+            "ways_with_missing_nodes": missing_nodes.ways_with_missing_nodes,
+            "resources": resources::finish()
         });
         if let Some(manifest) = manifest {
             manifest.finish(&completion)?;

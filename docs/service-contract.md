@@ -162,10 +162,42 @@ Terminal record of a successful `convert`; nothing is emitted after it.
 - `missing_node_refs`, `ways_with_missing_nodes`: integers, always present, both
   `0` for a run in which every way node was found. See
   [Missing way nodes](#missing-way-nodes).
+- `resources`: an object, always present, with the peak memory of the cosmo
+  process. See [Peak memory](#peak-memory).
+
+```json
+{"event":"completed","schema_version":1,"cosmo_version":"0.3.0","format":"geoparquet","elapsed_seconds":12.8,"artifacts":[{"table":"roads","path":"out/roads.parquet","features":39850,"bytes":4521984}],"missing_node_refs":0,"ways_with_missing_nodes":0,"resources":{"peak_rss_bytes":63438848,"peak_rss_anon_bytes":41943040,"peak_rss_file_bytes":20971520,"peak_rss_shmem_bytes":0}}
+```
 
 A successful `index-nodes` also ends with `completed`, carrying
-`elapsed_seconds` and a `node_cache` object instead of `format`/`artifacts`;
-see [Persisted node cache](#persisted-node-cache).
+`elapsed_seconds`, `resources` and a `node_cache` object instead of
+`format`/`artifacts`; see [Persisted node cache](#persisted-node-cache).
+
+#### Peak memory
+
+`resources` reports how much memory the process used, so that a caller can
+size memory limits from real jobs. All values are bytes of resident memory of
+the cosmo process itself.
+
+| Field | Meaning |
+|-------|---------|
+| `peak_rss_bytes` | The highest resident set size the process reached: the kernel's own high-water mark (`VmHWM` in `/proc/self/status`), read once at the end. Not sampled, so no spike is missed. |
+| `peak_rss_anon_bytes` | Highest sampled anonymous resident memory (`RssAnon`): heap and stacks, the part that cannot be reclaimed without swap. |
+| `peak_rss_file_bytes` | Highest sampled file-backed resident memory (`RssFile`): the executable and any mapped files, including the pages of a memory-mapped node cache (`dense` mode, or a `--node-cache-file`) that were resident at the time. The kernel can reclaim these under memory pressure. |
+| `peak_rss_shmem_bytes` | Highest sampled shared-memory resident memory (`RssShmem`); normally `0`. |
+
+- The three `anon`/`file`/`shmem` values are **sampled** once a second and once
+  more at the end, each keeping its own maximum. A spike shorter than a second
+  can be missed, and a run shorter than a second is described by very few
+  samples. The three maxima need not occur at the same moment, so their sum can
+  exceed `peak_rss_bytes`.
+- Every field is an integer or `null`. All four are `null` on platforms other
+  than Linux. On Linux a field is `null` if it could not be read (for example a
+  kernel that does not report the `Rss*` breakdown); reading memory never fails
+  a run.
+- The same object is in the manifest, which is the `completed` record.
+- Memory of other processes is not included, and neither is page cache that is
+  not mapped into the process (ordinary reads of the input, written outputs).
 
 There are **no checksums** of outputs in `completed` or the manifest. The service computes
 digests of the artifacts it publishes.
@@ -432,7 +464,7 @@ second, unnamed temporary file holds its block index in the same directory
 `indexed_nodes` progress with a `null` total, and ends with:
 
 ```json
-{"event":"completed","elapsed_seconds":41.2,"node_cache":{"path":"region.nodecache","bytes":49908096,"format_version":1,"layout":"sparse","codec":null,"block_size":null,"file_sha256":"<64 hex>","node_count":3119000,"max_node_id":12345678901,"input_bytes":123456789,"input_sample_digest":"<64 hex>","input_sha256":null},"schema_version":1,"cosmo_version":"0.3.0"}
+{"event":"completed","elapsed_seconds":41.2,"node_cache":{"path":"region.nodecache","bytes":49908096,"format_version":1,"layout":"sparse","codec":null,"block_size":null,"file_sha256":"<64 hex>","node_count":3119000,"max_node_id":12345678901,"input_bytes":123456789,"input_sample_digest":"<64 hex>","input_sha256":null},"resources":{"peak_rss_bytes":212860928,"peak_rss_anon_bytes":158334976,"peak_rss_file_bytes":52428800,"peak_rss_shmem_bytes":0},"schema_version":1,"cosmo_version":"0.3.0"}
 ```
 
 `layout` is `sparse` or `compressed`; `codec` (`for` or `delta`) and

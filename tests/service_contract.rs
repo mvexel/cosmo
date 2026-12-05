@@ -1729,3 +1729,100 @@ fn full_verification_walks_the_file_and_reports_its_digest() {
         .unwrap();
     assert_eq!(failure(&usage, 2)["code"], "invalid_arguments");
 }
+
+/// The `resources` object of a `completed` record: all four fields, numbers
+/// on Linux and null elsewhere.
+fn assert_resources(completed: &Value) {
+    let resources = completed["resources"]
+        .as_object()
+        .unwrap_or_else(|| panic!("no resources object: {completed}"));
+    let fields = [
+        "peak_rss_bytes",
+        "peak_rss_anon_bytes",
+        "peak_rss_file_bytes",
+        "peak_rss_shmem_bytes",
+    ];
+    assert_eq!(resources.len(), fields.len(), "{resources:?}");
+    for field in fields {
+        assert!(resources.contains_key(field), "{field}: {resources:?}");
+    }
+    if cfg!(target_os = "linux") {
+        let bytes = |field: &str| {
+            resources[field]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{field} is not an integer: {resources:?}"))
+        };
+        let peak = bytes("peak_rss_bytes");
+        let (anon, file) = (bytes("peak_rss_anon_bytes"), bytes("peak_rss_file_bytes"));
+        assert!(peak > 0 && anon > 0 && file > 0, "{resources:?}");
+        assert!(peak >= anon.max(file), "{resources:?}");
+        // Shared memory is normally not used at all: zero is a real value.
+        assert!(bytes("peak_rss_shmem_bytes") <= peak, "{resources:?}");
+    } else {
+        for field in fields {
+            assert!(resources[field].is_null(), "{field}: {resources:?}");
+        }
+    }
+}
+
+#[test]
+fn completed_and_manifest_report_peak_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), FILTERS);
+    let manifest = dir.path().join("manifest.json");
+    let output = convert(&filters, &dir.path().join("out.geojsonl"), &manifest)
+        .output()
+        .unwrap();
+    let records = events(&output);
+    assert!(output.status.success(), "{records:?}");
+    let completed = records.last().unwrap();
+    assert_eq!(completed["event"], "completed");
+    assert_resources(completed);
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(completed["resources"], manifest["resources"]);
+    assert_eq!(completed, &manifest);
+
+    // The manifest carries it without --json-events too.
+    let plain_manifest = dir.path().join("plain.json");
+    let plain = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+        .args(["convert", "--format", "geojsonl", "--input"])
+        .arg(fixture())
+        .arg("--filters")
+        .arg(&filters)
+        .arg("--output")
+        .arg(dir.path().join("plain.geojsonl"))
+        .arg("--manifest")
+        .arg(&plain_manifest)
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    let plain_manifest: Value =
+        serde_json::from_slice(&fs::read(&plain_manifest).unwrap()).unwrap();
+    assert_resources(&plain_manifest);
+
+    // index-nodes ends with the same object.
+    let built = index_nodes(&fixture(), &dir.path().join("fixture.nodecache"))
+        .output()
+        .unwrap();
+    let records = events(&built);
+    assert!(built.status.success(), "{records:?}");
+    let completed = records.last().unwrap();
+    assert_eq!(completed["event"], "completed");
+    assert_resources(completed);
+
+    // A failed run has no resources and is not held up by the sampler.
+    let started = std::time::Instant::now();
+    let failed = convert(
+        &filters,
+        &dir.path().join("missing-dir/out.geojsonl"),
+        &dir.path().join("never.json"),
+    )
+    .output()
+    .unwrap();
+    assert!(!failed.status.success());
+    let records = events(&failed);
+    let last = records.last().unwrap();
+    assert_eq!(last["event"], "failed");
+    assert!(last.get("resources").is_none());
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}
