@@ -292,13 +292,16 @@ pub(crate) fn pass0_scan_relations(
                     // Counted per block and added once, not per relation.
                     let observations =
                         metadata_availability.map(|_| MetadataObservations::default());
+                    // Tags are read in place: no relation needs an owned map here.
+                    let mut tags = crate::pipeline::TagBuffer::new();
                     for element in block.elements() {
                         if let Element::Relation(rel) = element {
-                            let tags = crate::utils::build_tag_map(rel.tags());
+                            tags.clear();
+                            tags.extend(rel.tags());
                             let mut metadata = None;
                             if !crate::pipeline::selecting_relation_tables(
                                 &rel,
-                                &tags,
+                                tags.as_slice(),
                                 config,
                                 &mut metadata,
                                 observations.as_ref(),

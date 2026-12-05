@@ -77,8 +77,10 @@ impl FromStr for MetadataField {
     }
 }
 
+/// The user name is borrowed from the block's string table: building the
+/// fields of an element allocates nothing.
 #[derive(Debug, Clone)]
-pub struct MetadataFields {
+pub struct MetadataFields<'a> {
     pub id: i64,
     pub element_type: ElementType,
     pub visible: Option<bool>,
@@ -86,7 +88,7 @@ pub struct MetadataFields {
     pub changeset: Option<i64>,
     pub timestamp_millis: Option<i64>,
     pub uid: Option<i64>,
-    pub user: Option<String>,
+    pub user: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -132,11 +134,7 @@ impl MetadataObservations {
         if metadata.timestamp_millis.is_some() {
             count(&self.with_timestamp);
         }
-        if metadata
-            .user
-            .as_deref()
-            .is_some_and(|user| !user.is_empty())
-        {
+        if metadata.user.is_some_and(|user| !user.is_empty()) {
             count(&self.with_user_name);
         }
         if metadata.uid.is_some_and(|uid| uid != 0) {
@@ -199,7 +197,11 @@ impl MetadataAvailabilitySnapshot {
     }
 }
 
-pub fn build_metadata_from_info(id: i64, element_type: ElementType, info: &Info) -> MetadataFields {
+pub fn build_metadata_from_info<'a>(
+    id: i64,
+    element_type: ElementType,
+    info: &Info<'a>,
+) -> MetadataFields<'a> {
     MetadataFields {
         id,
         element_type,
@@ -208,14 +210,11 @@ pub fn build_metadata_from_info(id: i64, element_type: ElementType, info: &Info)
         changeset: info.changeset(),
         timestamp_millis: info.milli_timestamp(),
         uid: info.uid().map(i64::from),
-        user: info
-            .user()
-            .and_then(|user| user.ok())
-            .map(|s| s.to_string()),
+        user: info.user().and_then(|user| user.ok()),
     }
 }
 
-pub fn build_metadata_from_dense_info(id: i64, info: &DenseNodeInfo) -> MetadataFields {
+pub fn build_metadata_from_dense_info<'a>(id: i64, info: &DenseNodeInfo<'a>) -> MetadataFields<'a> {
     MetadataFields {
         id,
         element_type: ElementType::Node,
@@ -224,7 +223,7 @@ pub fn build_metadata_from_dense_info(id: i64, info: &DenseNodeInfo) -> Metadata
         changeset: Some(info.changeset()),
         timestamp_millis: Some(info.milli_timestamp()),
         uid: Some(i64::from(info.uid())),
-        user: info.user().ok().map(|s| s.to_string()),
+        user: info.user().ok(),
     }
 }
 
@@ -247,7 +246,21 @@ pub fn metadata_value_string(
         MetadataField::Changeset => meta.changeset.map(|v| v.to_string()),
         MetadataField::Timestamp => meta.timestamp_millis.and_then(format_timestamp_millis),
         MetadataField::Uid => meta.uid.map(|v| v.to_string()),
-        MetadataField::User => meta.user.clone(),
+        MetadataField::User => meta.user.map(str::to_string),
+    }
+}
+
+/// The value of a string-valued field (`type`, `user`) without allocating;
+/// `None` for the other fields, which [`metadata_value_string`] formats.
+pub fn metadata_value_str<'a>(
+    field: MetadataField,
+    metadata: Option<&MetadataFields<'a>>,
+) -> Option<&'a str> {
+    let meta = metadata?;
+    match field {
+        MetadataField::Type => Some(meta.element_type.as_str()),
+        MetadataField::User => meta.user,
+        _ => None,
     }
 }
 
@@ -273,7 +286,7 @@ pub fn metadata_value_exists(field: MetadataField, metadata: Option<&MetadataFie
         MetadataField::Changeset => metadata.and_then(|m| m.changeset).is_some(),
         MetadataField::Timestamp => metadata.and_then(|m| m.timestamp_millis).is_some(),
         MetadataField::Uid => metadata.and_then(|m| m.uid).is_some(),
-        MetadataField::User => metadata.and_then(|m| m.user.as_deref()).is_some(),
+        MetadataField::User => metadata.and_then(|m| m.user).is_some(),
     }
 }
 
@@ -287,7 +300,7 @@ pub fn extract_meta_value(key: &str, metadata: Option<&MetadataFields>) -> Optio
 mod tests {
     use super::*;
 
-    fn metadata() -> MetadataFields {
+    fn metadata() -> MetadataFields<'static> {
         MetadataFields {
             id: 42,
             element_type: ElementType::Way,
@@ -296,7 +309,7 @@ mod tests {
             changeset: Some(99),
             timestamp_millis: Some(1_704_067_200_000),
             uid: Some(7),
-            user: Some("Jane Doe".to_string()),
+            user: Some("Jane Doe"),
         }
     }
 
@@ -333,6 +346,36 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_string_values_agree_with_formatted_ones() {
+        let meta = metadata();
+        let mut anonymous = metadata();
+        anonymous.user = None;
+        for field in [
+            MetadataField::Id,
+            MetadataField::Type,
+            MetadataField::Visible,
+            MetadataField::Version,
+            MetadataField::Changeset,
+            MetadataField::Timestamp,
+            MetadataField::Uid,
+            MetadataField::User,
+        ] {
+            for metadata in [Some(&meta), Some(&anonymous), None] {
+                let borrowed = metadata_value_str(field, metadata);
+                if field.kind() == MetadataFieldKind::String {
+                    assert_eq!(
+                        borrowed.map(str::to_string),
+                        metadata_value_string(field, metadata),
+                        "{field:?}"
+                    );
+                } else {
+                    assert_eq!(borrowed, None, "{field:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rejects_unknown_metadata_field() {
         let err = "unknown".parse::<MetadataField>().unwrap_err();
 
@@ -345,7 +388,7 @@ mod tests {
     fn detects_stripped_user_names_when_timestamps_are_present() {
         let stats = MetadataAvailability::default();
         let mut meta = metadata();
-        meta.user = Some(String::new());
+        meta.user = Some("");
         meta.uid = Some(7);
 
         stats.record(Some(&meta));
@@ -357,7 +400,7 @@ mod tests {
     #[test]
     fn batched_observations_equal_individual_records() {
         let mut stripped = metadata();
-        stripped.user = Some(String::new());
+        stripped.user = Some("");
         stripped.uid = Some(0);
         let mut bare = metadata();
         bare.timestamp_millis = None;

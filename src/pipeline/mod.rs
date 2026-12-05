@@ -6,6 +6,7 @@ use geo::algorithm::winding_order::Winding;
 use geo_types::{Geometry, LineString, Point, Polygon, Rect};
 use osmpbf::{Element, PrimitiveBlock, RelMemberType};
 use serde_json::{Map, Value};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use crate::config::{
     ClosedWayMode, ColumnSource, CompiledColumn, CompiledConfig, RuntimeConfig, WayGeometryMode,
 };
-use crate::dsl::{evaluate_filter, evaluate_filter_with_context, FilterContext};
+use crate::dsl::{evaluate_filter, evaluate_filter_with_context, FilterContext, TagSource};
 use crate::expr::{cel_value_to_string, evaluate_cel};
 use crate::mapping::evaluate_mapping;
 use crate::metadata::{
@@ -248,9 +249,46 @@ pub fn build_feature_row(
     }
 }
 
-fn table_filter_matches(
+/// Tag pairs borrowed from a block; one buffer is reused for every element.
+pub(crate) type TagBuffer<'b> = Vec<(&'b str, &'b str)>;
+
+/// The tags of one element. Filters read the pairs borrowed from the block;
+/// the owned map that rows, mappings and expressions need is built only for
+/// an element some table selected.
+struct ElementTags<'v, 'b> {
+    pairs: &'v [(&'b str, &'b str)],
+    owned: OnceCell<HashMap<String, String>>,
+}
+
+impl<'v, 'b> ElementTags<'v, 'b> {
+    fn read(buffer: &'v mut TagBuffer<'b>, tags: impl Iterator<Item = (&'b str, &'b str)>) -> Self {
+        buffer.clear();
+        buffer.extend(tags);
+        Self {
+            pairs: buffer,
+            owned: OnceCell::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    fn owned(&self) -> &HashMap<String, String> {
+        self.owned
+            .get_or_init(|| build_tag_map(self.pairs.iter().copied()))
+    }
+}
+
+impl TagSource for ElementTags<'_, '_> {
+    fn tag(&self, key: &str) -> Option<&str> {
+        self.pairs.tag(key)
+    }
+}
+
+fn table_filter_matches<T: TagSource + ?Sized>(
     table: &crate::config::CompiledTable,
-    tags: &HashMap<String, String>,
+    tags: &T,
     metadata: Option<&MetadataFields>,
 ) -> bool {
     if table.filter_uses_metadata {
@@ -261,11 +299,11 @@ fn table_filter_matches(
 }
 
 /// Use the same selection in the relation pre-scan and feature extraction.
-pub(crate) fn selecting_relation_tables<'a>(
-    rel: &osmpbf::Relation<'_>,
-    tags: &HashMap<String, String>,
+pub(crate) fn selecting_relation_tables<'a, 'b, T: TagSource + ?Sized>(
+    rel: &osmpbf::Relation<'b>,
+    tags: &T,
     config: &'a CompiledConfig,
-    metadata: &mut Option<MetadataFields>,
+    metadata: &mut Option<MetadataFields<'b>>,
     metadata_availability: Option<&MetadataObservations>,
 ) -> Vec<(&'a String, &'a crate::config::CompiledTable)> {
     if !crate::multipolygon::is_area_relation(tags) {
@@ -310,11 +348,11 @@ fn observe_metadata(
     }
 }
 
-fn get_or_insert_observed_metadata<'a>(
-    metadata: &'a mut Option<MetadataFields>,
+fn get_or_insert_observed_metadata<'a, 'b>(
+    metadata: &'a mut Option<MetadataFields<'b>>,
     metadata_availability: Option<&MetadataObservations>,
-    build: impl FnOnce() -> MetadataFields,
-) -> &'a MetadataFields {
+    build: impl FnOnce() -> MetadataFields<'b>,
+) -> &'a MetadataFields<'b> {
     if metadata.is_none() {
         let value = build();
         observe_metadata(metadata_availability, Some(&value));
@@ -368,6 +406,7 @@ pub(crate) fn observe_skipped_block(
 
     // Counted locally and added once: the shared counters are contended.
     let observations = MetadataObservations::default();
+    let mut tags = TagBuffer::new();
     for element in block.elements() {
         match element {
             Element::Node(node) if nodes => {
@@ -385,13 +424,14 @@ pub(crate) fn observe_skipped_block(
                 observations.observe(Some(&metadata));
             }
             // Only area relations reach the table filters.
-            Element::Relation(rel)
-                if relations
-                    && crate::multipolygon::is_area_relation(&build_tag_map(rel.tags())) =>
-            {
-                let metadata =
-                    build_metadata_from_info(rel.id(), ElementType::Relation, &rel.info());
-                observations.observe(Some(&metadata));
+            Element::Relation(rel) if relations => {
+                tags.clear();
+                tags.extend(rel.tags());
+                if crate::multipolygon::is_area_relation(tags.as_slice()) {
+                    let metadata =
+                        build_metadata_from_info(rel.id(), ElementType::Relation, &rel.info());
+                    observations.observe(Some(&metadata));
+                }
             }
             _ => {}
         }
@@ -506,11 +546,25 @@ pub fn process_block_collect(
     let metadata_totals = metadata_availability;
     let metadata_observations = metadata_totals.map(|_| MetadataObservations::default());
     let metadata_availability = metadata_observations.as_ref();
+    // Untagged elements (most nodes) are skipped outright unless some table
+    // could select one.
+    let untagged_nodes_may_match = config
+        .tables
+        .values()
+        .any(|table| table.geometry.node && table.may_match_untagged);
+    let untagged_ways_may_match = config
+        .tables
+        .values()
+        .any(|table| table.geometry.processes_ways() && table.may_match_untagged);
+    let mut tag_buffer = TagBuffer::new();
 
     for element in block.elements() {
         match element {
             Element::Node(node) => {
-                let tag_map = build_tag_map(node.tags());
+                let tag_map = ElementTags::read(&mut tag_buffer, node.tags());
+                if tag_map.is_empty() && !untagged_nodes_may_match {
+                    continue;
+                }
                 let mut metadata: Option<MetadataFields> = None;
 
                 // Evaluate ALL table filters
@@ -551,7 +605,7 @@ pub fn process_block_collect(
                             };
                             let row = build_feature_row(
                                 geometry,
-                                &tag_map,
+                                tag_map.owned(),
                                 &table.columns,
                                 runtime,
                                 row_metadata,
@@ -564,7 +618,10 @@ pub fn process_block_collect(
                 }
             }
             Element::DenseNode(node) => {
-                let tag_map = build_tag_map(node.tags());
+                let tag_map = ElementTags::read(&mut tag_buffer, node.tags());
+                if tag_map.is_empty() && !untagged_nodes_may_match {
+                    continue;
+                }
                 let mut metadata: Option<MetadataFields> = None;
                 let mut metadata_loaded = false;
 
@@ -603,7 +660,7 @@ pub fn process_block_collect(
                             };
                             let row = build_feature_row(
                                 geometry,
-                                &tag_map,
+                                tag_map.owned(),
                                 &table.columns,
                                 runtime,
                                 row_metadata,
@@ -616,7 +673,10 @@ pub fn process_block_collect(
                 }
             }
             Element::Way(way) => {
-                let tag_map = build_tag_map(way.tags());
+                let tag_map = ElementTags::read(&mut tag_buffer, way.tags());
+                if tag_map.is_empty() && !untagged_ways_may_match {
+                    continue;
+                }
                 let mut metadata: Option<MetadataFields> = None;
 
                 for (table_name, table) in &config.tables {
@@ -689,7 +749,7 @@ pub fn process_block_collect(
                                 };
                                 let row = build_feature_row(
                                     geometry,
-                                    &tag_map,
+                                    tag_map.owned(),
                                     &table.columns,
                                     runtime,
                                     row_metadata,
@@ -703,7 +763,7 @@ pub fn process_block_collect(
                 }
             }
             Element::Relation(rel) => {
-                let tag_map = build_tag_map(rel.tags());
+                let tag_map = ElementTags::read(&mut tag_buffer, rel.tags());
                 let mut metadata = None;
                 let tables = selecting_relation_tables(
                     &rel,
@@ -749,7 +809,7 @@ pub fn process_block_collect(
                     };
                     let row = build_feature_row(
                         geometry.clone(),
-                        &tag_map,
+                        tag_map.owned(),
                         &table.columns,
                         runtime,
                         row_metadata,
@@ -796,11 +856,21 @@ pub fn process_block_nodes_only_collect(
     let metadata_totals = metadata_availability;
     let metadata_observations = metadata_totals.map(|_| MetadataObservations::default());
     let metadata_availability = metadata_observations.as_ref();
+    // Untagged nodes (most of them) are skipped outright unless some table
+    // could select one.
+    let untagged_nodes_may_match = config
+        .tables
+        .values()
+        .any(|table| table.geometry.node && table.may_match_untagged);
+    let mut tag_buffer = TagBuffer::new();
 
     for element in block.elements() {
         match element {
             Element::Node(node) => {
-                let tag_map = build_tag_map(node.tags());
+                let tag_map = ElementTags::read(&mut tag_buffer, node.tags());
+                if tag_map.is_empty() && !untagged_nodes_may_match {
+                    continue;
+                }
                 let mut metadata: Option<MetadataFields> = None;
 
                 for (table_name, table) in &config.tables {
@@ -840,7 +910,7 @@ pub fn process_block_nodes_only_collect(
                             };
                             let row = build_feature_row(
                                 geometry,
-                                &tag_map,
+                                tag_map.owned(),
                                 &table.columns,
                                 runtime,
                                 row_metadata,
@@ -853,7 +923,10 @@ pub fn process_block_nodes_only_collect(
                 }
             }
             Element::DenseNode(node) => {
-                let tag_map = build_tag_map(node.tags());
+                let tag_map = ElementTags::read(&mut tag_buffer, node.tags());
+                if tag_map.is_empty() && !untagged_nodes_may_match {
+                    continue;
+                }
                 let mut metadata: Option<MetadataFields> = None;
                 let mut metadata_loaded = false;
 
@@ -892,7 +965,7 @@ pub fn process_block_nodes_only_collect(
                             };
                             let row = build_feature_row(
                                 geometry,
-                                &tag_map,
+                                tag_map.owned(),
                                 &table.columns,
                                 runtime,
                                 row_metadata,
@@ -1047,7 +1120,7 @@ mod tests {
             changeset: Some(2),
             timestamp_millis: Some(1_704_067_200_000),
             uid: Some(3),
-            user: Some("tester".to_string()),
+            user: Some("tester"),
         };
         let mut tables = HashMap::new();
         tables.insert(
@@ -1094,7 +1167,7 @@ mod tests {
             changeset: Some(2),
             timestamp_millis: Some(1_704_067_200_000),
             uid: Some(3),
-            user: Some("tester".to_string()),
+            user: Some("tester"),
         };
         let mut tables = HashMap::new();
         tables.insert(

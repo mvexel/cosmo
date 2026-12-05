@@ -587,6 +587,11 @@ pub struct CompiledTable {
     /// `filter.uses_metadata()`, computed once: the extraction passes ask for
     /// every element.
     pub filter_uses_metadata: bool,
+    /// Whether the filter can select an element that has no tags. False only
+    /// when the filter does not read metadata and rejects an empty tag set,
+    /// which is then true of every untagged element; the extraction passes
+    /// skip those without evaluating anything.
+    pub may_match_untagged: bool,
     pub columns: Vec<CompiledColumn>,
     pub geometry: GeometryConfig,
 }
@@ -599,9 +604,13 @@ impl CompiledTable {
         columns: Vec<CompiledColumn>,
         geometry: GeometryConfig,
     ) -> Self {
+        let filter_uses_metadata = filter.uses_metadata();
+        let no_tags: &[(&str, &str)] = &[];
         Self {
             name,
-            filter_uses_metadata: filter.uses_metadata(),
+            filter_uses_metadata,
+            may_match_untagged: filter_uses_metadata
+                || crate::dsl::evaluate_filter(&filter, no_tags),
             filter,
             columns,
             geometry,
@@ -1046,6 +1055,44 @@ table:
         };
         assert!(err.contains("Unknown metadata field 'meta:unknown'"));
         assert!(err.contains("supported fields"));
+    }
+
+    #[test]
+    fn compiled_tables_know_whether_untagged_elements_can_match() {
+        let table = |filter: &str| {
+            CompiledTable::new(
+                "t".to_string(),
+                crate::dsl::parse_filter(filter).unwrap(),
+                Vec::new(),
+                GeometryConfig::default(),
+            )
+        };
+        for filter in ["amenity", "highway=primary & !name", "lanes>=2", "a | b=c"] {
+            let table = table(filter);
+            assert!(!table.may_match_untagged, "{filter}");
+            assert!(!table.filter_uses_metadata, "{filter}");
+        }
+        // Tag filters an empty tag set satisfies.
+        for filter in ["!name", "!(highway=primary)", "amenity | !name"] {
+            assert!(table(filter).may_match_untagged, "{filter}");
+        }
+        // Metadata decides: never skipped, whatever the tag part says.
+        for filter in [
+            "meta:version>=2",
+            "amenity | meta:user=x",
+            "amenity & meta:version>=2",
+        ] {
+            let table = table(filter);
+            assert!(table.may_match_untagged, "{filter}");
+            assert!(table.filter_uses_metadata, "{filter}");
+        }
+        let all = CompiledTable::new(
+            "t".to_string(),
+            FilterAst::True,
+            Vec::new(),
+            GeometryConfig::default(),
+        );
+        assert!(all.may_match_untagged);
     }
 
     #[test]

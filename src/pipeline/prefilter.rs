@@ -674,7 +674,7 @@ mod tests {
 
     struct Element {
         tags: HashMap<String, String>,
-        metadata: Option<MetadataFields>,
+        metadata: Option<MetadataFields<'static>>,
     }
 
     impl Element {
@@ -685,8 +685,8 @@ mod tests {
                 strings.insert(key.clone());
                 strings.insert(value.clone());
             }
-            if let Some(user) = self.metadata.as_ref().and_then(|m| m.user.clone()) {
-                strings.insert(user);
+            if let Some(user) = self.metadata.as_ref().and_then(|m| m.user) {
+                strings.insert(user.to_string());
             }
             strings
         }
@@ -706,7 +706,7 @@ mod tests {
             changeset: Some(1),
             timestamp_millis: (rng.below(4) != 0).then_some(1000),
             uid: Some(rng.below(2) as i64),
-            user: (rng.below(4) != 0).then(|| rng.pick(&USERS).to_string()),
+            user: (rng.below(4) != 0).then(|| rng.pick(&USERS)),
         });
         Element { tags, metadata }
     }
