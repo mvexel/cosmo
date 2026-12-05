@@ -251,6 +251,94 @@ table:
     let _ = std::fs::remove_file(&output_path);
 }
 
+/// The values of string column `name` of a Parquet file, in row order.
+fn parquet_string_column(path: &Path, name: &str) -> Vec<Option<String>> {
+    use arrow_array::{Array, StringArray};
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        std::fs::File::open(path).expect("open parquet"),
+    )
+    .expect("parquet reader")
+    .build()
+    .expect("parquet batches");
+    let mut values = Vec::new();
+    for batch in reader {
+        let batch = batch.expect("parquet batch");
+        let column = batch.column_by_name(name).expect("column exists");
+        let column = column
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("string column");
+        values.extend(column.iter().map(|value| value.map(str::to_owned)));
+    }
+    values
+}
+
+#[test]
+fn parquet_json_columns_hold_the_json_that_geojsonl_embeds() {
+    let filters = r#"
+tables:
+  features:
+    filter: "amenity | highway | building"
+    geometry:
+      node: true
+      way: linestring
+      closed_way: polygon
+      relation: true
+    columns:
+      - name: tags
+        source: tags
+        type: json
+      - name: meta
+        source: meta
+        type: json
+      - name: refs
+        source: refs
+        type: json
+      - name: payload
+        source: 'const:{"b":[1,{"z":null}],"a":"é"}'
+        type: json
+      - name: tags_text
+        source: tags
+"#;
+    let features = parse_features(&run_cosmo(filters));
+    let mut output_path = std::env::temp_dir();
+    output_path.push(format!("cosmo_test_json_{}.parquet", std::process::id()));
+    run_cosmo_to_file(filters, "parquet", &output_path);
+
+    let mut seen_refs = 0;
+    let mut seen_without_refs = 0;
+    for name in ["tags", "meta", "refs", "payload", "tags_text"] {
+        let texts = parquet_string_column(&output_path, name);
+        assert_eq!(texts.len(), features.len(), "{name}: one value per feature");
+        assert!(!texts.is_empty());
+        for (text, feature) in texts.iter().zip(&features) {
+            let property = get_property(feature, name);
+            match (text, property) {
+                (Some(text), Some(property)) => {
+                    let parsed: Value = serde_json::from_str(text).expect("valid JSON text");
+                    assert_eq!(&parsed, property, "{name}");
+                    // Byte for byte what GeoJSONL embeds: compact, keys sorted.
+                    assert_eq!(text, &serde_json::to_string(property).unwrap(), "{name}");
+                    if name == "refs" {
+                        seen_refs += 1;
+                    }
+                }
+                // NULL exactly where GeoJSONL has no such property.
+                (None, None) => {
+                    assert_eq!(name, "refs", "only refs can be absent");
+                    seen_without_refs += 1;
+                }
+                (text, property) => {
+                    panic!("{name}: parquet {text:?} but geojsonl {property:?}")
+                }
+            }
+        }
+    }
+    assert!(seen_refs > 0, "ways have refs");
+    assert!(seen_without_refs > 0, "nodes have no refs");
+    let _ = std::fs::remove_file(&output_path);
+}
+
 #[test]
 fn legacy_geoparquet_flag_applies_to_single_and_multiple_tables() {
     use parquet::file::reader::{FileReader, SerializedFileReader};

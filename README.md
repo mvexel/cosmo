@@ -250,7 +250,7 @@ Row groups hold 1,048,576 rows by default. Pass `--parquet-row-group-rows N` (at
 
 Optional bounding boxes, covering columns, and geospatial statistics are not currently emitted.
 
-GeoParquet writes only declared columns plus `geometry` by default. When `--all-tags` is enabled, it also writes a `properties` JSON column containing the extra tag payload.
+GeoParquet writes only declared columns plus `geometry` by default. When `--all-tags` is enabled, it also writes a `properties` JSON column containing the extra tag payload. A `type: json` column (`tags`, `meta`, `refs`, a JSON `const:`) is a UTF-8 string column holding the compact JSON text of the value, the same text GeoJSONL embeds, with object keys sorted; it is NULL only when the element has no such value (`refs` of a node). Parse it in the reader, for example `tags::JSON` in DuckDB.
 
 **Note:** GeoParquet output is not spatially sorted. For best performance, sort with DuckDB's Hilbert function. See [CloudNativeGeo best practices](https://cloudnativegeo.org/blog/2025/01/using-duckdbs-hilbert-function-with-geoparquet/).
 

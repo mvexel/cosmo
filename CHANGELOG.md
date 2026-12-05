@@ -46,6 +46,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **JSON columns were empty in GeoParquet.** A column with source `tags`, `meta` or `refs`, or a `const:` of `type: json`, was NULL in every row of GeoParquet output, in this and all earlier versions including 0.3.0; GeoJSON, GeoJSONL, MapRoulette and CSV output had the values. The GeoParquet column now holds the compact JSON text of the value, byte for byte what GeoJSONL embeds, with object keys sorted, in the UTF-8 string column the file already declared (the schema is unchanged, and there is no Parquet JSON annotation). It is NULL only when the element has no such value, such as `refs` of a node. GeoParquet files of tables with such columns therefore change; files of tables without them are the same bytes as before. The `properties` column of `--all-tags` was not affected.
 - A multi-table table name such as `../x` could place an output file outside the output directory.
 - Two tables whose names differ only by simple case (such as `a` and `A`) silently wrote the same file on case-insensitive filesystems. Names that collide only under Unicode normalization or full case folding are not yet detected.
 
