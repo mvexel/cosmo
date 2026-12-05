@@ -642,7 +642,7 @@ fn build_relation_geometry(
     let assembled = crate::multipolygon::assemble(&members, &mut |id| {
         u64::try_from(id).ok().and_then(|id| nodes.get(id))
     })?;
-    let mut polygons = assembled.to_geo();
+    let mut polygons = assembled.into_geo();
     // Preserve the existing output type for single-outer relations.
     if polygons.0.len() == 1 {
         polygons
@@ -973,7 +973,19 @@ fn process_elements<'a>(
                     continue;
                 }
                 let member_ids: Vec<i64> = rel.members().map(|m| m.member_id).collect();
-                for (table_name, table) in tables {
+                // The last table takes the geometry and the member list;
+                // only a relation selected by several tables is copied.
+                let mut shared = Some((geometry, member_ids));
+                let last_table = tables.len() - 1;
+                for (position, (table_name, table)) in tables.into_iter().enumerate() {
+                    let owned = if position == last_table {
+                        shared.take()
+                    } else {
+                        shared.clone()
+                    };
+                    let Some((geometry, member_ids)) = owned else {
+                        break;
+                    };
                     let row_metadata = if columns_need_metadata(&table.columns) {
                         Some(get_or_insert_observed_metadata(
                             &mut metadata,
@@ -990,12 +1002,12 @@ fn process_elements<'a>(
                         None
                     };
                     let row = build_feature_row(
-                        geometry.clone(),
+                        geometry,
                         tag_map.owned(),
                         &table.columns,
                         runtime,
                         row_metadata,
-                        Some(member_ids.clone()),
+                        Some(member_ids),
                         config,
                     );
                     rows.push((table_name.clone(), row));
