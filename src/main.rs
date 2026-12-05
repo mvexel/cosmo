@@ -134,7 +134,7 @@ fn run_index_nodes(args: IndexNodesArgs) -> Result<()> {
     }
     let start = std::time::Instant::now();
     let info = if args.verify.is_some() {
-        verify_node_cache(path, &args.input)?
+        verify_node_cache(path, &args.input, args.full)?
     } else {
         index_nodes(&args.input, path, args.input_sha256, args.build_layout()?)?
     };

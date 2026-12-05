@@ -1350,8 +1350,12 @@ fn index_nodes_verify_runs_the_job_check_and_writes_nothing() {
         .output()
         .unwrap();
     assert!(built.status.success(), "{:?}", events(&built));
-    let build_report = events(&built).last().unwrap()["node_cache"].clone();
+    let mut build_report = events(&built).last().unwrap()["node_cache"].clone();
     let bytes = fs::read(&cache).unwrap();
+    // The build reports the digest of the file it published; a plain --verify
+    // does not read the file and reports null.
+    assert_eq!(build_report["file_sha256"], sha256_hex(&bytes));
+    build_report["file_sha256"] = Value::Null;
 
     // Read-only file in a read-only directory, and an empty scratch directory.
     #[cfg(unix)]
@@ -1508,7 +1512,17 @@ fn compressed_node_cache_layouts_are_reported_and_give_identical_output() {
         // --verify reports the same object, read from the file.
         let verified = index_nodes_verify(&fixture, &cache).output().unwrap();
         assert!(verified.status.success(), "{name}");
-        assert_eq!(events(&verified).last().unwrap()["node_cache"], report);
+        let mut unhashed = report.clone();
+        unhashed["file_sha256"] = Value::Null;
+        assert_eq!(events(&verified).last().unwrap()["node_cache"], unhashed);
+        // --verify --full walks the file and reports the digest the build did.
+        assert_eq!(report["file_sha256"], sha256_hex(&bytes), "{name}");
+        let full = index_nodes_verify(&fixture, &cache)
+            .arg("--full")
+            .output()
+            .unwrap();
+        assert!(full.status.success(), "{name}: {:?}", events(&full));
+        assert_eq!(events(&full).last().unwrap()["node_cache"], report);
 
         for (work, filters, reference) in &references {
             let out = work.join(format!("{name}.geojsonl"));
@@ -1542,6 +1556,21 @@ fn compressed_node_cache_layouts_are_reported_and_give_identical_output() {
             .unwrap()
             .status
             .success());
+        // ... but the full verification finds it and says where.
+        full_verify_fails(&fixture, &damaged_cache, "block 19: its offsets");
+        // So does a flipped bit in a block header's field width.
+        let block_20 =
+            4096 + u64::from_le_bytes(bytes[entry..entry + 8].try_into().unwrap()) as usize;
+        let mut damaged = bytes.clone();
+        damaged[block_20 + 8] ^= 1;
+        let header_damaged = dir.path().join("header-damaged.nodecache");
+        fs::write(&header_damaged, damaged).unwrap();
+        assert!(index_nodes_verify(&fixture, &header_damaged)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        full_verify_fails(&fixture, &header_damaged, "block 20: it does not decode");
         let (work, filters, _) = &references[0];
         let manifest = work.join(format!("{name}-damaged.json"));
         let output = convert_plain(&fixture, filters, &work.join("damaged.geojsonl"))
@@ -1559,7 +1588,11 @@ fn compressed_node_cache_layouts_are_reported_and_give_identical_output() {
         );
         assert!(failed["message"].as_str().unwrap().contains("corrupt"));
         assert!(!manifest.exists(), "{name}");
-        assert!(!phases(&events(&output)).contains(&"finalizing_outputs"));
+        // The late failure: extraction ran, nothing was finalized or completed.
+        let run = events(&output);
+        assert!(phases(&run).contains(&"extracting_features"), "{name}");
+        assert!(!phases(&run).contains(&"finalizing_outputs"), "{name}");
+        assert!(!run.iter().any(|e| e["event"] == "completed"), "{name}");
     }
 
     // Codec options describe the compressed layout only.
@@ -1596,4 +1629,99 @@ fn compressed_node_cache_layouts_are_reported_and_give_identical_output() {
         .output()
         .unwrap();
     assert_eq!(failure(&output, 2)["code"], "invalid_arguments");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `index-nodes --verify FILE --full` must fail with `node_cache_unusable`
+/// and a message that locates the damage without naming IDs.
+fn full_verify_fails(input: &Path, cache: &Path, expected: &str) {
+    let output = index_nodes_verify(input, cache)
+        .arg("--full")
+        .output()
+        .unwrap();
+    let failed = failure(&output, 1);
+    assert_eq!(
+        (&failed["code"], &failed["class"]),
+        (&"node_cache_unusable".into(), &"environment".into()),
+        "{expected}"
+    );
+    let message = failed["message"].as_str().unwrap();
+    assert!(
+        message.contains("failed full verification") && message.contains(expected),
+        "expected {expected:?} in {message:?}"
+    );
+    assert!(!events(&output).iter().any(|e| e["event"] == "completed"));
+}
+
+#[test]
+fn full_verification_walks_the_file_and_reports_its_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = fixture();
+    let cache = dir.path().join("sparse.nodecache");
+    let built = index_nodes(&fixture, &cache).output().unwrap();
+    assert!(built.status.success(), "{:?}", events(&built));
+    let report = events(&built).last().unwrap()["node_cache"].clone();
+    let bytes = fs::read(&cache).unwrap();
+    assert_eq!(report["file_sha256"], sha256_hex(&bytes));
+
+    // Read-only, like the plain check: nothing is created anywhere.
+    let scratch = dir.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let full = index_nodes_verify(&fixture, &cache)
+        .arg("--full")
+        .env("TMPDIR", &scratch)
+        .current_dir(&scratch)
+        .output()
+        .unwrap();
+    assert!(full.status.success(), "{:?}", events(&full));
+    let run = events(&full);
+    assert!(phases(&run).is_empty() && counter_ids(&run).is_empty());
+    assert_eq!(run.last().unwrap()["event"], "completed");
+    assert_eq!(run.last().unwrap()["node_cache"], report);
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    assert_eq!(fs::read(&cache).unwrap(), bytes);
+
+    // Two neighbouring entries swapped in the middle of a sparse file: the
+    // right length, the right first and last entry, so the plain check passes.
+    let mut swapped = bytes.clone();
+    let (a, b) = (4096 + 1000 * 16, 4096 + 1001 * 16);
+    swapped.copy_within(b..b + 16, a);
+    swapped[b..b + 16].copy_from_slice(&bytes[a..a + 16]);
+    let swapped_cache = dir.path().join("swapped.nodecache");
+    fs::write(&swapped_cache, swapped).unwrap();
+    let plain = index_nodes_verify(&fixture, &swapped_cache)
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    assert!(events(&plain).last().unwrap()["node_cache"]["file_sha256"].is_null());
+    full_verify_fails(&fixture, &swapped_cache, "entry 1001:");
+
+    // A flipped coordinate bit is structurally valid: --full passes, and the
+    // digest it reports no longer matches the one stored at build time.
+    let mut flipped = bytes.clone();
+    flipped[4096 + 500 * 16 + 9] ^= 1;
+    let flipped_cache = dir.path().join("flipped.nodecache");
+    fs::write(&flipped_cache, &flipped).unwrap();
+    let full = index_nodes_verify(&fixture, &flipped_cache)
+        .arg("--full")
+        .output()
+        .unwrap();
+    assert!(full.status.success());
+    let digest = events(&full).last().unwrap()["node_cache"]["file_sha256"].clone();
+    assert_eq!(digest, sha256_hex(&flipped));
+    assert_ne!(digest, report["file_sha256"]);
+
+    // --full is a mode of --verify.
+    let usage = index_nodes(&fixture, &dir.path().join("x.nodecache"))
+        .arg("--full")
+        .output()
+        .unwrap();
+    assert_eq!(failure(&usage, 2)["code"], "invalid_arguments");
 }

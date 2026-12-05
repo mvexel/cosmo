@@ -40,14 +40,24 @@ fn require_input(input: &Path) -> Result<()> {
 }
 
 /// `index-nodes --verify`: the check `convert --node-cache-file` runs before
-/// a job, and nothing else. Opens both files read-only and writes nothing.
-pub fn verify_node_cache(cache: &Path, input: &Path) -> Result<NodeCacheInfo> {
+/// a job and, with `full`, a walk over the whole payload plus the SHA-256 of
+/// the file. Opens both files read-only and writes nothing.
+pub fn verify_node_cache(cache: &Path, input: &Path, full: bool) -> Result<NodeCacheInfo> {
     require_input(input)?;
     let store = NodeStoreReader::open_persisted(cache, input)?;
-    store
+    let mut info = store
         .persisted_info()
         .cloned()
-        .context("Node cache: opened store is not a persisted cache")
+        .context("Node cache: opened store is not a persisted cache")?;
+    if full {
+        let digest = store
+            .verify_persisted_full()
+            .context("Node cache: opened store is not a persisted cache")?
+            .with_context(|| format!("Node cache file {} cannot be used", cache.display()))
+            .map_err(crate::failure::node_cache_unusable)?;
+        info.file_sha256 = Some(digest);
+    }
+    Ok(info)
 }
 
 /// Build a node cache file for `input` in `layout` and publish it at `output`.
@@ -195,6 +205,7 @@ pub fn node_cache_report(path: &Path, info: &NodeCacheInfo) -> serde_json::Value
         "layout": info.layout(),
         "codec": info.codec(),
         "block_size": info.block_size(),
+        "file_sha256": info.file_sha256.as_ref().map(|digest| hex(digest)),
         "node_count": info.node_count,
         "max_node_id": info.max_node_id,
         "input_bytes": info.input.len,
@@ -369,7 +380,21 @@ mod tests {
 
             let cache = dir.path().join(format!("{case}.nodecache"));
             let info = index_nodes(path, &cache, false, NodeCacheLayout::Sparse).unwrap();
-            assert_eq!(verify_node_cache(&cache, path).unwrap(), info, "{label}");
+            // A full verification reproduces the build's report, digest included.
+            assert!(info.file_sha256.is_some(), "{label}");
+            assert_eq!(
+                verify_node_cache(&cache, path, true).unwrap(),
+                info,
+                "{label}"
+            );
+            assert_eq!(
+                verify_node_cache(&cache, path, false).unwrap(),
+                NodeCacheInfo {
+                    file_sha256: None,
+                    ..info.clone()
+                },
+                "{label}"
+            );
             assert_eq!(info.node_count, 200, "{label}");
             let persisted = NodeStoreReader::open_persisted(&cache, path).unwrap();
 

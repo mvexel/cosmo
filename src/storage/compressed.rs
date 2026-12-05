@@ -96,6 +96,7 @@
 //! neighbours); any `u64` ID and any `i32` coordinate pair is representable.
 
 use anyhow::{anyhow, Context, Result};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -843,6 +844,125 @@ impl CompressedReader {
         Ok(())
     }
 
+    /// Full verification: decode every block and check it against the block
+    /// index, its neighbours and the header. The error names the block.
+    ///
+    /// After this passes, every stored node ID is known to be found by the
+    /// lookup code (frame of reference: each ID is looked up; delta: the last
+    /// ID of each block, which makes the lookup decode the whole block), IDs
+    /// strictly increase through the file, every block has exactly the length
+    /// and node count the header implies, and INDEX, TOP, the sentinel and
+    /// the zero bytes after the data are as the writer makes them.
+    pub(super) fn verify_blocks(&self, bytes: &[u8]) -> std::result::Result<(), String> {
+        let index = &bytes[self.index.clone()];
+        let top = &bytes[self.top.clone()];
+        let data = &bytes[self.data.clone()];
+        let entry_size = INDEX_ENTRY_SIZE as usize;
+        let sentinel = self.block_count * entry_size;
+        if u64_at(index, sentinel) != u64::MAX
+            || u64_at(index, sentinel + 8) != self.data_len as u64
+        {
+            return Err("block index: the sentinel entry is wrong".to_owned());
+        }
+        if bytes[HEADER_LEN + self.data_len..self.index.start]
+            .iter()
+            .any(|&byte| byte != 0)
+        {
+            return Err("the padding after the last block is not zero".to_owned());
+        }
+        if self.block_count == 0 {
+            return Ok(());
+        }
+        if u64_at(index, 8) != 0 {
+            return Err("block 0: it does not start at the beginning of the data".to_owned());
+        }
+        for group in 0..top.len() / 8 {
+            let block = group * self.top_stride;
+            if u64_at(top, group * 8) != u64_at(index, block * entry_size) {
+                return Err(format!(
+                    "top index entry {group}: it differs from the first node ID of block {block}"
+                ));
+            }
+        }
+        let failed = (0..self.block_count)
+            .into_par_iter()
+            .with_min_len(256)
+            .map_init(Vec::new, |nodes, block| {
+                self.verify_block(index, data, block, nodes)
+                    .err()
+                    .map(|what| format!("block {block}: {what}"))
+            })
+            .find_map_first(|failed| failed);
+        match failed {
+            Some(what) => Err(what),
+            None => Ok(()),
+        }
+    }
+
+    fn verify_block(
+        &self,
+        index: &[u8],
+        data: &[u8],
+        number: usize,
+        nodes: &mut Vec<(u64, i32, i32)>,
+    ) -> std::result::Result<(), &'static str> {
+        let entry = number * INDEX_ENTRY_SIZE as usize;
+        let (start, end) = (u64_at(index, entry + 8), u64_at(index, entry + 24));
+        if start > end || end > self.data_len as u64 {
+            return Err("its offsets in the block index are out of order or beyond the data");
+        }
+        let is_last = number + 1 == self.block_count;
+        let block = BlockRef {
+            first_id: u64_at(index, entry),
+            start: start as usize,
+            end: end as usize,
+            len: if is_last {
+                self.last_block_len
+            } else {
+                self.block_size
+            },
+        };
+        nodes.clear();
+        let decoded = match self.codec {
+            Codec::For => decode_for(data, &block, nodes),
+            Codec::Delta => decode_delta(data, &block, nodes),
+        };
+        if decoded.is_err() || nodes.len() != block.len {
+            return Err("it does not decode to the node count and byte length the index gives it");
+        }
+        if nodes.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err("its node IDs are not strictly increasing");
+        }
+        let last = nodes[nodes.len() - 1];
+        if number == 0 && block.first_id != self.min_id {
+            return Err("its first node ID is not the header's minimum");
+        }
+        if is_last {
+            if last.0 != self.max_id {
+                return Err("its last node ID is not the header's maximum");
+            }
+        } else if last.0 >= u64_at(index, entry + INDEX_ENTRY_SIZE as usize) {
+            return Err("its last node ID is not below the first node ID of the next block");
+        }
+        // The decoders above are separate from the lookup code; hold the two
+        // against each other so that neither can accept what the other does not.
+        let agrees = |&(id, lon, lat): &(u64, i32, i32)| {
+            let found = match self.codec {
+                Codec::For => lookup_for(data, &block, id),
+                Codec::Delta => lookup_delta(data, &block, id),
+            };
+            matches!(found, Ok(Some(coords)) if coords == (lon, lat))
+        };
+        let consistent = match self.codec {
+            Codec::For => nodes.iter().all(agrees),
+            Codec::Delta => agrees(&nodes[0]) && agrees(&last),
+        };
+        if !consistent {
+            return Err("a node it stores is not found by a lookup");
+        }
+        Ok(())
+    }
+
     pub(super) fn is_corrupt(&self) -> bool {
         self.corrupt.load(Ordering::Relaxed)
     }
@@ -1077,6 +1197,115 @@ fn lookup_delta(data: &[u8], block: &BlockRef, id: u64) -> Checked<Option<(i32, 
         return Err(Corrupt);
     }
     Ok(None)
+}
+
+/// Every node of a frame-of-reference block, for full verification.
+fn decode_for(data: &[u8], block: &BlockRef, out: &mut Vec<(u64, i32, i32)>) -> Checked<()> {
+    let header = data
+        .get(block.start..block.start + FOR_HEADER_LEN)
+        .ok_or(Corrupt)?;
+    let min_lon = i32::from_le_bytes(array_at(header, 0)) as i64;
+    let min_lat = i32::from_le_bytes(array_at(header, 4)) as i64;
+    let (w_lon, w_lat, id_mode) = (header[8] as u32, header[9] as u32, header[10]);
+    if w_lon > 32 || w_lat > 32 {
+        return Err(Corrupt);
+    }
+    let ids_start = block.start + FOR_HEADER_LEN;
+    let rest = block.len - 1;
+    let mut ids = Vec::with_capacity(block.len);
+    let id_at = |offset: u64| block.first_id.checked_add(offset).ok_or(Corrupt);
+    let ids_len = match id_mode {
+        0 => {
+            for k in 0..block.len {
+                ids.push(id_at(k as u64)?);
+            }
+            0
+        }
+        1..=64 => {
+            let width = id_mode as u32;
+            ids.push(block.first_id);
+            for k in 0..rest {
+                let offset = read_bits_wide(data, ids_start * 8 + k * width as usize, width)?;
+                ids.push(id_at(offset)?);
+            }
+            (rest * width as usize).div_ceil(8)
+        }
+        ID_MODE_BITMAP => {
+            let span = data.get(ids_start..ids_start + 2).ok_or(Corrupt)?;
+            let span = u16::from_le_bytes(array_at(span, 0)) as usize;
+            let bitmap = data
+                .get(ids_start + 2..ids_start + 2 + span / 8 + 1)
+                .ok_or(Corrupt)?;
+            let is_set = |bit: usize| bitmap[bit / 8] >> (bit % 8) & 1 == 1;
+            // The span is exactly first..=last, and nothing is set beyond it.
+            if !is_set(0) || !is_set(span) || (span + 1..bitmap.len() * 8).any(is_set) {
+                return Err(Corrupt);
+            }
+            for bit in (0..=span).filter(|&bit| is_set(bit)) {
+                ids.push(id_at(bit as u64)?);
+            }
+            bitmap.len() + 2
+        }
+        _ => return Err(Corrupt),
+    };
+    let coords_start = ids_start + ids_len;
+    let entry_bits = (w_lon + w_lat) as usize;
+    if ids.len() != block.len || coords_start + (block.len * entry_bits).div_ceil(8) != block.end {
+        return Err(Corrupt);
+    }
+    for (k, id) in ids.into_iter().enumerate() {
+        let bit = coords_start * 8 + k * entry_bits;
+        let lon = min_lon + read_bits(data, bit, w_lon)? as i64;
+        let lat = min_lat + read_bits(data, bit + w_lon as usize, w_lat)? as i64;
+        let (lon, lat) = coordinates(lon, lat)?.ok_or(Corrupt)?;
+        out.push((id, lon, lat));
+    }
+    Ok(())
+}
+
+/// Every node of a delta block, for full verification.
+fn decode_delta(data: &[u8], block: &BlockRef, out: &mut Vec<(u64, i32, i32)>) -> Checked<()> {
+    let body = block.start + DELTA_HEADER_LEN;
+    if body > block.end {
+        return Err(Corrupt);
+    }
+    let header = data.get(block.start..body).ok_or(Corrupt)?;
+    let mut lon = i32::from_le_bytes(array_at(header, 0)) as i64;
+    let mut lat = i32::from_le_bytes(array_at(header, 4)) as i64;
+    let mut current = block.first_id;
+    out.push((current, lon as i32, lat as i32));
+    let end_bit = block.end * 8;
+    let mut bit = body * 8;
+    let mut remaining = block.len - 1;
+    while remaining > 0 {
+        let count = remaining.min(MINIBLOCK);
+        let widths = read_bits(data, bit, 18)? as u32;
+        let w_id = id_width_from_code(widths & 63);
+        let (w_lon, w_lat) = ((widths >> 6) & 63, (widths >> 12) & 63);
+        bit += 18;
+        if w_lon > 33 || w_lat > 33 || bit + count * (w_id + w_lon + w_lat) as usize > end_bit {
+            return Err(Corrupt);
+        }
+        for _ in 0..count {
+            let gap = read_bits_wide(data, bit, w_id)?;
+            bit += w_id as usize;
+            current = current
+                .checked_add(gap)
+                .and_then(|next| next.checked_add(1))
+                .ok_or(Corrupt)?;
+            lon += unzigzag(read_bits(data, bit, w_lon)?);
+            bit += w_lon as usize;
+            lat += unzigzag(read_bits(data, bit, w_lat)?);
+            bit += w_lat as usize;
+            let (lon, lat) = coordinates(lon, lat)?.ok_or(Corrupt)?;
+            out.push((current, lon, lat));
+        }
+        remaining -= count;
+    }
+    if bit.div_ceil(8) != block.end {
+        return Err(Corrupt);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

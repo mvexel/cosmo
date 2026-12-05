@@ -384,11 +384,14 @@ second, unnamed temporary file holds its block index in the same directory
 `indexed_nodes` progress with a `null` total, and ends with:
 
 ```json
-{"event":"completed","elapsed_seconds":41.2,"node_cache":{"path":"region.nodecache","bytes":49908096,"format_version":1,"layout":"sparse","codec":null,"block_size":null,"node_count":3119000,"max_node_id":12345678901,"input_bytes":123456789,"input_sample_digest":"<64 hex>","input_sha256":null},"schema_version":1,"cosmo_version":"0.3.0"}
+{"event":"completed","elapsed_seconds":41.2,"node_cache":{"path":"region.nodecache","bytes":49908096,"format_version":1,"layout":"sparse","codec":null,"block_size":null,"file_sha256":"<64 hex>","node_count":3119000,"max_node_id":12345678901,"input_bytes":123456789,"input_sample_digest":"<64 hex>","input_sha256":null},"schema_version":1,"cosmo_version":"0.3.0"}
 ```
 
 `layout` is `sparse` or `compressed`; `codec` (`for` or `delta`) and
 `block_size` describe a compressed file and are `null` for a sparse one.
+`file_sha256` is the SHA-256 of the published cache file, as `sha256sum`
+prints it: store it at ingest and compare it later with any tool. (The build
+reads the finished file back once to compute it, before the rename.)
 `input_bytes` and `input_sample_digest` are the identity recorded in the file
 (below); `input_sha256` is `null` unless `--input-sha256` was given. Without
 `--json-events` the `node_cache` object is printed to stdout. Failures use code
@@ -409,9 +412,44 @@ with the layout options (the layout is read from the file).
 On success it emits no phases or progress and ends with the same `completed`
 record as a build: `node_cache` describes the file as its header records it
 (`path` is the `--verify` path; `input_sha256` is the digest stored at build
-time, or `null`; it is reported, not recomputed). On failure it ends with
+time, or `null`; it is reported, not recomputed; `file_sha256` is `null`,
+because the file is not read). On failure it ends with
 `failed`, code `node_cache_unusable`, class `environment`, and the same message
 a job would get. A missing input file is `indexing_failed`/`environment`.
+
+### Full verification: `index-nodes --verify FILE --full`
+
+```sh
+cosmo --json-events index-nodes --input region.osm.pbf --verify region.nodecache --full
+```
+
+For ingest and after copying a cache file between hosts, not per job: it reads
+the whole file (through a read-only mapping, on `--jobs` threads), so its cost
+is proportional to the file size. Nothing is created or written. It
+
+1. runs the check above;
+2. walks the payload. Sparse: node IDs strictly increase from entry to entry.
+   Compressed: every block decodes to exactly the node count and byte length
+   the block index and header give it; node IDs strictly increase within and
+   across blocks, starting at the header's minimum and ending at its maximum;
+   every block index entry, top-level index entry and the index sentinel agree
+   with the blocks they point at; the bytes the writer leaves zero after the
+   data are zero; and the stored nodes are found again by the lookup code
+   jobs use;
+3. computes the SHA-256 of the whole cache file.
+
+On success the `completed` record is the one the build emitted, including
+`file_sha256` (now computed from the file as it is, not read from anywhere:
+the file does not contain its own digest). On failure it ends with `failed`,
+code `node_cache_unusable`, class `environment`; the message is
+`... failed full verification: ` followed by what is wrong and where, e.g.
+`block 19: its offsets in the block index are out of order or beyond the data`
+or `entry 1001: its node ID is not above the previous entry's`. Blocks and
+entries are numbered from 0; no node IDs or coordinates are printed. No digest
+is reported for a file that fails. `--full` is only valid with `--verify`.
+
+A sparse file built from an input in which a node ID repeats builds and works
+(as before) but fails `--full`: its entries are not strictly increasing.
 
 ### Using: `convert --node-cache-file PATH`
 
@@ -454,6 +492,25 @@ Neither modification times nor paths are part of the identity; a copy or rename
 of the same input matches. The failure `message` states the expected and found
 length and sample digest. It is for operator logs only.
 
+**What each level of checking catches.**
+
+| Check | Cost | Catches | Does not catch |
+|---|---|---|---|
+| Open (`convert --node-cache-file`, `--verify`) | O(1), a few MiB of reads | truncation or extra bytes, a damaged or foreign header, an unsupported version/layout/codec, a cache built from another input, damage to the first or last entry or to the ends of the block index | anything else inside the payload |
+| `--verify --full` | reads the whole file | additionally, structural damage anywhere: entries or blocks out of order, a block whose length, field widths or ID encoding contradict the index, damaged index or top-level entries | damage that leaves the structure valid: a flipped bit inside a coordinate, or inside a node ID that still sorts between its neighbours |
+| `file_sha256` from `--full` (or `sha256sum`) compared with the value the build reported | same read | any change to the file at all | nothing, provided the stored digest is trustworthy |
+
+So the complete check after a copy is `--verify --full` plus comparing its
+`file_sha256` with the stored one; `--full` alone cannot see a coordinate that
+changed. Jobs run only the first row.
+
+**Late failure.** A corrupt block found by a lookup during a job (compressed
+layout only, next paragraph) ends the run with `failed`, code
+`node_cache_unusable`, class `environment`, after the `extracting_features`
+phase: there is no `finalizing_outputs` phase, no `completed` record and no
+manifest, and output files written so far may exist and are not valid results
+(remove the attempt directory, as for any failed attempt).
+
 **What this does not prove.** The sample digest is not a content hash: an input
 of identical length that differs only outside the sampled windows is accepted.
 Snapshots from different days differ in length and throughout, so they are
@@ -466,8 +523,9 @@ lookup answer "node missing", is logged once, and fails the run after
 extraction with `node_cache_unusable`, class `environment`: outputs written so
 far are incomplete, are not finalized, and no manifest is written. This is the
 one case in which `node_cache_unusable` arrives after phases have run and
-output files exist. The service should verify full digests of both files where it
-stores them, and must never modify or truncate a cache file that running jobs
+output files exist. The service should run `--verify --full` and compare
+`file_sha256` wherever it stores or receives a cache file, verify the input's
+full digest likewise, and must never modify or truncate a cache file that running jobs
 may have mapped (replace by rename instead): truncating a mapped file kills its
 readers with a bus error.
 

@@ -367,6 +367,15 @@ impl NodeStoreReader {
         }
     }
 
+    /// Walk and hash the whole persisted cache file; see
+    /// [`persisted`]. `None` when this reader is not a persisted file.
+    pub fn verify_persisted_full(&self) -> Option<Result<[u8; 32]>> {
+        match &self.inner {
+            NodeStoreReaderImpl::Persisted(store) => Some(store.verify_full()),
+            _ => None,
+        }
+    }
+
     /// An error (`node_cache_unusable`) if any lookup so far found the
     /// persisted cache file corrupt. Other stores have nothing to report.
     pub fn check_integrity(&self) -> Result<()> {

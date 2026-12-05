@@ -465,3 +465,107 @@ fn bit_fields_round_trip_at_every_width_and_alignment() {
         assert_eq!(unzigzag(zigzag(value)), value);
     }
 }
+
+#[test]
+fn full_verification_accepts_good_files_and_names_the_damaged_block() {
+    use crate::storage::persisted::sha256_file;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let full = |bytes: &[u8]| {
+        let path = dir.join("probe");
+        std::fs::write(&path, bytes).unwrap();
+        // Every case below passes the O(1) open.
+        open(dir, &path)
+            .verify_persisted_full()
+            .unwrap()
+            .map_err(|error| format!("{error:#}"))
+    };
+    for (count, max_gap) in [
+        (1usize, 1u64),
+        (64, 1),
+        (65, 50),
+        (50_000, 30),
+        (50_000, 5_000),
+    ] {
+        let nodes = random_nodes(&mut Rng(17), count, max_gap, 1 << 14);
+        for codec in CODECS {
+            for block_size in [1, 5, 64, 1024] {
+                let layout = NodeCacheLayout::Compressed { codec, block_size };
+                let cache = build(dir, "good", layout, &nodes);
+                let digest = open(dir, &cache).verify_persisted_full().unwrap().unwrap();
+                assert_eq!(
+                    digest,
+                    sha256_file(&cache).unwrap(),
+                    "{codec:?} {block_size}"
+                );
+            }
+        }
+    }
+
+    let nodes = random_nodes(&mut Rng(3), 50_000, 30, 1 << 14);
+    for codec in CODECS {
+        let layout = NodeCacheLayout::Compressed {
+            codec,
+            block_size: 64,
+        };
+        let good = std::fs::read(build(dir, "good", layout, &nodes)).unwrap();
+        let index = u64_at(&good, 192) as usize;
+        let top = u64_at(&good, 208) as usize;
+        let block_at = |block: usize| HEADER_LEN + u64_at(&good, index + block * 16 + 8) as usize;
+        let expect = |bytes: &[u8], expected: &str| {
+            let message = full(bytes).unwrap_err();
+            assert!(
+                message.contains("failed full verification") && message.contains(expected),
+                "{codec:?}: expected {expected:?} in {message:?}"
+            );
+        };
+
+        // The offset of block 300 is also the end of block 299.
+        let mut bytes = good.clone();
+        bytes[index + 300 * 16 + 8..index + 300 * 16 + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        expect(&bytes, "block 299: its offsets");
+        // ... and one byte off is a block of the wrong length.
+        let mut bytes = good.clone();
+        bytes[index + 300 * 16 + 8] ^= 1;
+        expect(&bytes, "block 299: it does not decode");
+
+        // A first ID moved past the previous block's last ID.
+        let mut bytes = good.clone();
+        let lowered = nodes[399 * 64 + 63].0;
+        bytes[index + 400 * 16..index + 400 * 16 + 8].copy_from_slice(&lowered.to_le_bytes());
+        expect(&bytes, "block 399: its last node ID is not below");
+
+        // A TOP entry that no longer matches its block.
+        let mut bytes = good.clone();
+        bytes[top + 2 * 8] ^= 1;
+        expect(&bytes, "top index entry 2:");
+
+        // A width in a block header.
+        let mut bytes = good.clone();
+        bytes[block_at(100) + 8] ^= 1;
+        expect(&bytes, "block 100: it does not decode");
+
+        // A damaged ID inside a block: out of order, or no longer the maximum.
+        let mut bytes = good.clone();
+        let last_block = nodes.len() / 64;
+        let last_byte = block_at(last_block + 1) - 1;
+        // Not the final padding byte's business: flip in the middle instead.
+        let middle = (block_at(last_block) + last_byte) / 2;
+        bytes[middle] ^= 0xFF;
+        let outcome = full(&bytes);
+        assert!(
+            outcome.is_err() || outcome != full(&good),
+            "{codec:?}: damage is at least visible in the digest"
+        );
+
+        // Bytes after the data that the writer leaves zero.
+        let mut bytes = good.clone();
+        bytes[index - 1] = 1;
+        expect(&bytes, "padding");
+
+        // Structurally valid damage: a coordinate. Only the digest tells.
+        let mut bytes = good.clone();
+        bytes[block_at(7)] ^= 1;
+        assert_ne!(full(&bytes).unwrap(), full(&good).unwrap(), "{codec:?}");
+    }
+}

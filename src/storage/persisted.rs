@@ -57,9 +57,17 @@
 //! bytes in a file of the right length; and the sample digest is not a
 //! content hash of the input (see [`InputIdentity`]). The file must not be
 //! modified or truncated while a process has it mapped.
+//!
+//! [`PersistedNodeStore::verify_full`] (`index-nodes --verify FILE --full`)
+//! does read everything: it walks the payload, checking every structural
+//! property the layout has, and computes the SHA-256 of the file. A flipped
+//! bit inside a coordinate (or a node ID that stays in order) is structurally
+//! valid; only comparing that digest with the one reported by the build
+//! detects it.
 
 use anyhow::{anyhow, Context, Result};
 use memmap2::Mmap;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -192,6 +200,9 @@ pub struct NodeCacheInfo {
     /// Size of the whole cache file.
     pub file_len: u64,
     pub layout: NodeCacheLayout,
+    /// SHA-256 of the whole cache file: known after a build and after a full
+    /// verification, `None` after an ordinary open (which does not read it).
+    pub file_sha256: Option<[u8; 32]>,
     pub input: InputIdentity,
     /// SHA-256 of the whole input, when it was recorded at build time.
     pub input_sha256: Option<[u8; 32]>,
@@ -336,6 +347,7 @@ impl Header {
             node_count: self.node_count,
             max_node_id: self.max_node_id,
             file_len: HEADER_LEN as u64 + self.payload_len,
+            file_sha256: None,
             layout: match &self.compressed {
                 None => NodeCacheLayout::Sparse,
                 Some(geometry) => NodeCacheLayout::Compressed {
@@ -407,14 +419,16 @@ pub(super) fn create_temp_sibling(destination: &Path) -> Result<BufWriter<NamedT
     Ok(writer)
 }
 
-/// Write `header` over the placeholder, sync, and publish the temporary file
-/// under the destination name.
+/// Write `header` over the placeholder, hash the finished file, sync, and
+/// publish the temporary file under the destination name. The digest has to
+/// be taken by reading the file back: the header comes first in the file and
+/// is known last.
 pub(super) fn publish(
     writer: BufWriter<NamedTempFile>,
     header: &Header,
     destination: &Path,
 ) -> Result<NodeCacheInfo> {
-    let publish = move || -> Result<()> {
+    let publish = move || -> Result<[u8; 32]> {
         let mut temp = writer
             .into_inner()
             .map_err(|error| error.into_error())
@@ -423,16 +437,32 @@ pub(super) fn publish(
             .context("Cannot write node cache header")?;
         temp.write_all(&header.encode())
             .context("Cannot write node cache header")?;
+        temp.seek(SeekFrom::Start(0))
+            .context("Cannot read back node cache file")?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; MIB as usize];
+        loop {
+            let read = temp
+                .read(&mut buffer)
+                .context("Cannot read back node cache file")?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
         temp.as_file()
             .sync_all()
             .context("Cannot sync node cache file")?;
         temp.persist(destination)
             .map_err(|error| error.error)
             .with_context(|| format!("Cannot publish node cache {}", destination.display()))?;
-        Ok(())
+        Ok(hasher.finalize().into())
     };
-    publish().map_err(failure::environment)?;
-    Ok(header.info())
+    let file_sha256 = publish().map_err(failure::environment)?;
+    Ok(NodeCacheInfo {
+        file_sha256: Some(file_sha256),
+        ..header.info()
+    })
 }
 
 /// Writes a cache file next to its destination and publishes it atomically.
@@ -620,6 +650,50 @@ impl PersistedNodeStore {
         (u64_at(data, 0), i64::from_le_bytes(array_at(data, 8)))
     }
 
+    /// Read the whole file: check every structural property of the payload
+    /// and return the SHA-256 of the file. The error says what is wrong and
+    /// at which entry or block; the caller names the file and classifies.
+    pub(super) fn verify_full(&self) -> Result<[u8; 32]> {
+        let (walked, digest) = rayon::join(
+            || match &self.compressed {
+                Some(reader) => reader.verify_blocks(&self.mmap),
+                None => self.verify_sparse_entries(),
+            },
+            || -> [u8; 32] { Sha256::digest(&self.mmap[..]).into() },
+        );
+        walked.map_err(|what| anyhow!("failed full verification: {what}"))?;
+        Ok(digest)
+    }
+
+    /// Sparse layout: node IDs strictly increase from entry to entry. (That
+    /// the entries fill the payload and that the last ID is the header's
+    /// maximum was established at open.)
+    fn verify_sparse_entries(&self) -> std::result::Result<(), String> {
+        const CHUNK_ENTRIES: usize = 1 << 16;
+        let payload = &self.mmap[HEADER_LEN..];
+        let unordered = payload
+            .par_chunks(CHUNK_ENTRIES * SPARSE_ENTRY_SIZE)
+            .enumerate()
+            .find_map_first(|(chunk_index, chunk)| {
+                let base = chunk_index * CHUNK_ENTRIES;
+                let mut previous = (base > 0).then(|| self.entry(base as u64 - 1).0);
+                for (offset, entry) in chunk.chunks_exact(SPARSE_ENTRY_SIZE).enumerate() {
+                    let id = u64_at(entry, 0);
+                    if previous.is_some_and(|previous| id <= previous) {
+                        return Some(base + offset);
+                    }
+                    previous = Some(id);
+                }
+                None
+            });
+        match unordered {
+            Some(entry) => Err(format!(
+                "entry {entry}: its node ID is not above the previous entry's"
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// An error if a lookup met a block that contradicts the index or itself
     /// (compressed layout only; such a lookup answered "not found").
     pub(super) fn check_integrity(&self) -> Result<()> {
@@ -714,7 +788,17 @@ mod tests {
         }
         let sparse = sparse.finalize().unwrap();
         let persisted = NodeStoreReader::open_persisted(&cache, &input).unwrap();
-        assert_eq!(persisted.persisted_info(), Some(&info));
+        // The build knows the file's digest; an ordinary open does not read it.
+        assert_eq!(info.file_sha256, Some(sha256_file(&cache).unwrap()));
+        let opened = NodeCacheInfo {
+            file_sha256: None,
+            ..info.clone()
+        };
+        assert_eq!(persisted.persisted_info(), Some(&opened));
+        assert_eq!(
+            persisted.verify_persisted_full().unwrap().unwrap(),
+            sha256_file(&cache).unwrap()
+        );
         for id in [0, 1, 2, 3, 7, 8, 13_000_000_000, u64::MAX] {
             assert_eq!(persisted.get(id), sparse.get(id), "node {id}");
         }
@@ -814,6 +898,49 @@ mod tests {
         let last = good.len() - 16;
         payload[last] ^= 1;
         assert!(with(&payload).contains("corrupt payload"));
+    }
+
+    #[test]
+    fn full_verification_finds_entries_out_of_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = input_file(dir.path(), "in.pbf", 1000);
+        let cache = dir.path().join("in.nodecache");
+        build(&cache, &input, false);
+        let good = std::fs::read(&cache).unwrap();
+        let full = |bytes: &[u8]| {
+            let path = dir.path().join("probe.nodecache");
+            std::fs::write(&path, bytes).unwrap();
+            // The O(1) open accepts all of these.
+            let reader = NodeStoreReader::open_persisted(&path, &input).unwrap();
+            reader
+                .verify_persisted_full()
+                .unwrap()
+                .map_err(|error| format!("{error:#}"))
+        };
+        assert!(full(&good).is_ok());
+
+        // Entries 1 and 2 swapped: IDs 1, 7, 2, 13e9.
+        let mut swapped = good.clone();
+        let (a, b) = (HEADER_LEN + 16, HEADER_LEN + 32);
+        let first: [u8; 16] = array_at(&good, a);
+        swapped.copy_within(b..b + 16, a);
+        swapped[b..b + 16].copy_from_slice(&first);
+        let message = full(&swapped).unwrap_err();
+        assert!(
+            message.contains("failed full verification: entry 2:"),
+            "{message}"
+        );
+
+        // A repeated ID is not strictly increasing either.
+        let mut repeated = good.clone();
+        repeated.copy_within(a..a + 8, b);
+        let message = full(&repeated).unwrap_err();
+        assert!(message.contains("entry 2:"), "{message}");
+
+        // A flipped coordinate bit is structurally valid: only the digest differs.
+        let mut flipped = good.clone();
+        flipped[a + 9] ^= 4;
+        assert_ne!(full(&flipped).unwrap(), full(&good).unwrap());
     }
 
     #[test]

@@ -46,6 +46,11 @@ pub struct IndexNodesArgs {
     #[arg(long, value_name = "FILE", conflicts_with_all = ["output", "input_sha256"])]
     pub verify: Option<PathBuf>,
 
+    /// With --verify: also read the whole cache file, check every entry or block,
+    /// and report the SHA-256 of the file. For ingest and after copying, not per job
+    #[arg(long, requires = "verify", conflicts_with = "output")]
+    pub full: bool,
+
     /// Number of parallel jobs (default: all cores)
     #[arg(short, long, env = "COSMO_JOBS")]
     pub jobs: Option<usize>,
