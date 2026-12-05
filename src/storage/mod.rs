@@ -593,6 +593,33 @@ impl NodeStoreWriter {
         }
     }
 
+    /// For a store that is written as blocks of nodes which can be encoded
+    /// ahead of it (the compact cache): what [`encode_node_blocks`] needs
+    /// to know about its state to encode the blocks of the next batch.
+    /// `None` for the other stores.
+    pub fn block_phase(&self) -> Option<usize> {
+        match &self.inner {
+            NodeStoreWriterImpl::Compact(store) => Some(store.phase()),
+            _ => None,
+        }
+    }
+
+    /// [`Self::put_packed_batch`], with the whole blocks of the batch as
+    /// [`encode_node_blocks`] encoded them, if it did. The store is the
+    /// same with and without them, whatever state they were encoded for.
+    pub fn put_encoded_batch(
+        &mut self,
+        nodes: &[(u64, i64)],
+        encoded: Option<&EncodedNodeBlocks>,
+    ) -> Result<(), NodePutError> {
+        match (&mut self.inner, encoded) {
+            (NodeStoreWriterImpl::Compact(store), Some(encoded)) => {
+                store.put_encoded_batch(nodes, encoded)
+            }
+            _ => self.put_packed_batch(nodes),
+        }
+    }
+
     pub fn finalize(self) -> Result<NodeStoreReader> {
         match self.inner {
             NodeStoreWriterImpl::Sparse(store) => store.finalize(),
@@ -606,6 +633,18 @@ impl NodeStoreWriter {
         }
     }
 }
+
+/// The whole blocks of a batch of nodes, encoded for a store whose
+/// [`NodeStoreWriter::block_phase`] is `phase` when the batch reaches it, for
+/// [`NodeStoreWriter::put_encoded_batch`]. Encoding is most of the work of
+/// storing a node in the compact cache, and this part of it can run on the
+/// thread that decoded the nodes instead of the one thread that writes the
+/// store. `None` when the batch has no whole block to encode.
+pub fn encode_node_blocks(nodes: &[(u64, i64)], phase: usize) -> Option<EncodedNodeBlocks> {
+    compressed::encode_blocks(nodes, phase, compressed::DEFAULT_BLOCK_SIZE as usize)
+}
+
+pub use compressed::EncodedBlocks as EncodedNodeBlocks;
 
 /// A failed [`NodeStoreWriter::put_packed_batch`]: the node that could not be
 /// stored and why.
