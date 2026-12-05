@@ -343,6 +343,7 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Append the low `width` (at most 64) bits of `value`.
+    #[inline]
     fn put(&mut self, value: u64, width: u32) {
         if width > 32 {
             self.put_short(value & 0xFFFF_FFFF, 32);
@@ -352,21 +353,25 @@ impl<'a> BitWriter<'a> {
         }
     }
 
-    /// `width` at most 32, `value` already masked.
+    /// `width` at most 32, `value` already masked. Fewer than 32 bits are
+    /// pending between calls, so the accumulator never overflows.
+    #[inline]
     fn put_short(&mut self, value: u64, width: u32) {
         self.acc |= value << self.filled;
         self.filled += width;
-        while self.filled >= 8 {
-            self.out.push(self.acc as u8);
-            self.acc >>= 8;
-            self.filled -= 8;
+        if self.filled >= 32 {
+            self.out.extend_from_slice(&(self.acc as u32).to_le_bytes());
+            self.acc >>= 32;
+            self.filled -= 32;
         }
     }
 
     /// Pad with zero bits to a byte boundary.
-    fn finish(self) {
-        if self.filled > 0 {
+    fn finish(mut self) {
+        while self.filled > 0 {
             self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.filled = self.filled.saturating_sub(8);
         }
     }
 }
