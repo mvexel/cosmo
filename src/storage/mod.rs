@@ -2,6 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use memmap2::{Mmap, MmapMut, MmapOptions};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
@@ -131,7 +132,45 @@ struct DenseNodeStoreReader {
 
 #[derive(Clone)]
 struct MemoryNodeStore {
-    nodes: HashMap<u64, (i32, i32)>,
+    nodes: HashMap<u64, (i32, i32), BuildHasherDefault<NodeIdHasher>>,
+}
+
+/// Hasher for node IDs: one multiplication and a rotation.
+///
+/// The memory store hashes every node of the input once to insert it and
+/// once per way reference to look it up, and the standard SipHash was a
+/// large part of both. Node IDs are not attacker-chosen keys worth a keyed
+/// hash, and they are dense small integers, so multiplying by a large odd
+/// constant spreads them over the whole word; the rotation then moves the
+/// well-mixed high bits to the low end, where the table takes its bucket
+/// index from. The table still stores and compares the full ID, so the hash
+/// function has no influence on what a lookup returns.
+#[derive(Default)]
+struct NodeIdHasher(u64);
+
+const NODE_ID_HASH_MULTIPLIER: u64 = 0xF135_7AEA_2E62_A9C5;
+
+impl Hasher for NodeIdHasher {
+    #[inline]
+    fn write_u64(&mut self, id: u64) {
+        self.0 = (self.0 ^ id)
+            .wrapping_mul(NODE_ID_HASH_MULTIPLIER)
+            .rotate_left(26);
+    }
+
+    /// Only `u64` keys are hashed; kept correct for anything else.
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 impl NodeStoreWriter {
@@ -216,7 +255,7 @@ impl NodeStoreWriter {
     pub fn new_memory() -> Self {
         Self {
             inner: NodeStoreWriterImpl::Memory(MemoryNodeStore {
-                nodes: HashMap::new(),
+                nodes: HashMap::default(),
             }),
         }
     }
@@ -243,7 +282,8 @@ impl NodeStoreWriter {
                 each_put(nodes, |id, lat, lon| store.put(id, lat, lon))
             }
             NodeStoreWriterImpl::Memory(store) => {
-                each_put(nodes, |id, lat, lon| store.put(id, lat, lon))
+                store.put_batch(nodes);
+                Ok(())
             }
         }
     }
@@ -698,10 +738,19 @@ fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
 }
 
 impl MemoryNodeStore {
+    /// Insert a run of nodes; this store cannot fail.
+    fn put_batch(&mut self, nodes: &[(u64, f64, f64)]) {
+        self.nodes.reserve(nodes.len());
+        for &(id, lat, lon) in nodes {
+            let lat_fixed = (lat * SCALE_FACTOR) as i32;
+            let lon_fixed = (lon * SCALE_FACTOR) as i32;
+            self.nodes.insert(id, (lon_fixed, lat_fixed));
+        }
+    }
+
+    #[cfg(test)]
     fn put(&mut self, id: u64, lat: f64, lon: f64) -> Result<()> {
-        let lat_fixed = (lat * SCALE_FACTOR) as i32;
-        let lon_fixed = (lon * SCALE_FACTOR) as i32;
-        self.nodes.insert(id, (lon_fixed, lat_fixed));
+        self.put_batch(&[(id, lat, lon)]);
         Ok(())
     }
 
@@ -815,6 +864,54 @@ mod tests {
     // ============================================
     // Memory node store tests
     // ============================================
+
+    /// The node ID hasher only has to spread IDs out; whatever it returns,
+    /// the store must hold every ID it was given, including IDs that differ
+    /// only in high bits or by large powers of two.
+    #[test]
+    fn memory_store_keeps_ids_apart_with_the_node_id_hasher() {
+        let mut ids: Vec<u64> = (0..20_000u64).collect();
+        ids.extend((0..64).map(|bit| 1u64 << bit));
+        ids.extend((0..2_000u64).map(|i| 13_000_000_000 + i * (1 << 20)));
+        ids.extend((0..2_000u64).map(|i| u64::MAX - i * 4_096));
+        ids.sort_unstable();
+        ids.dedup();
+        let coords = |id: u64| ((id % 170) as f64 - 85.0, (id % 359) as f64 - 179.0);
+
+        let mut writer = NodeStoreWriter::new_memory();
+        for chunk in ids.chunks(1_000) {
+            let nodes: Vec<(u64, f64, f64)> = chunk
+                .iter()
+                .map(|&id| (id, coords(id).0, coords(id).1))
+                .collect();
+            assert!(writer.put_batch(&nodes).is_ok());
+        }
+        let reader = writer.finalize().unwrap();
+        for &id in &ids {
+            let (lat, lon) = coords(id);
+            assert_eq!(reader.get(id), Some((lon, lat)), "node {id}");
+        }
+        assert_eq!(reader.get(20_001), None);
+
+        // Sequential IDs must not pile up: the table takes its bucket from
+        // the low bits (at most half full, so twice as many buckets as IDs)
+        // and a 7-bit tag from the top.
+        use std::hash::BuildHasher;
+        let build = BuildHasherDefault::<NodeIdHasher>::default();
+        let mut low_bits = std::collections::HashSet::new();
+        let mut high_bits = std::collections::HashSet::new();
+        for id in 0..4_096u64 {
+            let hash = build.hash_one(id);
+            low_bits.insert(hash & 0x1FFF);
+            high_bits.insert(hash >> 57);
+        }
+        assert!(
+            low_bits.len() > 3_000,
+            "{} distinct low parts",
+            low_bits.len()
+        );
+        assert_eq!(high_bits.len(), 128);
+    }
 
     #[test]
     fn memory_store_put_and_get() {
