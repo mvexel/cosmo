@@ -37,6 +37,9 @@ impl NodeCacheStats {
         }
     }
 
+    /// Reference semantics of the pre-scan: one ID at a time, in file order.
+    /// Production code goes through [`Self::observe_run`]; tests check the two agree.
+    #[cfg(test)]
     pub(crate) fn observe_node_id(&mut self, id: u64) {
         self.node_count = self.node_count.saturating_add(1);
         self.max_node_id = self.max_node_id.max(id);
@@ -46,6 +49,39 @@ impl NodeCacheStats {
             }
         }
         self.last_node_id = Some(id);
+    }
+
+    /// Fold in the summary of one block's node IDs.
+    ///
+    /// Runs must be observed in file order. Observing the runs of a file is
+    /// equivalent to observing every node ID one at a time in file order, which is what lets the pre-scan summarize blocks in
+    /// parallel and still produce the sequential result.
+    pub(crate) fn observe_run(&mut self, run: &NodeIdRun) {
+        if run.count == 0 {
+            return;
+        }
+        self.node_count = self.node_count.saturating_add(run.count);
+        self.max_node_id = self.max_node_id.max(run.max_id);
+        if !run.sorted {
+            self.node_ids_sorted = false;
+        }
+        if let Some(last_id) = self.last_node_id {
+            if run.first_id < last_id {
+                self.node_ids_sorted = false;
+            }
+        }
+        self.last_node_id = Some(run.last_id);
+    }
+
+    /// Combine per-block runs tagged with their position in the file. The
+    /// runs may arrive in any order (parallel workers do not preserve it).
+    pub(crate) fn from_indexed_runs(mut runs: Vec<(usize, NodeIdRun)>) -> Self {
+        runs.sort_unstable_by_key(|(index, _)| *index);
+        let mut stats = Self::new();
+        for (_, run) in &runs {
+            stats.observe_run(run);
+        }
+        stats
     }
 
     fn required_dense_nodes(&self) -> Result<u64> {
@@ -63,6 +99,48 @@ impl NodeCacheStats {
 }
 
 impl Default for NodeCacheStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Summary of a contiguous run of node IDs (in practice: one PBF block).
+///
+/// A run is sorted when no ID is smaller than the one before it (equal IDs are tolerated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NodeIdRun {
+    pub count: u64,
+    pub first_id: u64,
+    pub last_id: u64,
+    pub max_id: u64,
+    pub sorted: bool,
+}
+
+impl NodeIdRun {
+    pub(crate) fn new() -> Self {
+        Self {
+            count: 0,
+            first_id: 0,
+            last_id: 0,
+            max_id: 0,
+            sorted: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn observe_node_id(&mut self, id: u64) {
+        if self.count == 0 {
+            self.first_id = id;
+        } else if id < self.last_id {
+            self.sorted = false;
+        }
+        self.count += 1;
+        self.max_id = self.max_id.max(id);
+        self.last_id = id;
+    }
+}
+
+impl Default for NodeIdRun {
     fn default() -> Self {
         Self::new()
     }
@@ -206,6 +284,96 @@ mod tests {
         assert_eq!(stats.node_count, 3);
         assert_eq!(stats.max_node_id, 15);
         assert!(!stats.node_ids_sorted);
+    }
+
+    fn run_of(ids: &[u64]) -> NodeIdRun {
+        let mut run = NodeIdRun::new();
+        for id in ids {
+            run.observe_node_id(*id);
+        }
+        run
+    }
+
+    /// Reference result: every ID observed one by one in file order.
+    fn sequential(blocks: &[&[u64]]) -> NodeCacheStats {
+        let mut stats = NodeCacheStats::new();
+        for id in blocks.iter().flat_map(|block| block.iter()) {
+            stats.observe_node_id(*id);
+        }
+        stats
+    }
+
+    /// Runs combined after arriving in reverse order, as parallel workers may deliver them.
+    fn combined(blocks: &[&[u64]]) -> NodeCacheStats {
+        let runs = blocks
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, block)| (index, run_of(block)))
+            .collect();
+        NodeCacheStats::from_indexed_runs(runs)
+    }
+
+    #[test]
+    fn combined_runs_match_sequential_for_sorted_input() {
+        let blocks: &[&[u64]] = &[&[1, 2, 5], &[6, 9], &[], &[10]];
+        let stats = combined(blocks);
+
+        assert_eq!(stats, sequential(blocks));
+        assert_eq!(stats.node_count, 6);
+        assert_eq!(stats.max_node_id, 10);
+        assert!(stats.node_ids_sorted);
+    }
+
+    #[test]
+    fn combined_runs_detect_disorder_within_a_block() {
+        let blocks: &[&[u64]] = &[&[1, 2, 3], &[10, 8, 12], &[13]];
+        let stats = combined(blocks);
+
+        assert_eq!(stats, sequential(blocks));
+        assert_eq!(stats.max_node_id, 13);
+        assert!(!stats.node_ids_sorted);
+    }
+
+    #[test]
+    fn combined_runs_detect_disorder_across_blocks() {
+        // Every block is sorted on its own; only the block boundary is out of order.
+        let blocks: &[&[u64]] = &[&[10, 20], &[5, 30]];
+        let stats = combined(blocks);
+
+        assert_eq!(stats, sequential(blocks));
+        assert_eq!(stats.node_count, 4);
+        assert_eq!(stats.max_node_id, 30);
+        assert!(!stats.node_ids_sorted);
+    }
+
+    #[test]
+    fn combined_runs_keep_max_id_from_an_earlier_block() {
+        let blocks: &[&[u64]] = &[&[100, 200], &[1, 2]];
+        let stats = combined(blocks);
+
+        assert_eq!(stats, sequential(blocks));
+        assert_eq!(stats.max_node_id, 200);
+        assert!(!stats.node_ids_sorted);
+    }
+
+    #[test]
+    fn combined_runs_tolerate_repeated_ids_like_sequential_scan() {
+        let blocks: &[&[u64]] = &[&[1, 2, 2], &[2, 3]];
+        let stats = combined(blocks);
+
+        assert_eq!(stats, sequential(blocks));
+        assert!(stats.node_ids_sorted);
+    }
+
+    #[test]
+    fn combined_runs_of_empty_input_match_new_stats() {
+        assert_eq!(
+            NodeCacheStats::from_indexed_runs(Vec::new()),
+            NodeCacheStats::new()
+        );
+        let blocks: &[&[u64]] = &[&[], &[]];
+        assert_eq!(combined(blocks), sequential(blocks));
     }
 
     #[test]

@@ -21,6 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Configurations with more than one table now reject table names that cannot be distinct output files: empty names, `.`, `..`, names containing `/`, `\`, or NUL, and names that differ only by case. Single-table configurations are unaffected.
 - Duplicate column names within a table are now a configuration error for every output format and are reported by `validate`. Previously only GeoParquet rejected them, when the output was created.
 - When several tables are invalid, the error reported is for the first table in sorted name order rather than an arbitrary one.
+- The node pre-scan used by `--node-cache-mode auto` now decodes blocks on all cores and no longer iterates ways and relations. Its statistics, and therefore the cache mode chosen, are unchanged.
+- For inputs whose header declares `Sort.Type_then_ID`, the pre-scan, the relation scan and node indexing read only the node, way or relation section of the file they need instead of the whole file. The sections are located from blob headers and a few dozen decoded blocks; if those contradict the declared order, Cosmo warns and reads the whole file in every pass as before. Inputs that do not declare the order are read as before.
 
 ### Fixed
 
