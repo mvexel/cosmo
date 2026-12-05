@@ -205,6 +205,13 @@ the cosmo process itself.
 - Memory of other processes is not included, and neither is page cache that is
   not mapped into the process (ordinary reads of the input, written outputs).
 
+**Feature order.** The order of features within an output is not stable across
+runs when more than one thread is used: blocks are written as workers finish
+them, so two runs of the same input, configuration and `--jobs` produce the
+same set of features in different orders (and GeoParquet files whose size
+differs by a few bytes). `--jobs 1` writes features in input file order and is
+reproducible byte for byte.
+
 There are **no checksums** of outputs in `completed` or the manifest. The service computes
 digests of the artifacts it publishes.
 
