@@ -15,7 +15,10 @@ pub mod maproulette;
 pub use self::csv_wkt::CsvWktSink;
 pub use self::geojson::GeoJsonSink;
 pub use self::geojsonl::GeoJsonlSink;
-pub use self::geoparquet::{GeoParquetSink, GeoParquetVersion, ParquetCompression};
+pub use self::geoparquet::{
+    parse_row_group_rows, GeoParquetSink, GeoParquetVersion, ParquetCompression,
+    DEFAULT_ROW_GROUP_ROWS,
+};
 pub use self::maproulette::MapRouletteSink;
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]

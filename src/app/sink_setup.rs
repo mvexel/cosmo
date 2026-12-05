@@ -21,6 +21,7 @@ pub fn init_sink(
     include_properties: bool,
     geoparquet_version: GeoParquetVersion,
     parquet_compression: ParquetCompression,
+    parquet_row_group_rows: usize,
 ) -> Result<Box<dyn DataSink>> {
     match format {
         OutputFormat::GeoJson => {
@@ -61,6 +62,7 @@ pub fn init_sink(
                 include_properties,
                 geoparquet_version,
                 parquet_compression,
+                parquet_row_group_rows,
             )
             .map_err(|error| failure::in_table(error, table))?;
             Ok(Box::new(sink))
@@ -103,6 +105,7 @@ pub fn init_sinks(
     include_properties: bool,
     geoparquet_version: GeoParquetVersion,
     parquet_compression: ParquetCompression,
+    parquet_row_group_rows: usize,
 ) -> Result<SinkMap> {
     if output_dir == Path::new("-") {
         return Err(failure::input(anyhow!(
@@ -138,6 +141,7 @@ pub fn init_sinks(
                         include_properties,
                         geoparquet_version,
                         parquet_compression,
+                        parquet_row_group_rows,
                     )
                     .map_err(|error| failure::in_table(error, table_name))?,
                 )

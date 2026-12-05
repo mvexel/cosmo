@@ -246,6 +246,8 @@ Columnar format with spatial metadata, written according to [GeoParquet 2.0.0](h
 
 Pages are compressed with Zstandard level 1 by default: about a third smaller than uncompressed at no measurable cost in conversion time. Pass `--parquet-compression none`, `snappy`, `zstd` or `zstd:LEVEL` (1-22; bare `zstd` is level 3), or set `COSMO_PARQUET_COMPRESSION`, to choose another; the option applies to every table.
 
+Row groups hold 1,048,576 rows by default. Pass `--parquet-row-group-rows N` (at least 1000), or set `COSMO_PARQUET_ROW_GROUP_ROWS`, for another size; the option applies to every table. Smaller row groups need less memory while writing, and a reader that gives each row group a thread scans the file in parallel; the file gets slightly larger (about 2% at 16,384 rows on a regional buildings extract). The rows, their order and their values are the same for every size, only the bytes of the file differ, and for a given size they do not depend on `--jobs`.
+
 Optional bounding boxes, covering columns, and geospatial statistics are not currently emitted.
 
 GeoParquet writes only declared columns plus `geometry` by default. When `--all-tags` is enabled, it also writes a `properties` JSON column containing the extra tag payload.

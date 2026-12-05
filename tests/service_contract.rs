@@ -159,6 +159,146 @@ fn parquet_compression_is_optional_recorded_and_applied() {
         .get("parquet_compression")
         .is_none());
 }
+/// `--parquet-row-group-rows` changes how the rows are divided into row
+/// groups and nothing else: the default is the Parquet writer's, and for
+/// another size the file has the same rows in the same order, in bytes that
+/// do not depend on `--jobs`.
+#[test]
+fn parquet_row_group_rows_is_optional_recorded_and_applied() {
+    use arrow_array::RecordBatch;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    const EVERYTHING: &str = "tables:\n  features:\n    filter: {}\n    geometry:\n      node: true\n      way: linestring\n    columns:\n      - name: id\n        source: 'meta:id'\n        type: integer\n      - name: highway\n        source: 'tag:highway'\n        type: string\n";
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), EVERYTHING);
+
+    // 96 blocks of 50 to 400 nodes, then ways over them: blocks reach the
+    // sink out of input order on most runs with several jobs.
+    let mut next_id = 1i64;
+    let node_blocks: Vec<Vec<i64>> = (0..96)
+        .map(|block| {
+            let count = 50 + (block * 37 % 8) * 50;
+            let ids: Vec<i64> = (next_id..next_id + count).collect();
+            next_id += count;
+            ids
+        })
+        .collect();
+    let node_blocks: Vec<&[i64]> = node_blocks.iter().map(Vec::as_slice).collect();
+    let way_refs: Vec<Vec<i64>> = (0..200i64)
+        .map(|way| vec![1 + way * 7, 2 + way * 11, 3 + way * 13])
+        .collect();
+    let ways: Vec<(i64, bool, &[i64])> = way_refs
+        .iter()
+        .enumerate()
+        .map(|(index, refs)| (index as i64 + 1, true, refs.as_slice()))
+        .collect();
+    let input = dir.path().join("generated.osm.pbf");
+    fs::write(&input, test_pbf(true, &node_blocks, &ways)).unwrap();
+    let features = (next_id - 1) as usize + ways.len();
+
+    let run = |name: &str, option: Option<&str>, env: Option<&str>, jobs: &str| {
+        let output = dir.path().join(format!("{name}.parquet"));
+        let mut command = convert_plain(&input, &filters, &output);
+        command
+            .env_remove("COSMO_PARQUET_ROW_GROUP_ROWS")
+            .args(["--jobs", jobs]);
+        if let Some(option) = option {
+            command.args(["--parquet-row-group-rows", option]);
+        }
+        if let Some(env) = env {
+            command.env("COSMO_PARQUET_ROW_GROUP_ROWS", env);
+        }
+        let result = command.output().unwrap();
+        assert!(result.status.success(), "{:?}", events(&result));
+        let completed = events(&result).last().unwrap().clone();
+        assert_eq!(completed["artifacts"][0]["features"], features);
+        (completed, fs::read(&output).unwrap())
+    };
+    // Rows of each row group, and all rows of the file as one batch.
+    let read = |name: &str| -> (Vec<i64>, RecordBatch) {
+        let open = || fs::File::open(dir.path().join(format!("{name}.parquet"))).unwrap();
+        let reader = SerializedFileReader::new(open()).unwrap();
+        let groups = reader
+            .metadata()
+            .row_groups()
+            .iter()
+            .map(|group| group.num_rows())
+            .collect();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(open()).unwrap();
+        let schema = reader.schema().clone();
+        let batches: Vec<RecordBatch> = reader.build().unwrap().map(Result::unwrap).collect();
+        let rows = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+        (groups, rows)
+    };
+
+    // Default: the Parquet writer's 1,048,576 rows, and the same bytes as
+    // asking for that size.
+    let (completed, default_bytes) = run("default", None, None, "4");
+    assert_eq!(completed["parquet_row_group_rows"], 1_048_576);
+    let (default_groups, default_rows) = read("default");
+    assert_eq!(default_groups, [features as i64]);
+    assert_eq!(default_rows.num_rows(), features);
+    let (completed, explicit_bytes) = run("explicit", Some("1048576"), None, "4");
+    assert_eq!(completed["parquet_row_group_rows"], 1_048_576);
+    assert!(explicit_bytes == default_bytes);
+
+    // Sizes that divide the sink's 10,000-row batches, that do not, and one
+    // from the environment.
+    for (size, from_env) in [
+        (1_000usize, false),
+        (2_500, false),
+        (4_096, true),
+        (7_001, false),
+    ] {
+        let text = size.to_string();
+        let (option, env) = if from_env {
+            (None, Some(text.as_str()))
+        } else {
+            (Some(text.as_str()), None)
+        };
+        let single_name = format!("rows-{size}-j1");
+        let (completed, single) = run(&single_name, option, env, "1");
+        assert_eq!(completed["parquet_row_group_rows"], size);
+        for jobs in ["4", "4", "10"] {
+            let (completed, bytes) = run(&format!("rows-{size}-j{jobs}"), option, env, jobs);
+            assert_eq!(completed["parquet_row_group_rows"], size);
+            assert!(
+                bytes == single,
+                "{size} rows per row group: --jobs {jobs} differs from --jobs 1"
+            );
+        }
+        assert!(single != default_bytes);
+        let (groups, rows) = read(&single_name);
+        assert_eq!(groups.len(), features.div_ceil(size), "{size}");
+        let (last, full) = groups.split_last().unwrap();
+        assert!(full.iter().all(|rows| *rows == size as i64), "{groups:?}");
+        assert_eq!(*last as usize, features - full.len() * size);
+        // The same rows in the same order as the default output.
+        assert!(rows == default_rows, "{size} rows per row group");
+    }
+
+    // Bad values are usage errors and create no output.
+    for bad in ["0", "999", "-1", "many", "1e6", ""] {
+        let output = dir.path().join("bad.parquet");
+        let result = convert_plain(&input, &filters, &output)
+            .args(["--parquet-row-group-rows", bad])
+            .output()
+            .unwrap();
+        assert_eq!(failure(&result, 2)["code"], "invalid_arguments", "{bad}");
+        assert!(!output.exists());
+    }
+
+    // Other formats do not carry the field.
+    let output = dir.path().join("plain.geojsonl");
+    let result = convert_plain(&input, &filters, &output).output().unwrap();
+    assert!(result.status.success());
+    assert!(events(&result)
+        .last()
+        .unwrap()
+        .get("parquet_row_group_rows")
+        .is_none());
+}
 #[test]
 fn manifest_lists_all_tables_including_empty_outputs_and_never_clobbers() {
     let dir = tempfile::tempdir().unwrap();
@@ -421,6 +561,11 @@ fn failures_are_classified_for_retry_decisions() {
         {
             let mut c = convert_plain(&fixture(), &filters, &out);
             c.args(["--parquet-compression", "zstd"]);
+            c
+        },
+        {
+            let mut c = convert_plain(&fixture(), &filters, &out);
+            c.args(["--parquet-row-group-rows", "65536"]);
             c
         },
         {
