@@ -2,7 +2,7 @@ use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 use crate::config::NodeCacheMode;
-use crate::sinks::{GeoParquetVersion, OutputFormat};
+use crate::sinks::{GeoParquetVersion, OutputFormat, ParquetCompression};
 use crate::storage::compressed::{Codec, DEFAULT_BLOCK_SIZE};
 use crate::storage::persisted::NodeCacheLayout;
 
@@ -164,6 +164,11 @@ pub struct ConvertArgs {
     /// GeoParquet version (default: 2.0.0; use 1.1.0 for older readers)
     #[arg(long, value_enum, env = "COSMO_GEOPARQUET_VERSION")]
     pub geoparquet_version: Option<GeoParquetVersion>,
+
+    /// GeoParquet page compression: none, snappy, zstd or zstd:LEVEL (1-22; bare zstd is level 3)
+    /// [default: none]
+    #[arg(long, value_name = "CODEC", env = "COSMO_PARQUET_COMPRESSION")]
+    pub parquet_compression: Option<ParquetCompression>,
 
     /// Include all tags in a 'tags' JSON column
     #[arg(long, env = "COSMO_ALL_TAGS")]

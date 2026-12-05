@@ -10,7 +10,7 @@ use arrow_select::concat::concat_batches;
 use geozero::wkb::{WkbDialect, WkbWriter};
 use geozero::{CoordDimensions, GeozeroGeometry};
 use parquet::arrow::{arrow_writer::ArrowWriterOptions, ArrowSchemaConverter, ArrowWriter};
-use parquet::basic::{LogicalType, Repetition, Type as PhysicalType};
+use parquet::basic::{Compression, LogicalType, Repetition, Type as PhysicalType, ZstdLevel};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::{SchemaDescriptor, Type};
@@ -38,6 +38,63 @@ impl GeoParquetVersion {
         match self {
             Self::V1_1 => "1.1.0",
             Self::V2_0 => "2.0.0",
+        }
+    }
+}
+
+/// Page compression for GeoParquet output (`--parquet-compression`).
+/// The default writes uncompressed pages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ParquetCompression {
+    #[default]
+    None,
+    Snappy,
+    /// Zstandard at the given level (1-22).
+    Zstd(i32),
+}
+
+impl ParquetCompression {
+    /// Level used for a bare `zstd`.
+    pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+
+    fn codec(self) -> Result<Compression> {
+        Ok(match self {
+            Self::None => Compression::UNCOMPRESSED,
+            Self::Snappy => Compression::SNAPPY,
+            Self::Zstd(level) => Compression::ZSTD(ZstdLevel::try_new(level)?),
+        })
+    }
+}
+
+/// Canonical spelling, as reported in the `completed` record: `none`,
+/// `snappy`, or `zstd:<level>`.
+impl std::fmt::Display for ParquetCompression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::Snappy => f.write_str("snappy"),
+            Self::Zstd(level) => write!(f, "zstd:{level}"),
+        }
+    }
+}
+
+impl std::str::FromStr for ParquetCompression {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        const EXPECTED: &str = "expected none, snappy, zstd or zstd:<level 1-22>";
+        match value.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "snappy" => Ok(Self::Snappy),
+            "zstd" => Ok(Self::Zstd(Self::DEFAULT_ZSTD_LEVEL)),
+            other => {
+                let level = other
+                    .strip_prefix("zstd:")
+                    .and_then(|level| level.parse::<i32>().ok())
+                    .filter(|level| ZstdLevel::try_new(*level).is_ok() && *level >= 1)
+                    .ok_or_else(|| format!("invalid compression '{value}': {EXPECTED}"))?;
+                Ok(Self::Zstd(level))
+            }
         }
     }
 }
@@ -216,12 +273,31 @@ impl GeoParquetSink {
         )
     }
 
+    #[cfg(test)]
     pub fn new_with_version<P: AsRef<Path>>(
         path: P,
         columns: Vec<ColumnSpec>,
         include_properties: bool,
         version: GeoParquetVersion,
     ) -> Result<Self> {
+        Self::new_with_options(
+            path,
+            columns,
+            include_properties,
+            version,
+            ParquetCompression::default(),
+        )
+    }
+
+    pub fn new_with_options<P: AsRef<Path>>(
+        path: P,
+        columns: Vec<ColumnSpec>,
+        include_properties: bool,
+        version: GeoParquetVersion,
+        compression: ParquetCompression,
+    ) -> Result<Self> {
+        // Validated before the output file is created.
+        let codec = compression.codec()?;
         let mut names = BTreeSet::from(["geometry"]);
         if include_properties {
             names.insert("properties");
@@ -279,8 +355,14 @@ impl GeoParquetSink {
                 .with_fields(parquet_fields)
                 .build()?,
         ));
+        // Without `--parquet-compression` these are exactly the default
+        // properties, so default output is unchanged.
+        let properties = match compression {
+            ParquetCompression::None => WriterProperties::builder().build(),
+            _ => WriterProperties::builder().set_compression(codec).build(),
+        };
         let options = ArrowWriterOptions::new()
-            .with_properties(WriterProperties::builder().build())
+            .with_properties(properties)
             .with_parquet_schema(parquet_schema);
         let writer = ArrowWriter::try_new_with_options(file, schema.clone(), options)?;
 

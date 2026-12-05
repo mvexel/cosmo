@@ -169,6 +169,12 @@ Terminal record of a successful `convert`; nothing is emitted after it.
 {"event":"completed","schema_version":1,"cosmo_version":"0.3.0","format":"geoparquet","elapsed_seconds":12.8,"artifacts":[{"table":"roads","path":"out/roads.parquet","features":39850,"bytes":4521984}],"missing_node_refs":0,"ways_with_missing_nodes":0,"resources":{"peak_rss_bytes":63438848,"peak_rss_anon_bytes":41943040,"peak_rss_file_bytes":20971520,"peak_rss_shmem_bytes":0}}
 ```
 
+- `parquet_compression`: present only when `format` is `geoparquet`. The page
+  compression of every table, in canonical spelling: `none` (the default),
+  `snappy`, or `zstd:<level>` (`--parquet-compression zstd` reports `zstd:3`).
+  Set with `convert --parquet-compression none|snappy|zstd[:LEVEL]` or
+  `COSMO_PARQUET_COMPRESSION`; levels are 1-22.
+
 A successful `index-nodes` also ends with `completed`, carrying
 `elapsed_seconds`, `resources` and a `node_cache` object instead of
 `format`/`artifacts`; see [Persisted node cache](#persisted-node-cache).
@@ -275,7 +281,7 @@ bug, but `input` and `environment` are deliberate.
 `conversion_failed` covers several things that `class` distinguishes:
 
 - Usage errors that are only detectable after parsing are `input`: output format
-  not detectable from the extension, `--geoparquet-version` with a non-GeoParquet
+  not detectable from the extension, `--geoparquet-version` or `--parquet-compression` with a non-GeoParquet
   format, a format that cannot be written to stdout, multi-table output to
   stdout, an output path that is not valid UTF-8, a manifest that is `-`, already
   exists, or aliases a path this run writes. All are rejected before any output

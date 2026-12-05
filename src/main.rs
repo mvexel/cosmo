@@ -340,6 +340,12 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
         )));
     }
     let geoparquet_version = args.geoparquet_version.unwrap_or_default();
+    if args.parquet_compression.is_some() && format != OutputFormat::GeoParquet {
+        return Err(failure::input(anyhow::anyhow!(
+            "CLI: --parquet-compression requires GeoParquet output"
+        )));
+    }
+    let parquet_compression = args.parquet_compression.unwrap_or_default();
 
     // A supplied node cache file is verified before any output is created
     // and before anything reads the input.
@@ -380,6 +386,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             &compiled,
             runtime.all_tags,
             geoparquet_version,
+            parquet_compression,
         )?;
         let mut map = HashMap::new();
         map.insert(table_name.clone(), Arc::new(Mutex::new(sink)));
@@ -392,6 +399,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             &compiled,
             runtime.all_tags,
             geoparquet_version,
+            parquet_compression,
         )?
     };
 
@@ -444,7 +452,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     if report_completion {
         let artifacts = events::artifacts(&outputs, &match_counts)?;
         let missing_nodes = missing_nodes.snapshot();
-        let completion = serde_json::json!({
+        let mut completion = serde_json::json!({
             "event": "completed", "schema_version": 1,
             "cosmo_version": env!("CARGO_PKG_VERSION"),
             "format": format.metadata().canonical_name,
@@ -453,6 +461,10 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             "ways_with_missing_nodes": missing_nodes.ways_with_missing_nodes,
             "resources": resources::finish()
         });
+        // Format-level detail, present only for GeoParquet output.
+        if format == OutputFormat::GeoParquet {
+            completion["parquet_compression"] = parquet_compression.to_string().into();
+        }
         if let Some(manifest) = manifest {
             manifest.finish(&completion)?;
         }

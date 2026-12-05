@@ -88,6 +88,75 @@ fn streamed_data_is_separate_from_events_and_manifest() {
     assert_eq!(events(&output).last().unwrap(), &manifest);
 }
 #[test]
+fn parquet_compression_is_optional_recorded_and_applied() {
+    use parquet::basic::Compression;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let filters = dir.path().join("filters.yaml");
+    fs::write(&filters, FILTERS).unwrap();
+    let run = |name: &str, option: Option<&str>, env: Option<&str>| {
+        let output = dir.path().join(format!("{name}.parquet"));
+        let mut command = convert_plain(&fixture(), &filters, &output);
+        command.env_remove("COSMO_PARQUET_COMPRESSION");
+        if let Some(option) = option {
+            command.args(["--parquet-compression", option]);
+        }
+        if let Some(env) = env {
+            command.env("COSMO_PARQUET_COMPRESSION", env);
+        }
+        let result = command.output().unwrap();
+        assert!(result.status.success(), "{:?}", events(&result));
+        let completed = events(&result).last().unwrap().clone();
+        let reader = SerializedFileReader::new(fs::File::open(&output).unwrap()).unwrap();
+        let codec = reader.metadata().row_group(0).column(0).compression();
+        (completed, codec, fs::read(&output).unwrap())
+    };
+
+    // Default: uncompressed, and the same bytes as an explicit `none`.
+    let (completed, codec, default_bytes) = run("default", None, None);
+    assert_eq!(completed["parquet_compression"], "none");
+    assert_eq!(codec, Compression::UNCOMPRESSED);
+    let (completed, _, none_bytes) = run("none", Some("none"), None);
+    assert_eq!(completed["parquet_compression"], "none");
+    assert!(default_bytes == none_bytes);
+
+    let (completed, codec, _) = run("snappy", Some("snappy"), None);
+    assert_eq!(completed["parquet_compression"], "snappy");
+    assert_eq!(codec, Compression::SNAPPY);
+
+    // The record carries the canonical spelling, level included.
+    let (completed, codec, _) = run("zstd", Some("zstd"), None);
+    assert_eq!(completed["parquet_compression"], "zstd:3");
+    assert!(matches!(codec, Compression::ZSTD(_)));
+    let (completed, codec, _) = run("zstd-env", None, Some("zstd:9"));
+    assert_eq!(completed["parquet_compression"], "zstd:9");
+    assert!(matches!(codec, Compression::ZSTD(_)));
+
+    // Bad values are usage errors and create no output.
+    for bad in ["gzip", "zstd:0", "zstd:23", "zstd:x"] {
+        let output = dir.path().join("bad.parquet");
+        let result = convert_plain(&fixture(), &filters, &output)
+            .args(["--parquet-compression", bad])
+            .output()
+            .unwrap();
+        assert_eq!(failure(&result, 2)["code"], "invalid_arguments", "{bad}");
+        assert!(!output.exists());
+    }
+
+    // Other formats do not carry the field.
+    let output = dir.path().join("plain.geojsonl");
+    let result = convert_plain(&fixture(), &filters, &output)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(events(&result)
+        .last()
+        .unwrap()
+        .get("parquet_compression")
+        .is_none());
+}
+#[test]
 fn manifest_lists_all_tables_including_empty_outputs_and_never_clobbers() {
     let dir = tempfile::tempdir().unwrap();
     let filters = dir.path().join("filters.yaml");
@@ -199,6 +268,11 @@ fn failures_are_classified_for_retry_decisions() {
         {
             let mut c = convert_plain(&fixture(), &filters, &out);
             c.args(["--geoparquet-version", "1.1.0"]);
+            c
+        },
+        {
+            let mut c = convert_plain(&fixture(), &filters, &out);
+            c.args(["--parquet-compression", "zstd"]);
             c
         },
         {
