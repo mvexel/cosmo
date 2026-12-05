@@ -91,7 +91,7 @@ impl<'a> BlockSkipper<'a> {
     pub(crate) fn decode_with_nodes(
         &self,
         raw: &RawBlob,
-        visit: impl FnMut(i64, f64, f64),
+        visit: impl FnMut(i64, i32, i32),
     ) -> Option<(BlockSummary, Option<PrimitiveBlock>)> {
         if !self.may_skip_unparsed() {
             return raw.decode_nodes_and_block(visit, None);
@@ -474,8 +474,9 @@ pub(crate) struct IndexedInput {
     pub data_blocks: u64,
 }
 
-/// A decoded block's nodes: `(id, lat, lon)` in block order.
-type NodeBatch = Vec<(u64, f64, f64)>;
+/// A decoded block's nodes in block order: `(id, coordinates)`, the
+/// coordinates as [`crate::storage::pack_fixed_coords`] packs them.
+type NodeBatch = Vec<(u64, i64)>;
 
 /// Typical number of nodes in a block written by osmium/osmosis.
 const NODE_BATCH_CAPACITY: usize = 8_000;
@@ -621,7 +622,7 @@ pub(crate) fn pass1_index_nodes(
             if batch.is_empty() {
                 return Ok(());
             }
-            node_store.put_batch(&batch).map_err(|failed| {
+            node_store.put_packed_batch(&batch).map_err(|failed| {
                 failed
                     .error
                     .context(format!("Pipeline: Failed writing node {}", failed.id))
@@ -757,7 +758,7 @@ fn index_blob(
         if raw.is_data() {
             node_batch.reserve(NODE_BATCH_CAPACITY);
             let decoded = raw.decode_nodes(way_filter.is_some(), |id, lat, lon| {
-                node_batch.push((id as u64, lat, lon));
+                node_batch.push((id as u64, crate::storage::pack_fixed_coords(lat, lon)));
             });
             if decoded.is_some() {
                 data_blocks.fetch_add(1, Ordering::Relaxed);
@@ -778,10 +779,16 @@ fn index_blob(
             for element in block.elements() {
                 match element {
                     Element::Node(node) => {
-                        node_batch.push((node.id() as u64, node.lat(), node.lon()));
+                        node_batch.push((
+                            node.id() as u64,
+                            crate::storage::packed_node(node.nano_lat(), node.nano_lon()),
+                        ));
                     }
                     Element::DenseNode(node) => {
-                        node_batch.push((node.id() as u64, node.lat(), node.lon()));
+                        node_batch.push((
+                            node.id() as u64,
+                            crate::storage::packed_node(node.nano_lat(), node.nano_lon()),
+                        ));
                     }
                     Element::Way(way) => {
                         if let Some(filter) = way_filter {

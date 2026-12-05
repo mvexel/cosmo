@@ -28,7 +28,7 @@ use super::compressed::{
     pack_fixed, unpack_fixed, BlockWriter, Codec, CompressedReader, DEFAULT_BLOCK_SIZE,
 };
 use super::persisted::HEADER_LEN;
-use super::{pack_coords, unpack_coords, NodePutError};
+use super::{unpack_coords, NodePutError};
 use crate::failure;
 
 pub(super) struct CompactNodeStoreWriter {
@@ -59,11 +59,22 @@ impl CompactNodeStoreWriter {
         })
     }
 
-    /// Append a run of `(id, lat, lon)` nodes. Stops at the first node whose
-    /// ID is below its predecessor's; an equal ID replaces its predecessor.
+    /// [`Self::put_packed_batch`] for `(id, lat, lon)` in degrees.
+    #[cfg(test)]
     pub(super) fn put_batch(&mut self, nodes: &[(u64, f64, f64)]) -> Result<(), NodePutError> {
-        for &(id, lat, lon) in nodes {
-            let (lon, lat) = unpack_fixed(pack_coords(lat, lon));
+        let packed: Vec<(u64, i64)> = nodes
+            .iter()
+            .map(|&(id, lat, lon)| (id, super::pack_coords(lat, lon)))
+            .collect();
+        self.put_packed_batch(&packed)
+    }
+
+    /// Append a run of `(id, packed coordinates)` nodes. Stops at the first
+    /// node whose ID is below its predecessor's; an equal ID replaces its
+    /// predecessor.
+    pub(super) fn put_packed_batch(&mut self, nodes: &[(u64, i64)]) -> Result<(), NodePutError> {
+        for &(id, packed) in nodes {
+            let (lon, lat) = unpack_fixed(packed);
             match self.blocks.last_id() {
                 Some(last) if id < last => {
                     return Err(NodePutError {

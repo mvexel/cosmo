@@ -24,7 +24,7 @@ use crate::metadata::{
     MetadataObservations,
 };
 use crate::sinks::{ColumnType, ColumnValue, FeatureRow};
-use crate::storage::{NodeLookup, NodeStoreReader};
+use crate::storage::{nanodegrees_to_degrees, NodeLookup, NodeStoreReader};
 use crate::utils::build_tag_map;
 
 mod prefilter;
@@ -774,7 +774,10 @@ fn process_elements<'a>(
                     };
 
                     if matches_filter {
-                        let geometry = Geometry::Point(Point::new(node.lon(), node.lat()));
+                        let geometry = Geometry::Point(Point::new(
+                            nanodegrees_to_degrees(node.nano_lon()),
+                            nanodegrees_to_degrees(node.nano_lat()),
+                        ));
                         if geometry_intersects_bbox(&geometry, runtime.bbox) {
                             let row_metadata = if columns_need_metadata(&table.columns) {
                                 let metadata_ref = get_or_insert_observed_metadata(
@@ -833,7 +836,10 @@ fn process_elements<'a>(
                     };
 
                     if matches_filter {
-                        let geometry = Geometry::Point(Point::new(node.lon(), node.lat()));
+                        let geometry = Geometry::Point(Point::new(
+                            nanodegrees_to_degrees(node.nano_lon()),
+                            nanodegrees_to_degrees(node.nano_lat()),
+                        ));
                         if geometry_intersects_bbox(&geometry, runtime.bbox) {
                             let row_metadata = if columns_need_metadata(&table.columns) {
                                 if !metadata_loaded {
@@ -1097,7 +1103,10 @@ pub fn process_block_nodes_only_collect(
                     };
 
                     if matches_filter {
-                        let geometry = Geometry::Point(Point::new(node.lon(), node.lat()));
+                        let geometry = Geometry::Point(Point::new(
+                            nanodegrees_to_degrees(node.nano_lon()),
+                            nanodegrees_to_degrees(node.nano_lat()),
+                        ));
                         if geometry_intersects_bbox(&geometry, runtime.bbox) {
                             let row_metadata = if columns_need_metadata(&table.columns) {
                                 let metadata_ref = get_or_insert_observed_metadata(
@@ -1156,7 +1165,10 @@ pub fn process_block_nodes_only_collect(
                     };
 
                     if matches_filter {
-                        let geometry = Geometry::Point(Point::new(node.lon(), node.lat()));
+                        let geometry = Geometry::Point(Point::new(
+                            nanodegrees_to_degrees(node.nano_lon()),
+                            nanodegrees_to_degrees(node.nano_lat()),
+                        ));
                         if geometry_intersects_bbox(&geometry, runtime.bbox) {
                             let row_metadata = if columns_need_metadata(&table.columns) {
                                 if !metadata_loaded {

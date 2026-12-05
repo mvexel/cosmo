@@ -208,6 +208,8 @@ cosmo convert -i utah-latest.osm.pbf -f config.yaml -o pois.geojsonl \
 
 Features are written in input file order. The output does not depend on `--jobs`: the same input and configuration give the same bytes on every run.
 
+**Coordinate precision.** OSM stores coordinates as integers in units of 1e-7 degrees (about 1 cm). Cosmo writes each as the double nearest to that decimal value, so text formats show at most 7 decimals (`40.7127753`, never `40.712775300000004`), and a node has exactly the same coordinates as a point feature and as a vertex of a way or relation. A PBF may declare a finer resolution (a block `granularity` or offset that is not a multiple of 100 nanodegrees; ordinary OSM extracts and planet files do not). Point features then keep the full precision, while coordinates finer than 1e-7 degrees are rounded to the nearest 1e-7 for way and relation geometry, because node caches store 1e-7 degrees; one warning per run says so.
+
 ### GeoJSON
 Complete FeatureCollection in a single file. Best for small extracts and web mapping.
 

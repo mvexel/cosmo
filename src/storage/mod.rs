@@ -14,6 +14,105 @@ const NODE_SIZE: usize = 8;
 // 16 bytes per entry: 8 bytes node id (u64), 8 bytes packed coords (i64)
 const SPARSE_ENTRY_SIZE: usize = 16;
 const SCALE_FACTOR: f64 = 10_000_000.0;
+
+/// Degrees for a coordinate in the PBF's integer nanodegrees
+/// (`offset + granularity * raw`).
+///
+/// One correctly rounded division of two exactly represented numbers, so the
+/// result is the `f64` nearest to the decimal value. For a multiple of 100
+/// nanodegrees (every coordinate at the default granularity) it has the same
+/// bits as [`fixed_to_degrees`] of that coordinate, which is what a node
+/// cache returns: a node gets the same `f64` as a point feature and as a way
+/// vertex. Multiplying by `1e-9` instead is off by one bit for about 40% of
+/// coordinates.
+#[inline(always)]
+pub fn nanodegrees_to_degrees(nano: i64) -> f64 {
+    nano as f64 / 1e9
+}
+
+/// The node caches' fixed-point value (units of 1e-7 degrees) nearest to
+/// `degrees`, halves away from zero. Only for callers that have nothing but
+/// an `f64`: the passes that fill a cache from a PBF convert the file's
+/// integers with [`nanodegrees_to_fixed`] and never go through `f64`.
+///
+/// The product is not exactly an integer even for a coordinate on the 1e-7
+/// grid, so truncating it would be off by one for a part of them. Adding a
+/// half and truncating is a single addition on every target (`f64::round` is
+/// a library call on x86-64); it differs from true rounding only for a
+/// product within one bit below a half, which is then one bit from a tie.
+#[cfg(test)]
+#[inline(always)]
+fn degrees_to_fixed(degrees: f64) -> i32 {
+    let scaled = degrees * SCALE_FACTOR;
+    (scaled + 0.5f64.copysign(scaled)) as i32
+}
+
+/// Degrees for a node cache fixed-point value; see [`nanodegrees_to_degrees`].
+#[inline(always)]
+fn fixed_to_degrees(fixed: i32) -> f64 {
+    fixed as f64 / SCALE_FACTOR
+}
+
+/// The node caches' fixed-point value (units of 1e-7 degrees) nearest to a
+/// coordinate in integer nanodegrees, in integer arithmetic. A tie (a value
+/// ending in 50 nanodegrees) goes away from zero: 250 becomes 3, -250
+/// becomes -3. A value outside what the caches can hold (no valid
+/// coordinate comes near) saturates.
+#[inline]
+pub fn nanodegrees_to_fixed(nano: i64) -> i32 {
+    let half = if nano < 0 { -50 } else { 50 };
+    saturate_fixed(nano.saturating_add(half) / 100)
+}
+
+/// `fixed` as the caches store it; see [`nanodegrees_to_fixed`].
+#[inline(always)]
+pub fn saturate_fixed(fixed: i64) -> i32 {
+    fixed.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// A node's fixed-point coordinates as one cache entry value: what
+/// [`NodeStoreWriter::put_packed_batch`] and the persisted cache take.
+#[inline(always)]
+pub fn pack_fixed_coords(lat_fixed: i32, lon_fixed: i32) -> i64 {
+    ((lon_fixed as i64) << 32) | ((lat_fixed as i64) & 0xFFFFFFFF)
+}
+
+/// Whether a block with these `granularity`, `lat_offset` and `lon_offset`
+/// can hold a coordinate that is not a multiple of 1e-7 degrees.
+#[inline]
+pub fn block_is_finer_than_cache(granularity: i64, lat_offset: i64, lon_offset: i64) -> bool {
+    granularity % 100 != 0 || lat_offset % 100 != 0 || lon_offset % 100 != 0
+}
+
+/// Say, once per run, that the input has coordinates the node caches cannot
+/// hold exactly. Called per block (or per node on the `osmpbf` fallback
+/// paths), never on the path of a default-granularity block.
+#[cold]
+pub fn warn_finer_than_cache() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "The input has node coordinates finer than 1e-7 degrees (a block granularity or \
+             offset that is not a multiple of 100 nanodegrees): coordinates finer than 1e-7 \
+             degrees are rounded for way and relation geometry. Point features keep the \
+             full precision."
+        );
+    }
+}
+
+/// The cache entry value for a node read through `osmpbf` (the paths taken
+/// when the minimal decoder declines a block), from its integer nanodegrees.
+#[inline]
+pub fn packed_node(nano_lat: i64, nano_lon: i64) -> i64 {
+    if nano_lat % 100 != 0 || nano_lon % 100 != 0 {
+        warn_finer_than_cache();
+    }
+    pack_fixed_coords(
+        nanodegrees_to_fixed(nano_lat),
+        nanodegrees_to_fixed(nano_lon),
+    )
+}
+
 const DENSE_TEMP_PREFIX: &str = "cosmo-dense-node-cache-";
 
 mod compact;
@@ -131,8 +230,15 @@ impl SubsetNodeStore {
 
     /// Store the coordinates of the node in `slot`. Returns whether the slot
     /// was empty before.
+    #[cfg(test)]
     pub fn put_at(&self, slot: usize, lat: f64, lon: f64) -> bool {
-        self.coords[slot].store(pack_coords(lat, lon) as u64, Ordering::Relaxed);
+        self.put_packed_at(slot, pack_coords(lat, lon))
+    }
+
+    /// [`Self::put_at`] for coordinates already packed with
+    /// [`pack_fixed_coords`].
+    pub fn put_packed_at(&self, slot: usize, packed: i64) -> bool {
+        self.coords[slot].store(packed as u64, Ordering::Relaxed);
         let bit = 1u64 << (slot % 64);
         self.present[slot / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0
     }
@@ -267,7 +373,7 @@ struct SparseNodeStoreWriter {
     count: u64,
     last_id: Option<u64>,
     is_sorted: bool,
-    /// Scratch buffer of `put_batch`, kept to avoid reallocating it.
+    /// Scratch buffer of `put_packed_batch`, kept to avoid reallocating it.
     batch: Vec<u8>,
 }
 
@@ -446,33 +552,42 @@ impl NodeStoreWriter {
         }
     }
 
-    /// Insert one node. The indexing pass uses [`NodeStoreWriter::put_batch`].
+    /// Insert one node given in degrees. The indexing pass uses
+    /// [`NodeStoreWriter::put_packed_batch`].
     #[cfg(test)]
     pub fn put(&mut self, id: u64, lat: f64, lon: f64) -> Result<()> {
-        match &mut self.inner {
-            NodeStoreWriterImpl::Sparse(store) => store
-                .put_batch(&[(id, lat, lon)])
-                .map_err(|failed| failed.error),
-            NodeStoreWriterImpl::Compact(store) => store
-                .put_batch(&[(id, lat, lon)])
-                .map_err(|failed| failed.error),
-            NodeStoreWriterImpl::Dense(store) => store.put(id, lat, lon),
-            NodeStoreWriterImpl::Memory(store) => store.put(id, lat, lon),
-        }
+        self.put_batch(&[(id, lat, lon)])
+            .map_err(|failed| failed.error)
     }
 
-    /// Insert a run of `(id, lat, lon)` nodes; equivalent to calling
-    /// [`NodeStoreWriter::put`] for each in order, stopping at the first
-    /// failure, which is reported with the ID of the node that failed.
+    /// [`NodeStoreWriter::put_packed_batch`] for `(id, lat, lon)` in
+    /// degrees, each rounded to the nearest 1e-7.
+    #[cfg(test)]
     pub fn put_batch(&mut self, nodes: &[(u64, f64, f64)]) -> Result<(), NodePutError> {
+        let packed: Vec<(u64, i64)> = nodes
+            .iter()
+            .map(|&(id, lat, lon)| (id, pack_coords(lat, lon)))
+            .collect();
+        self.put_packed_batch(&packed)
+    }
+
+    /// Insert a run of `(id, coordinates)` nodes in order, the coordinates
+    /// packed with [`pack_fixed_coords`]. Stops at the first failure, which
+    /// is reported with the ID of the node that failed.
+    pub fn put_packed_batch(&mut self, nodes: &[(u64, i64)]) -> Result<(), NodePutError> {
         match &mut self.inner {
-            NodeStoreWriterImpl::Sparse(store) => store.put_batch(nodes),
-            NodeStoreWriterImpl::Compact(store) => store.put_batch(nodes),
+            NodeStoreWriterImpl::Sparse(store) => store.put_packed_batch(nodes),
+            NodeStoreWriterImpl::Compact(store) => store.put_packed_batch(nodes),
             NodeStoreWriterImpl::Dense(store) => {
-                each_put(nodes, |id, lat, lon| store.put(id, lat, lon))
+                for &(id, packed) in nodes {
+                    store
+                        .put_packed(id, packed)
+                        .map_err(|error| NodePutError { id, error })?;
+                }
+                Ok(())
             }
             NodeStoreWriterImpl::Memory(store) => {
-                store.put_batch(nodes);
+                store.put_packed_batch(nodes);
                 Ok(())
             }
         }
@@ -492,21 +607,11 @@ impl NodeStoreWriter {
     }
 }
 
-/// A failed [`NodeStoreWriter::put_batch`]: the node that could not be
+/// A failed [`NodeStoreWriter::put_packed_batch`]: the node that could not be
 /// stored and why.
 pub struct NodePutError {
     pub id: u64,
     pub error: anyhow::Error,
-}
-
-fn each_put(
-    nodes: &[(u64, f64, f64)],
-    mut put: impl FnMut(u64, f64, f64) -> Result<()>,
-) -> Result<(), NodePutError> {
-    for &(id, lat, lon) in nodes {
-        put(id, lat, lon).map_err(|error| NodePutError { id, error })?;
-    }
-    Ok(())
 }
 
 fn dense_cache_file_size(max_nodes: u64, label: &str) -> Result<u64> {
@@ -606,28 +711,25 @@ impl NodeStoreReader {
     }
 }
 
-/// Pack lat/lon into a single i64 for sparse storage
+/// Pack lat/lon into a single i64 for sparse storage, each rounded to the
+/// nearest 1e-7 degrees
+#[cfg(test)]
 fn pack_coords(lat: f64, lon: f64) -> i64 {
-    let lat_fixed = (lat * SCALE_FACTOR) as i32;
-    let lon_fixed = (lon * SCALE_FACTOR) as i32;
-    ((lon_fixed as i64) << 32) | ((lat_fixed as i64) & 0xFFFFFFFF)
+    pack_fixed_coords(degrees_to_fixed(lat), degrees_to_fixed(lon))
 }
 
 /// Unpack i64 back to (lon, lat)
 fn unpack_coords(packed: i64) -> (f64, f64) {
     let lon_fixed = (packed >> 32) as i32;
     let lat_fixed = packed as i32;
-    (
-        lon_fixed as f64 / SCALE_FACTOR,
-        lat_fixed as f64 / SCALE_FACTOR,
-    )
+    (fixed_to_degrees(lon_fixed), fixed_to_degrees(lat_fixed))
 }
 
 /// Implements methods for writing and finalizing a sparse node store.
 ///
 /// # Methods
 ///
-/// - `put_batch(&mut self, nodes: &[(u64, f64, f64)]) -> Result<(), NodePutError>`
+/// - `put_packed_batch(&mut self, nodes: &[(u64, i64)]) -> Result<(), NodePutError>`
 ///   Appends a run of `(id, lat, lon)` nodes to the store.
 ///   The coordinates are packed for storage efficiency.
 ///   IDs must not decrease; the first node that does fails the call.
@@ -652,12 +754,12 @@ fn unpack_coords(packed: i64) -> (f64, f64) {
 impl SparseNodeStoreWriter {
     /// Append a run of nodes: one ordering check per node, one write for the
     /// whole run. Stops at the first node whose ID is below its predecessor's.
-    fn put_batch(&mut self, nodes: &[(u64, f64, f64)]) -> Result<(), NodePutError> {
+    fn put_packed_batch(&mut self, nodes: &[(u64, i64)]) -> Result<(), NodePutError> {
         let mut entries = std::mem::take(&mut self.batch);
         entries.clear();
         entries.reserve(nodes.len() * SPARSE_ENTRY_SIZE);
         let mut failed = None;
-        for &(id, lat, lon) in nodes {
+        for &(id, packed) in nodes {
             if self.last_id.is_some_and(|last_id| id < last_id) {
                 self.is_sorted = false;
                 failed = Some(NodePutError {
@@ -670,7 +772,7 @@ impl SparseNodeStoreWriter {
             }
             self.last_id = Some(id);
             entries.extend_from_slice(&id.to_le_bytes());
-            entries.extend_from_slice(&pack_coords(lat, lon).to_le_bytes());
+            entries.extend_from_slice(&packed.to_le_bytes());
         }
         let written = (entries.len() / SPARSE_ENTRY_SIZE) as u64;
         let write = self.writer.write_all(&entries);
@@ -813,7 +915,7 @@ impl DenseNodeStoreWriter {
         position * DENSE_BLOCK_BYTES as u64
     }
 
-    fn put(&mut self, id: u64, lat: f64, lon: f64) -> Result<()> {
+    fn put_packed(&mut self, id: u64, packed: i64) -> Result<()> {
         if id >= self.max_nodes {
             return Err(crate::failure::input(anyhow!(
                 "NodeStore: Node ID {id} exceeds node_cache_max_nodes ({}); increase --node-cache-max-nodes or use --node-cache-mode memory",
@@ -821,9 +923,7 @@ impl DenseNodeStoreWriter {
             )));
         }
 
-        // Convert to fixed precision i32
-        let lat_fixed = (lat * SCALE_FACTOR) as i32;
-        let lon_fixed = (lon * SCALE_FACTOR) as i32;
+        let (lon_fixed, lat_fixed) = compressed::unpack_fixed(packed);
         let mut data = [0u8; NODE_SIZE];
         data[0..4].copy_from_slice(&lon_fixed.to_le_bytes());
         data[4..8].copy_from_slice(&lat_fixed.to_le_bytes());
@@ -984,27 +1084,16 @@ fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
 
 impl MemoryNodeStore {
     /// Insert a run of nodes; this store cannot fail.
-    fn put_batch(&mut self, nodes: &[(u64, f64, f64)]) {
+    fn put_packed_batch(&mut self, nodes: &[(u64, i64)]) {
         self.nodes.reserve(nodes.len());
-        for &(id, lat, lon) in nodes {
-            let lat_fixed = (lat * SCALE_FACTOR) as i32;
-            let lon_fixed = (lon * SCALE_FACTOR) as i32;
-            self.nodes.insert(id, (lon_fixed, lat_fixed));
+        for &(id, packed) in nodes {
+            self.nodes.insert(id, compressed::unpack_fixed(packed));
         }
-    }
-
-    #[cfg(test)]
-    fn put(&mut self, id: u64, lat: f64, lon: f64) -> Result<()> {
-        self.put_batch(&[(id, lat, lon)]);
-        Ok(())
     }
 
     fn get(&self, id: u64) -> Option<(f64, f64)> {
         let (lon_fixed, lat_fixed) = self.nodes.get(&id)?;
-        Some((
-            *lon_fixed as f64 / SCALE_FACTOR,
-            *lat_fixed as f64 / SCALE_FACTOR,
-        ))
+        Some((fixed_to_degrees(*lon_fixed), fixed_to_degrees(*lat_fixed)))
     }
 }
 
@@ -1015,8 +1104,8 @@ fn decode_coords(data: &[u8]) -> (f64, f64) {
     let lon_fixed = i32::from_le_bytes(lon_bytes);
     let lat_fixed = i32::from_le_bytes(lat_bytes);
 
-    let lon = lon_fixed as f64 / SCALE_FACTOR;
-    let lat = lat_fixed as f64 / SCALE_FACTOR;
+    let lon = fixed_to_degrees(lon_fixed);
+    let lat = fixed_to_degrees(lat_fixed);
 
     (lon, lat)
 }
@@ -1035,11 +1124,11 @@ mod tests {
         let lat = 51.5073509;
         let lon = -0.1277583;
 
-        let lat_fixed = (lat * SCALE_FACTOR) as i32;
-        let lon_fixed = (lon * SCALE_FACTOR) as i32;
+        let lat_fixed = degrees_to_fixed(lat);
+        let lon_fixed = degrees_to_fixed(lon);
 
-        let lat_decoded = lat_fixed as f64 / SCALE_FACTOR;
-        let lon_decoded = lon_fixed as f64 / SCALE_FACTOR;
+        let lat_decoded = fixed_to_degrees(lat_fixed);
+        let lon_decoded = fixed_to_degrees(lon_fixed);
 
         // Should be accurate to 7 decimal places (1e-7)
         assert!((lat - lat_decoded).abs() < 1e-7);
@@ -1071,10 +1160,10 @@ mod tests {
         let min_lon = -180.0;
 
         // Verify these fit in i32 after scaling
-        let max_lat_fixed = (max_lat * SCALE_FACTOR) as i32;
-        let max_lon_fixed = (max_lon * SCALE_FACTOR) as i32;
-        let min_lat_fixed = (min_lat * SCALE_FACTOR) as i32;
-        let min_lon_fixed = (min_lon * SCALE_FACTOR) as i32;
+        let max_lat_fixed = degrees_to_fixed(max_lat);
+        let max_lon_fixed = degrees_to_fixed(max_lon);
+        let min_lat_fixed = degrees_to_fixed(min_lat);
+        let min_lon_fixed = degrees_to_fixed(min_lon);
 
         assert_eq!(max_lat_fixed, 900_000_000);
         assert_eq!(max_lon_fixed, 1_800_000_000);
@@ -1082,8 +1171,8 @@ mod tests {
         assert_eq!(min_lon_fixed, -1_800_000_000);
 
         // Verify roundtrip
-        assert!((max_lat_fixed as f64 / SCALE_FACTOR - max_lat).abs() < 1e-7);
-        assert!((max_lon_fixed as f64 / SCALE_FACTOR - max_lon).abs() < 1e-7);
+        assert!((fixed_to_degrees(max_lat_fixed) - max_lat).abs() < 1e-7);
+        assert!((fixed_to_degrees(max_lon_fixed) - max_lon).abs() < 1e-7);
     }
 
     #[test]
@@ -1091,8 +1180,8 @@ mod tests {
         let lat = 0.0;
         let lon = 0.0;
 
-        let lat_fixed = (lat * SCALE_FACTOR) as i32;
-        let lon_fixed = (lon * SCALE_FACTOR) as i32;
+        let lat_fixed = degrees_to_fixed(lat);
+        let lon_fixed = degrees_to_fixed(lon);
 
         assert_eq!(lat_fixed, 0);
         assert_eq!(lon_fixed, 0);
@@ -1468,7 +1557,7 @@ mod tests {
     fn test_coords(id: u64, salt: u64) -> (f64, f64) {
         let lat = ((id * 7 + salt) % 1_700_000_000) as i64 - 850_000_000;
         let lon = ((id * 13 + salt) % 3_500_000_000) as i64 - 1_750_000_000;
-        (lat as f64 / SCALE_FACTOR, lon as f64 / SCALE_FACTOR)
+        (fixed_to_degrees(lat as i32), fixed_to_degrees(lon as i32))
     }
 
     /// The node reads back as what the cache's fixed-point encoding makes of
@@ -1476,8 +1565,8 @@ mod tests {
     fn assert_node(reader: &NodeStoreReader, id: u64, salt: u64) {
         let (lat, lon) = test_coords(id, salt);
         let expected = (
-            ((lon * SCALE_FACTOR) as i32) as f64 / SCALE_FACTOR,
-            ((lat * SCALE_FACTOR) as i32) as f64 / SCALE_FACTOR,
+            fixed_to_degrees(degrees_to_fixed(lon)),
+            fixed_to_degrees(degrees_to_fixed(lat)),
         );
         assert_eq!(reader.get(id), Some(expected), "node {id}");
     }
@@ -1624,6 +1713,140 @@ mod tests {
                 "lon mismatch: {lon} vs {unpacked_lon}"
             );
         }
+    }
+
+    /// What one fixed-point value `k` (1e-7 degrees) has to satisfy for a
+    /// default-granularity coordinate to be the same `f64` as a point and as
+    /// a way vertex, and to be stored as itself: by the integer path the
+    /// passes use, by the float path (`f64` in, for callers that have
+    /// nothing else), and by the float path as it was before either existed
+    /// (`1e-9 * nanodegrees`, truncated), so that caches hold what they held.
+    fn fixed_point_conversions_agree(k: i32) -> bool {
+        let nano = i64::from(k) * 100;
+        let from_cache = fixed_to_degrees(k);
+        // The PBF value at granularity 100, as a point feature gets it.
+        let from_pbf = nanodegrees_to_degrees(nano);
+        let previously_stored = ((1e-9 * nano as f64) * SCALE_FACTOR) as i32;
+        from_cache.to_bits() == from_pbf.to_bits()
+            && nanodegrees_to_fixed(nano) == k
+            && previously_stored == k
+            && degrees_to_fixed(from_cache) == k
+            && degrees_to_fixed(from_pbf) == k
+            && unpack_coords(pack_coords(from_pbf, from_pbf)) == (from_cache, from_cache)
+    }
+
+    #[test]
+    fn sampled_fixed_point_values_survive_the_cache_and_match_points() {
+        let edges = [
+            -1_800_000_000,
+            -1_799_999_999,
+            -900_000_000,
+            -900_000_001,
+            -899_999_999,
+            -1,
+            0,
+            1,
+            899_999_999,
+            900_000_000,
+            900_000_001,
+            1_799_999_999,
+            1_800_000_000,
+        ];
+        let sampled = (-1_800_000_000i32..=1_800_000_000).step_by(9973);
+        for k in sampled.chain(edges) {
+            assert!(fixed_point_conversions_agree(k), "k = {k}");
+        }
+    }
+
+    /// Every coordinate a default-granularity PBF can hold: about 8 s on
+    /// one core in release mode.
+    #[test]
+    #[ignore = "exhaustive (3.6e9 values); run in release mode"]
+    fn every_fixed_point_value_survives_the_cache_and_matches_points() {
+        for k in -1_800_000_000i32..=1_800_000_000 {
+            assert!(fixed_point_conversions_agree(k), "k = {k}");
+        }
+    }
+
+    #[test]
+    fn packing_rounds_to_the_nearest_fixed_point_value() {
+        // Truncation would store 0, 0, -1 -> 0 and 899_999_999 here.
+        assert_eq!(degrees_to_fixed(0.6e-7), 1);
+        assert_eq!(degrees_to_fixed(0.4e-7), 0);
+        assert_eq!(degrees_to_fixed(-0.6e-7), -1);
+        assert_eq!(degrees_to_fixed(-0.4e-7), 0);
+        assert_eq!(degrees_to_fixed(89.999_999_96), 900_000_000);
+        // Nanodegree values off the 1e-7 grid (granularity 1).
+        assert_eq!(degrees_to_fixed(nanodegrees_to_degrees(149)), 1);
+        assert_eq!(degrees_to_fixed(nanodegrees_to_degrees(151)), 2);
+        assert_eq!(degrees_to_fixed(nanodegrees_to_degrees(-151)), -2);
+        assert_eq!(degrees_to_fixed(nanodegrees_to_degrees(-149)), -1);
+        // The coordinate that `1e-9 * nano` gets wrong by one bit.
+        assert_eq!(nanodegrees_to_degrees(100).to_bits(), 1e-7f64.to_bits());
+        assert_eq!(
+            nanodegrees_to_degrees(40_712_775_300).to_bits(),
+            40.7127753f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn nanodegrees_round_to_the_nearest_fixed_point_value_ties_away_from_zero() {
+        let cases = [
+            (0, 0),
+            (49, 0),
+            (50, 1),
+            (51, 1),
+            (149, 1),
+            (150, 2),
+            (250, 3),
+            (-49, 0),
+            (-50, -1),
+            (-51, -1),
+            (-149, -1),
+            (-150, -2),
+            (-250, -3),
+            (123_456_789, 1_234_568),
+            (-123_456_789, -1_234_568),
+            (90_000_000_000, 900_000_000),
+            (-180_000_000_000, -1_800_000_000),
+            (179_999_999_949, 1_799_999_999),
+            (-179_999_999_950, -1_800_000_000),
+            // Not coordinates: the cache holds its extreme, not a wrapped value.
+            (i64::MAX, i32::MAX),
+            (i64::MIN, i32::MIN),
+            (214_748_364_750, i32::MAX),
+            (-214_748_364_850, i32::MIN),
+        ];
+        for (nano, fixed) in cases {
+            assert_eq!(nanodegrees_to_fixed(nano), fixed, "{nano}");
+            // Symmetric about zero.
+            if nano != i64::MIN && fixed != i32::MIN && fixed != i32::MAX {
+                assert_eq!(nanodegrees_to_fixed(-nano), -fixed, "-{nano}");
+            }
+        }
+        // Agrees with rounding the float wherever that is not a tie.
+        for nano in (-180_000_000_000i64..=180_000_000_000).step_by(99_999_989) {
+            if nano.rem_euclid(100) != 50 {
+                assert_eq!(
+                    nanodegrees_to_fixed(nano),
+                    degrees_to_fixed(nanodegrees_to_degrees(nano)),
+                    "{nano}"
+                );
+            }
+        }
+        let (lon, lat) = compressed::unpack_fixed(pack_fixed_coords(-3, 7));
+        assert_eq!((lat, lon), (-3, 7));
+        assert_eq!(pack_fixed_coords(-3, 7), pack_coords(-3e-7, 7e-7));
+    }
+
+    #[test]
+    fn only_blocks_off_the_fixed_point_grid_are_finer_than_the_cache() {
+        assert!(!block_is_finer_than_cache(100, 0, 0));
+        assert!(!block_is_finer_than_cache(1000, 0, -300));
+        assert!(block_is_finer_than_cache(1, 0, 0));
+        assert!(block_is_finer_than_cache(150, 0, 0));
+        assert!(block_is_finer_than_cache(100, 50, 0));
+        assert!(block_is_finer_than_cache(100, 0, -1));
     }
 
     // ============================================
