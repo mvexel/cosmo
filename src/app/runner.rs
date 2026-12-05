@@ -202,6 +202,7 @@ pub fn process_pbf(
         pass2_process(
             ExtractionInput {
                 path: &args.input,
+                sections: sections.as_ref(),
                 data_blocks: Some(data_blocks),
             },
             config,
