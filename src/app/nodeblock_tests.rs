@@ -1214,3 +1214,175 @@ fn first_node_id_cost() {
         );
     }
 }
+
+/// What `osmpbf` says a block holds, the way the section index asks it.
+fn osmpbf_kinds(blob: &Blob) -> Option<(bool, bool, bool)> {
+    let BlobDecode::OsmData(block) = blob.decode().ok()? else {
+        return None;
+    };
+    let (mut nodes, mut ways, mut relations) = (false, false, false);
+    for group in block.groups() {
+        nodes |= group.nodes().next().is_some() || group.dense_nodes().next().is_some();
+        ways |= group.ways().next().is_some();
+        relations |= group.relations().next().is_some();
+    }
+    Some((nodes, ways, relations))
+}
+
+fn relation(id: i64) -> Vec<u8> {
+    let mut msg = Vec::new();
+    field_varint(&mut msg, 1, id as u64);
+    field_bytes(&mut msg, 8, &packed([0]));
+    field_bytes(&mut msg, 9, &deltas(&[77]));
+    field_bytes(&mut msg, 10, &packed([1]));
+    msg
+}
+
+/// The raw kind probe and `osmpbf` for one block under every packing.
+/// Returns the probe's answer (the same under every packing).
+fn kinds_of(block: &[u8], label: &str) -> Option<(bool, bool, bool)> {
+    let mut answers = Vec::new();
+    for packing in PACKINGS {
+        let file = pbf(&[block.to_vec()], packing);
+        let blob = NodeBlobs::from_path(file.path())
+            .unwrap()
+            .nth(1)
+            .unwrap()
+            .unwrap();
+        let raw = blob.element_kinds();
+        let reference = osmpbf_kinds(&blob.into_osmpbf().unwrap());
+        if let Some(raw) = raw {
+            assert_eq!(Some(raw), reference, "{label}");
+        }
+        answers.push(raw);
+    }
+    assert!(
+        answers.iter().all(|answer| *answer == answers[0]),
+        "{label}"
+    );
+    answers[0]
+}
+
+#[test]
+fn element_kinds_match_osmpbf_on_every_mix_of_groups() {
+    let mut plain = Vec::new();
+    field_bytes(&mut plain, 1, &plain_node(42, 1, 2, true));
+    field_bytes(&mut plain, 1, &plain_node(43, 3, 4, false));
+    let dense_nodes = dense_group(&[5, 6, 9], &[7, -8, 9], &[-1, 2, -3], true);
+    let empty_dense = dense_group(&[], &[], &[], false);
+    let mut ways = Vec::new();
+    field_bytes(&mut ways, 3, &way(77, &[1, 5, 6]));
+    field_bytes(&mut ways, 3, &way(78, &[6, 5]));
+    let mut relations = Vec::new();
+    field_bytes(&mut relations, 4, &relation(9));
+    let mut changesets = Vec::new();
+    field_bytes(&mut changesets, 5, &[8, 1]);
+    // One group holding ways and relations, which writers do not produce
+    // but the format does not forbid.
+    let mut ways_and_relations = ways.clone();
+    ways_and_relations.extend_from_slice(&relations);
+    let empty_group = Vec::new();
+
+    // (group, nodes, ways, relations)
+    let groups: [(&Vec<u8>, bool, bool, bool); 8] = [
+        (&plain, true, false, false),
+        (&dense_nodes, true, false, false),
+        (&empty_dense, false, false, false),
+        (&ways, false, true, false),
+        (&relations, false, false, true),
+        (&changesets, false, false, false),
+        (&ways_and_relations, false, true, true),
+        (&empty_group, false, false, false),
+    ];
+    // Every block of zero to three of these groups, in every order.
+    let mut checked = 0;
+    for count in 0..=3u32 {
+        for pick in 0..groups.len().pow(count) {
+            let chosen: Vec<usize> = (0..count)
+                .map(|slot| pick / groups.len().pow(slot) % groups.len())
+                .collect();
+            let block_groups: Vec<Vec<u8>> = chosen.iter().map(|&i| groups[i].0.clone()).collect();
+            let expected = chosen.iter().fold((false, false, false), |all, &i| {
+                (
+                    all.0 | groups[i].1,
+                    all.1 | groups[i].2,
+                    all.2 | groups[i].3,
+                )
+            });
+            for scalars_first in [false, true] {
+                let scale = Scale {
+                    granularity: Some(1000),
+                    lat_offset: Some(-5),
+                    lon_offset: None,
+                    scalars_first,
+                };
+                let label = format!("groups {chosen:?}");
+                assert_eq!(
+                    kinds_of(&block(&block_groups, scale), &label),
+                    Some(expected),
+                    "{label}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 2 * (1 + 8 + 64 + 512));
+}
+
+#[test]
+fn element_kinds_leaves_unusual_blocks_to_osmpbf() {
+    let mut ways = Vec::new();
+    field_bytes(&mut ways, 3, &way(77, &[1, 5, 6]));
+
+    // No string table: not a valid block.
+    let mut no_strings = Vec::new();
+    field_bytes(&mut no_strings, 2, &ways);
+    assert_eq!(kinds_of(&no_strings, "no string table"), None);
+
+    // Dense nodes whose arrays do not agree on being empty.
+    for (ids, lats, lons) in [
+        (&[1i64, 2][..], &[][..], &[][..]),
+        (&[][..], &[1i64, 2][..], &[3i64, 4][..]),
+        (&[1, 2][..], &[1, 2][..], &[][..]),
+    ] {
+        let group = dense_group(ids, lats, lons, false);
+        let lopsided = block(&[group, ways.clone()], DEFAULT_SCALE);
+        assert_eq!(kinds_of(&lopsided, "lopsided dense nodes"), None);
+    }
+
+    // A group field with the wrong wire type, and a truncated group.
+    let mut odd = Vec::new();
+    field_varint(&mut odd, 3, 7);
+    assert_eq!(kinds_of(&block(&[odd], DEFAULT_SCALE), "varint ways"), None);
+    let mut cut = block(&[ways.clone()], DEFAULT_SCALE);
+    cut.truncate(cut.len() - 9);
+    assert_eq!(kinds_of(&cut, "truncated"), None);
+
+    // Unknown fields are skipped, as osmpbf skips them.
+    let mut extra = ways.clone();
+    field_varint(&mut extra, 15, 3);
+    let mut with_unknown = block(&[extra], DEFAULT_SCALE);
+    field_bytes(&mut with_unknown, 30, b"future");
+    assert_eq!(
+        kinds_of(&with_unknown, "unknown fields"),
+        Some((false, true, false))
+    );
+
+    // Not zlib or raw: the header blob, and an lzma-packed block.
+    let file = pbf(&[block(&[ways], DEFAULT_SCALE)], Packing::Raw);
+    let header = NodeBlobs::from_path(file.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(header.element_kinds(), None);
+    let mut lzma = Vec::new();
+    field_bytes(&mut lzma, 4, b"not really lzma");
+    let file = pbf_of_blobs(&[lzma]);
+    let blob = NodeBlobs::from_path(file.path())
+        .unwrap()
+        .nth(1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(blob.element_kinds(), None);
+}

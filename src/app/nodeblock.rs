@@ -122,6 +122,17 @@ impl NodeBlob {
         Ok(decoded)
     }
 
+    /// Which element types this data block holds, as (nodes, ways,
+    /// relations), read from the field tags of its groups without building
+    /// the block. `None` when the block has to be decoded by `osmpbf` to
+    /// tell (see [`RawBlob::element_kinds`]).
+    pub(crate) fn element_kinds(&self) -> Option<(bool, bool, bool)> {
+        match self {
+            NodeBlob::Raw(raw) => raw.element_kinds(),
+            NodeBlob::Osmpbf(_) => None,
+        }
+    }
+
     /// The blob as `osmpbf` would have read it.
     pub(crate) fn into_osmpbf(self) -> osmpbf::Result<Blob> {
         match self {
@@ -178,6 +189,18 @@ impl RawBlob {
                 },
             )
         })
+    }
+
+    /// Whether the block holds nodes, ways and relations, as `osmpbf`'s
+    /// group iterators would report it (`next().is_some()`), from the
+    /// top-level fields of the block and of its groups only: elements are
+    /// not parsed, so damage inside one goes unnoticed here.
+    ///
+    /// `None` for anything but a plain block (not zlib or raw, no string
+    /// table, an unexpected wire type, a `DenseNodes` message whose arrays
+    /// disagree on being empty): the caller decodes it with `osmpbf`.
+    pub(crate) fn element_kinds(&self) -> Option<(bool, bool, bool)> {
+        self.with_block(block_element_kinds)
     }
 
     /// Like [`RawBlob::decode_nodes`] for callers that need only the IDs;
@@ -1058,6 +1081,73 @@ fn dense_nodes<V: NodeVisitor>(dense: &[u8], visitor: &mut V) -> Option<u64> {
     Some(count)
 }
 
+/// See [`RawBlob::element_kinds`].
+fn block_element_kinds(block: &[u8]) -> Option<(bool, bool, bool)> {
+    let (mut nodes, mut ways, mut relations) = (false, false, false);
+    let mut has_stringtable = false;
+    let mut cursor = Wire::new(block);
+    while !cursor.is_empty() {
+        match cursor.varint()? {
+            0x0A => {
+                cursor.bytes()?;
+                has_stringtable = true;
+            }
+            0x12 => {
+                let mut group = Wire::new(cursor.bytes()?);
+                while !group.is_empty() {
+                    match group.varint()? {
+                        0x0A => {
+                            group.bytes()?;
+                            nodes = true;
+                        }
+                        0x12 => nodes |= dense_has_nodes(group.bytes()?)?,
+                        0x1A => {
+                            group.bytes()?;
+                            ways = true;
+                        }
+                        0x22 => {
+                            group.bytes()?;
+                            relations = true;
+                        }
+                        0x2A => {
+                            group.bytes()?;
+                        }
+                        tag => group.skip(tag, &[1, 2, 3, 4, 5])?,
+                    }
+                }
+            }
+            // The scalar fields, with the wire type they must have.
+            0x88 | 0x90 | 0x98 | 0xA0 => {
+                cursor.varint()?;
+            }
+            tag => cursor.skip(tag, &[1, 2, 17, 18, 19, 20])?,
+        }
+    }
+    // A required field: osmpbf reports the block as invalid.
+    has_stringtable.then_some((nodes, ways, relations))
+}
+
+/// Whether a `DenseNodes` message holds a node. `None` when its three arrays
+/// are not plainly all empty or all non-empty.
+fn dense_has_nodes(dense: &[u8]) -> Option<bool> {
+    let (mut ids, mut lats, mut lons) = (false, false, false);
+    let mut cursor = Wire::new(dense);
+    while !cursor.is_empty() {
+        let tag = cursor.varint()?;
+        let slot = match tag {
+            0x0A => &mut ids,
+            0x42 => &mut lats,
+            0x4A => &mut lons,
+            _ => {
+                cursor.skip(tag, &[1, 8, 9])?;
+                continue;
+            }
+        };
+        *slot |= !cursor.bytes()?.is_empty();
+    }
+    (ids == lats && ids == lons).then_some(ids)
+}
+
 /// Number of varints in a packed field, without decoding them. `None` when
 /// the data ends inside a varint.
 fn varint_count(packed: &[u8]) -> Option<u64> {
@@ -1115,6 +1205,21 @@ impl NodeBlobs {
                 position: bytes.start,
             },
             remaining: Some(blocks.len()),
+        })
+    }
+
+    /// The one blob that starts at byte `offset` of the file.
+    pub(crate) fn at_offset(path: &Path, offset: u64) -> Result<Self> {
+        let mut file = File::open(path)
+            .with_context(|| format!("Section index: failed to open {}", path.display()))?;
+        file.seek(SeekFrom::Start(offset))
+            .context("Section index: failed to seek to a data block")?;
+        Ok(Self {
+            source: Source::Raw {
+                reader: BufReader::new(file),
+                position: offset,
+            },
+            remaining: Some(1),
         })
     }
 
@@ -1200,7 +1305,7 @@ fn read_frame(reader: &mut BufReader<File>) -> Frame {
 
 /// Parse a `BlobHeader`: whether it announces a data (not header) blob, and
 /// the size of the blob that follows.
-fn blob_header(header: &[u8]) -> Option<(bool, usize)> {
+pub(crate) fn blob_header(header: &[u8]) -> Option<(bool, usize)> {
     let mut cursor = Wire::new(header);
     let mut is_data = None;
     let mut data_size = None;
