@@ -1048,6 +1048,11 @@ impl Iterator for NodeBlobs {
     }
 }
 
+#[path = "wayblock.rs"]
+mod wayblock;
+
+pub(crate) use wayblock::collect_member_ways;
+
 #[cfg(test)]
 #[path = "nodeblock_tests.rs"]
 mod tests;

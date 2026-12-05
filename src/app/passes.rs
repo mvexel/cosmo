@@ -20,7 +20,9 @@ use crate::pipeline::{
 use crate::storage::{NodeStoreReader, NodeStoreWriter};
 use crate::utils::{CounterKind, ProgressCounter};
 
-use super::nodeblock::{par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable};
+use super::nodeblock::{
+    collect_member_ways, par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable,
+};
 use super::reporting::log_sorted_header;
 use super::sections::{Kinds, SectionIndex};
 use super::sink_setup::SinkMap;
@@ -481,8 +483,10 @@ impl Drop for WriterGuard {
     }
 }
 
-/// With a section index only the node blocks are read, plus the way blocks
-/// when `way_filter` is set.
+/// With a section index only the node blocks are read here; when
+/// `way_filter` is set the way section is then read on its own, by
+/// [`collect_member_ways`], for the refs of those ways. Without an index the
+/// one read of the whole file serves both.
 ///
 /// Blocks are always decoded in parallel. With `use_parallel` the node store
 /// receives them in whatever order they finish. Without it (the sparse cache,
@@ -497,16 +501,13 @@ pub(crate) fn pass1_index_nodes(
     way_filter: Option<Arc<HashSet<i64>>>,
     expected_nodes: Option<u64>,
 ) -> Result<IndexedInput> {
-    let section = sections.map(|index| {
-        let nodes = index.nodes();
-        let blocks = if way_filter.is_some() {
-            // Nodes precede ways, so the two sections form one run of blocks.
-            nodes.start..index.ways().end.max(nodes.end)
-        } else {
-            nodes
-        };
-        (index, blocks)
-    });
+    // A block on the boundary of the two sections is read by both: for its
+    // nodes here, for its ways by the member-way collection.
+    let section = sections.map(|index| (index, index.nodes()));
+    let (way_filter, indexed_member_ways) = match (sections, way_filter) {
+        (Some(index), Some(wanted)) => (None, Some((index, wanted))),
+        (_, way_filter) => (way_filter, None),
+    };
     let ordered = !use_parallel;
     // (position, blob) pairs. An ordered commit needs the blobs in file
     // order, which one reader feeding the workers gives; otherwise, with a
@@ -652,10 +653,13 @@ pub(crate) fn pass1_index_nodes(
         ));
     }
 
-    let way_store = Arc::try_unwrap(way_store)
-        .expect("way_store Arc should have single owner after decode")
-        .into_inner()
-        .unwrap();
+    let way_store = match indexed_member_ways {
+        Some((index, wanted)) => collect_member_ways(index, &wanted, || {})?,
+        None => Arc::try_unwrap(way_store)
+            .expect("way_store Arc should have single owner after decode")
+            .into_inner()
+            .unwrap(),
+    };
     Ok(IndexedInput {
         node_store,
         node_count,
