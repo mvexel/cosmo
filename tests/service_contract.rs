@@ -1503,8 +1503,8 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
     let input = dir.path().join("clipped.osm.pbf");
     let ways: &[(i64, bool, &[i64])] = &[
         (10, true, &[1, 2, 3]),      // complete
-        (11, true, &[1, 99, 2, 98]), // two refs missing: written from nodes 1 and 2
-        (12, true, &[97, 3]),        // one ref missing: one node left, dropped
+        (11, true, &[1, 99, 2, 98]), // two refs missing: nodes 1 and 2 left, withheld
+        (12, true, &[97, 3]),        // one ref missing: one node left, never written
         (13, false, &[96, 95]),      // selected by no table: never looked up
     ];
     fs::write(&input, test_pbf(true, &[&[1, 2], &[3, 4]], ways)).unwrap();
@@ -1537,7 +1537,9 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
     for (run, options) in store_options.iter().enumerate() {
         let outputs = dir.path().join(format!("out-{run}"));
         let manifest = dir.path().join(format!("manifest-{run}.json"));
+        // No `--missing-nodes`: the default policy, `drop`.
         let output = convert_plain(&input, &filters, &outputs)
+            .env_remove("COSMO_MISSING_NODES")
             .args(["--format", "geojsonl", "--manifest"])
             .arg(&manifest)
             .args(*options)
@@ -1550,16 +1552,16 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
         assert_eq!(completed["event"], "completed");
         assert_eq!(completed["ways_with_missing_nodes"], 2, "{options:?}");
         assert_eq!(completed["missing_node_refs"], 3, "{options:?}");
-        // The default policy, recorded; it withholds nothing.
-        assert_eq!(completed["missing_nodes"], "shorten", "{options:?}");
-        assert_eq!(completed["ways_dropped_missing_nodes"], 0, "{options:?}");
+        // The default policy, recorded; it withholds way 11, which two
+        // tables selected and which counts once.
+        assert_eq!(completed["missing_nodes"], "drop", "{options:?}");
+        assert_eq!(completed["ways_dropped_missing_nodes"], 1, "{options:?}");
         let manifest: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
         assert_eq!(completed, &manifest);
 
-        // Reporting changes nothing about what is written: per table, the
-        // complete way and the shortened one.
+        // Per table, the complete way and nothing else.
         for artifact in completed["artifacts"].as_array().unwrap() {
-            assert_eq!(artifact["features"], 2, "{options:?}");
+            assert_eq!(artifact["features"], 1, "{options:?}");
             let lines = sorted_lines(Path::new(artifact["path"].as_str().unwrap()));
             let lengths: Vec<usize> = lines
                 .iter()
@@ -1568,10 +1570,7 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
                     feature["geometry"]["coordinates"].as_array().unwrap().len()
                 })
                 .collect();
-            assert!(
-                lengths == [2, 3] || lengths == [3, 2],
-                "{options:?}: {lines:?}"
-            );
+            assert_eq!(lengths, [3], "{options:?}: {lines:?}");
         }
 
         let seen = summaries(&events);
@@ -1588,6 +1587,7 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
     // A clean run: both totals present as the number 0, and no summary.
     let manifest = dir.path().join("clean.json");
     let clean = convert(&filters, &dir.path().join("clean"), &manifest)
+        .env_remove("COSMO_MISSING_NODES")
         .output()
         .unwrap();
     let events = events(&clean);
@@ -1596,7 +1596,7 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
     assert_eq!(completed["missing_node_refs"].as_u64(), Some(0));
     assert_eq!(completed["ways_with_missing_nodes"].as_u64(), Some(0));
     assert_eq!(completed["ways_dropped_missing_nodes"].as_u64(), Some(0));
-    assert_eq!(completed["missing_nodes"], "shorten");
+    assert_eq!(completed["missing_nodes"], "drop");
     assert!(summaries(&events).is_empty());
     let manifest: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     assert_eq!(completed, &manifest);

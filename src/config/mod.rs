@@ -255,10 +255,10 @@ pub struct RuntimeConfig {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum MissingNodePolicy {
-    /// Build the way from the nodes that were found, in order (the default).
-    #[default]
+    /// Build the way from the nodes that were found, in order.
     Shorten,
-    /// Write no feature for the way, in any table.
+    /// Write no feature for the way, in any table (the default).
+    #[default]
     Drop,
     /// Write no feature for a closed way in a table that does not take
     /// closed ways as lines (`closed_way: linestring`); shorten every other
@@ -1232,7 +1232,7 @@ table:
                 "{summary}"
             );
         }
-        assert_eq!(MissingNodePolicy::default(), MissingNodePolicy::Shorten);
+        assert_eq!(MissingNodePolicy::default(), MissingNodePolicy::Drop);
         assert_eq!(MissingNodePolicy::Shorten.as_str(), "shorten");
         assert_eq!(MissingNodePolicy::Drop.as_str(), "drop");
         assert_eq!(MissingNodePolicy::DropAreas.as_str(), "drop-areas");

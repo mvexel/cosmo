@@ -257,7 +257,7 @@ Terminal record of a successful `convert`; nothing is emitted after it.
   `COSMO_PARQUET_COMPRESSION`; levels are 1-22.
 
 ```json
-{"event":"completed","schema_version":1,"cosmo_version":"0.3.0","format":"geoparquet","elapsed_seconds":12.8,"artifacts":[{"table":"roads","path":"out/roads.parquet","features":39850,"bytes":4521984}],"missing_node_refs":0,"ways_with_missing_nodes":0,"missing_nodes":"shorten","ways_dropped_missing_nodes":0,"parquet_compression":"none","resources":{"peak_rss_bytes":63438848,"peak_rss_anon_bytes":41943040,"peak_rss_file_bytes":20971520,"peak_rss_shmem_bytes":0}}
+{"event":"completed","schema_version":1,"cosmo_version":"0.3.0","format":"geoparquet","elapsed_seconds":12.8,"artifacts":[{"table":"roads","path":"out/roads.parquet","features":39850,"bytes":4521984}],"missing_node_refs":0,"ways_with_missing_nodes":0,"missing_nodes":"drop","ways_dropped_missing_nodes":0,"parquet_compression":"none","resources":{"peak_rss_bytes":63438848,"peak_rss_anon_bytes":41943040,"peak_rss_file_bytes":20971520,"peak_rss_shmem_bytes":0}}
 ```
 
 A successful `index-nodes` also ends with `completed`, carrying
@@ -306,18 +306,19 @@ digests of the artifacts it publishes.
 An input can contain ways that reference nodes it does not contain (an extract
 cut without complete ways, typically). Cosmo does not fail on them. What it
 writes for such a way is chosen with
-`convert --missing-nodes shorten|drop|drop-areas` (`COSMO_MISSING_NODES`); any
-other value is `invalid_arguments`.
+`convert --missing-nodes drop|shorten|drop-areas` (`COSMO_MISSING_NODES`); any
+other value is `invalid_arguments`. The default is `drop`.
 
-- `shorten`, the default: a way is written from the nodes that were found, in
+- `shorten`: a way is written from the nodes that were found, in
   order, or not at all when fewer than two remain or the remaining nodes no
   longer form a geometry its table accepts. Open or closed is judged from what
   remains (first coordinate equal to the last): a closed way that loses an
   inner node is still closed and is written with that corner missing; one that
   loses its closing node is an open way, written by a table that takes open
   ways and by no other.
-- `drop`: a way with at least one unresolved node reference is written to no
-  table, whatever the table's geometry settings (lines, polygons, centroids).
+- `drop`, the default: a way with at least one unresolved node reference is
+  written to no table, whatever the table's geometry settings (lines,
+  polygons, centroids).
 - `drop-areas`: decided per table. A way with at least one unresolved node
   reference is not written to a table when (a) the way is closed, by its node
   references as they are in the input (first reference equal to the last, at
@@ -375,9 +376,15 @@ every mode, at any `--jobs`. A nodes-only run looks up no way nodes and reports
 
 `missing_node_refs` and `ways_with_missing_nodes`, and later `missing_nodes`
 and `ways_dropped_missing_nodes`, were added within schema version 1; consumers
-ignore unknown fields, so a consumer that predates them is unaffected. A run
-without `--missing-nodes` behaves and writes exactly as before the option
-existed.
+ignore unknown fields, so a consumer that predates them is unaffected.
+
+Before the option existed every run behaved as `shorten` does. The default is
+now `drop`, so a run without `--missing-nodes` on an input with missing way
+nodes writes fewer features than it did (`ways_dropped_missing_nodes` says how
+many ways); on an input without them the output is the same bytes. A service
+that needs the earlier output passes `--missing-nodes shorten`, and one that
+depends on a particular policy passes it explicitly and checks `missing_nodes`
+in `completed`.
 
 ### `failed`
 

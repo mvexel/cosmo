@@ -179,15 +179,15 @@ pub struct ConvertArgs {
     pub bbox: Option<[f64; 4]>,
 
     /// What to do with a way that references nodes the input does not
-    /// contain (typical of a clipped extract): `shorten` builds it from the
-    /// nodes that were found, `drop` writes no feature for it, `drop-areas`
+    /// contain (typical of a clipped extract): `drop` writes no feature for
+    /// it, `shorten` builds it from the nodes that were found, `drop-areas`
     /// shortens lines and writes no feature for a closed way that a table
     /// would turn into a polygon or centroid
     #[arg(
         long,
         value_enum,
         value_name = "POLICY",
-        default_value_t = MissingNodePolicy::Shorten,
+        default_value_t = MissingNodePolicy::Drop,
         env = "COSMO_MISSING_NODES"
     )]
     pub missing_nodes: MissingNodePolicy,

@@ -830,17 +830,17 @@ To emit closed-way polygons while dropping open ways, set `way: false` and
 `closed_way: polygon`. To exclude all ways (e.g. a node-only extract), set both
 `way: false` and `closed_way: false`.
 
-Whether a way is open or closed is judged from the nodes Cosmo found for it.
 In an extract that was cut without complete ways, a way can reference nodes
-that are not in the file. By default such a way is built from the nodes that
-remain, so a closed way that loses the node it starts and ends at is handled
-by `way`, not `closed_way`, and one that loses another node keeps its type
-with a corner cut off. Run `cosmo convert --missing-nodes drop` to leave such
-ways out instead, or `--missing-nodes drop-areas` to leave out only the closed
-ones: with it, a closed way that has a missing node is written only by a table
-with `closed_way: linestring` (not with `polygon`, `centroid` or `false`, and
-not by the `way` setting when it lost the node it starts and ends at), while
-open ways are still shortened. See
+that are not in the file. By default such a way is not written to any table
+(`cosmo convert --missing-nodes drop`). With `--missing-nodes shorten` it is
+built from the nodes that remain, and whether it is open or closed is then
+judged from those: a closed way that loses the node it starts and ends at is
+handled by `way`, not `closed_way`, and one that loses another node keeps its
+type with a corner cut off. `--missing-nodes drop-areas` shortens open ways
+and leaves out the closed ones: with it, a closed way that has a missing node
+is written only by a table with `closed_way: linestring` (not with `polygon`,
+`centroid` or `false`, and not by the `way` setting when it lost the node it
+starts and ends at). See
 [Ways with missing nodes](../README.md#ways-with-missing-nodes).
 
 ### Relation Geometry
