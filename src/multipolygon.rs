@@ -34,7 +34,8 @@ use geo::algorithm::winding_order::Winding;
 use geo_types::{Coord, LineString, MultiPolygon, Polygon as GeoPolygon};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
 
 /// A node id.
 pub type NodeId = i64;
@@ -42,15 +43,17 @@ pub type NodeId = i64;
 pub type WayId = i64;
 
 /// Hasher for sets and maps keyed by one node or way id. Every node of every
-/// ring goes through such a set, and the default hasher, which resists
-/// crafted keys, costs several times the rest of that work. Nothing here
-/// depends on the order a set or map iterates in.
-#[derive(Default)]
-struct IdHasher(u64);
+/// ring goes through such a set, and the default hasher costs several times
+/// the rest of that work. Nothing here depends on the order a set or map
+/// iterates in, so the key does not show in any output.
+pub(crate) struct IdHasher {
+    key: (u64, u64),
+    hash: u64,
+}
 
 impl Hasher for IdHasher {
     fn finish(&self) -> u64 {
-        self.0
+        self.hash
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -60,10 +63,13 @@ impl Hasher for IdHasher {
     }
 
     fn write_u64(&mut self, value: u64) {
-        // Multiply-and-fold: IDs are dense runs of integers, and the table
-        // takes its bucket from the low bits and its tag from the high ones.
-        let mixed = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.0 = mixed ^ (mixed >> 32);
+        // Two rounds of multiply-and-fold: IDs are dense runs of integers,
+        // and the table takes its bucket from the low bits and its tag from
+        // the high ones. The second multiplier is part of the key, so which
+        // IDs share a bucket cannot be worked out from the IDs alone.
+        let mixed = (self.hash ^ value ^ self.key.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mixed = (mixed ^ (mixed >> 32)).wrapping_mul(self.key.1);
+        self.hash = mixed ^ (mixed >> 29);
     }
 
     fn write_i64(&mut self, value: i64) {
@@ -71,8 +77,42 @@ impl Hasher for IdHasher {
     }
 }
 
-type IdSet = HashSet<i64, BuildHasherDefault<IdHasher>>;
-type IdMap<V> = HashMap<i64, V, BuildHasherDefault<IdHasher>>;
+/// Makes [`IdHasher`]s with one key. The default key is drawn once per
+/// process from the standard library's random hasher state, so a crafted
+/// input cannot be made to fill one bucket of these tables.
+#[derive(Clone, Copy)]
+pub(crate) struct IdHashKey(u64, u64);
+
+impl IdHashKey {
+    fn from_seed(seed: u64) -> Self {
+        let other = seed.rotate_left(32) ^ 0xD6E8_FEB8_6659_FD93;
+        // An even multiplier would discard high bits.
+        Self(seed, other | 1)
+    }
+}
+
+impl Default for IdHashKey {
+    fn default() -> Self {
+        static KEY: OnceLock<u64> = OnceLock::new();
+        let seed =
+            *KEY.get_or_init(|| std::collections::hash_map::RandomState::new().hash_one(0x1D_u64));
+        Self::from_seed(seed)
+    }
+}
+
+impl BuildHasher for IdHashKey {
+    type Hasher = IdHasher;
+
+    fn build_hasher(&self) -> IdHasher {
+        IdHasher {
+            key: (self.0, self.1),
+            hash: 0,
+        }
+    }
+}
+
+type IdSet = HashSet<i64, IdHashKey>;
+pub(crate) type IdMap<V> = HashMap<i64, V, IdHashKey>;
 
 /// Whether `tags` describe a relation that is assembled as an area: a
 /// multipolygon or a boundary.
@@ -1060,13 +1100,64 @@ mod tests {
         ids.extend((1..2_000).map(|k| -k));
         ids.sort_unstable();
         ids.dedup();
-        let mut set = IdSet::default();
-        for &id in &ids {
-            assert!(set.insert(id), "{id} inserted twice");
+        // Whatever the key, a set holds exactly what was put in it.
+        let keys = [
+            IdHashKey::default(),
+            IdHashKey::from_seed(0),
+            IdHashKey::from_seed(1),
+            IdHashKey::from_seed(u64::MAX),
+            IdHashKey::from_seed(0x0123_4567_89AB_CDEF),
+        ];
+        let sets: Vec<IdSet> = keys
+            .iter()
+            .map(|&key| {
+                let mut set = IdSet::with_hasher(key);
+                for &id in &ids {
+                    assert!(set.insert(id), "{id} inserted twice");
+                }
+                assert_eq!(set.len(), ids.len());
+                assert!(ids.iter().all(|id| set.contains(id)));
+                assert!(!set.contains(&(i64::MAX - 7)));
+                set
+            })
+            .collect();
+        for set in &sets[1..] {
+            assert_eq!(*set, sets[0]);
         }
-        assert_eq!(set.len(), ids.len());
-        assert!(ids.iter().all(|id| set.contains(id)));
-        assert!(!set.contains(&(i64::MAX - 7)));
+        // The keys do differ: the same ID hashes differently under each.
+        let hashes: HashSet<u64> = keys[1..]
+            .iter()
+            .map(|key| key.hash_one(12_345i64))
+            .collect();
+        assert_eq!(hashes.len(), 4);
+        // One key per process.
+        assert_eq!(
+            IdHashKey::default().hash_one(7i64),
+            IdHashKey::default().hash_one(7i64)
+        );
+    }
+
+    #[test]
+    fn assembly_does_not_depend_on_the_hash_key() {
+        // Same relation, assembled twice in this process and compared with
+        // the fixed expectations of the other tests: branching reports the
+        // lowest node whatever order the map of way ends iterates in.
+        let a = [n(0, 0), n(5, 0)];
+        let b = [n(5, 0), n(5, 5)];
+        let c = [n(5, 0), n(9, 9)];
+        let d = [n(0, 0), n(9, 9)];
+        let e = [n(0, 0), n(5, 5)];
+        let members = [
+            member(1, "outer", &a),
+            member(2, "outer", &b),
+            member(3, "outer", &c),
+            member(4, "outer", &d),
+            member(5, "outer", &e),
+        ];
+        let lowest = n(0, 0).min(n(5, 0));
+        for _ in 0..20 {
+            assert_eq!(run(&members), Err(Problem::Branching(lowest)));
+        }
     }
 
     #[test]
