@@ -9,6 +9,15 @@ const SPARSE_BYTES_PER_NODE: u64 = 16;
 /// proves the full node table is small enough to keep comfortably in RAM.
 pub(crate) const AUTO_MEMORY_MAX_NODES: u64 = 1_000_000;
 
+/// From this sparse cache size on, `auto` writes the compact layout instead.
+///
+/// Measured on an 8-core Linux host: with a 2.6 GiB sparse cache (California)
+/// compact made a job about 2 s slower, since both fit in memory and compact
+/// costs more to write; with a 24.7 GiB one (United States) compact was 15 to
+/// 20% faster uncapped and the only one of the two to finish under a 16 GiB
+/// memory limit, because its 9.1 GiB file stays in the page cache.
+pub(crate) const AUTO_COMPACT_MIN_SPARSE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NodeCacheStats {
     pub node_count: u64,
@@ -305,11 +314,15 @@ fn resolve_auto_mode(
         )));
     }
 
+    let sparse_bytes = stats.node_count.saturating_mul(SPARSE_BYTES_PER_NODE);
+    let (sorted_mode, sorted_label) = sparse_or_compact(sparse_bytes);
+
     if !dense_within_limit {
         return Ok(ResolvedNodeCacheMode {
-            mode: NodeCacheMode::Sparse,
+            mode: sorted_mode,
             description: format!(
-                "sparse (auto-selected: max node ID {} exceeds dense limit {}; {})",
+                "{} (auto-selected: max node ID {} exceeds dense limit {}; {})",
+                sorted_label,
                 stats.max_node_id,
                 configured_dense_max_nodes,
                 describe_stats(stats)
@@ -318,7 +331,6 @@ fn resolve_auto_mode(
         });
     }
 
-    let sparse_bytes = stats.node_count.saturating_mul(SPARSE_BYTES_PER_NODE);
     let dense_bytes = dense_max_nodes.saturating_mul(DENSE_BYTES_PER_NODE);
     if dense_bytes <= sparse_bytes {
         Ok(ResolvedNodeCacheMode {
@@ -333,15 +345,30 @@ fn resolve_auto_mode(
         })
     } else {
         Ok(ResolvedNodeCacheMode {
-            mode: NodeCacheMode::Sparse,
+            mode: sorted_mode,
             description: format!(
-                "sparse (auto-selected: sparse cache {:.1} GiB < dense cache {:.1} GiB; {})",
+                "{} (auto-selected: sparse cache would be {:.1} GiB < dense cache {:.1} GiB{}; {})",
+                sorted_label,
                 bytes_to_gib(sparse_bytes),
                 bytes_to_gib(dense_bytes),
+                if sorted_mode == NodeCacheMode::Compact {
+                    ", and large enough to write it compact"
+                } else {
+                    ""
+                },
                 describe_stats(stats)
             ),
             dense_max_nodes,
         })
+    }
+}
+
+/// The sorted-input cache `auto` uses when it has decided against dense.
+fn sparse_or_compact(sparse_bytes: u64) -> (NodeCacheMode, &'static str) {
+    if sparse_bytes >= AUTO_COMPACT_MIN_SPARSE_BYTES {
+        (NodeCacheMode::Compact, "compact")
+    } else {
+        (NodeCacheMode::Sparse, "sparse")
     }
 }
 
@@ -522,13 +549,39 @@ mod tests {
     }
 
     #[test]
-    fn sample_selects_sparse_when_ids_exceed_the_dense_limit() {
+    fn sample_selects_compact_when_ids_exceed_the_dense_limit() {
+        // 10 G nodes would be a 160 GiB sparse cache: far above the floor.
         let stats = sample(1_250_000, 8_000, 255, 13_500_000_000)
             .estimate(1_000_000_000)
             .expect("conclusive");
         let resolved = resolve_node_cache_mode(NodeCacheMode::Auto, Some(&stats), 1_000_000_000)
             .expect("auto resolves");
-        assert_eq!(resolved.mode, NodeCacheMode::Sparse);
+        assert_eq!(resolved.mode, NodeCacheMode::Compact);
+        assert!(resolved.description.starts_with("compact (auto-selected"));
+    }
+
+    #[test]
+    fn auto_writes_the_sorted_cache_compact_from_the_size_floor() {
+        let floor_nodes = AUTO_COMPACT_MIN_SPARSE_BYTES / SPARSE_BYTES_PER_NODE;
+        let mode_for = |node_count: u64| {
+            let stats = NodeCacheStats {
+                node_count,
+                max_node_id: 13_000_000_000,
+                node_ids_sorted: true,
+                estimated: false,
+                ..NodeCacheStats::default()
+            };
+            resolve_node_cache_mode(NodeCacheMode::Auto, Some(&stats), 16_000_000_000)
+                .expect("auto resolves")
+        };
+        assert_eq!(mode_for(floor_nodes - 1).mode, NodeCacheMode::Sparse);
+        let at_floor = mode_for(floor_nodes);
+        assert_eq!(at_floor.mode, NodeCacheMode::Compact);
+        assert!(at_floor.description.contains("write it compact"));
+        // California (about 160 M nodes) stays sparse; the United States
+        // (about 1.54 G nodes) is written compact.
+        assert_eq!(mode_for(160_000_000).mode, NodeCacheMode::Sparse);
+        assert_eq!(mode_for(1_540_000_000).mode, NodeCacheMode::Compact);
     }
 
     #[test]
