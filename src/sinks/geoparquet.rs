@@ -7,17 +7,23 @@ use arrow_array::builder::{BinaryBuilder, StringBuilder};
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
+use crossbeam_channel::{unbounded, Sender};
 use geozero::wkb::{WkbDialect, WkbWriter};
 use geozero::{CoordDimensions, GeozeroGeometry};
-use parquet::arrow::{arrow_writer::ArrowWriterOptions, ArrowSchemaConverter, ArrowWriter};
+use parquet::arrow::arrow_writer::{
+    compute_leaves, ArrowColumnChunk, ArrowColumnWriter, ArrowRowGroupWriterFactory,
+    ArrowWriterOptions,
+};
+use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
 use parquet::basic::{Compression, LogicalType, Repetition, Type as PhysicalType, ZstdLevel};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
+use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::{SchemaDescriptor, Type};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// PROJJSON for EPSG:4326 (WGS 84). Static constant extracted from libproj.
 /// This is a well-known, stable definition — embedding it removes the runtime
@@ -107,7 +113,7 @@ impl std::str::FromStr for ParquetCompression {
 }
 
 pub struct GeoParquetSink {
-    writer: Option<ArrowWriter<File>>,
+    writer: Option<RowGroupPipeline>,
     encoder: Arc<GeoParquetEncoder>,
     /// Rows from `add_feature`, encoded `batch_size` at a time.
     rows_buf: Vec<FeatureRow>,
@@ -262,6 +268,483 @@ impl BatchEncoder for GeoParquetEncoder {
     }
 }
 
+/// Arrow schema and Parquet writer options of an output file.
+/// `row_group_rows` overrides the writer's default row group size (tests).
+fn writer_options(
+    columns: &[ColumnSpec],
+    include_properties: bool,
+    version: GeoParquetVersion,
+    compression: ParquetCompression,
+    row_group_rows: Option<usize>,
+) -> Result<(Arc<Schema>, ArrowWriterOptions)> {
+    let mut fields = vec![Field::new("geometry", DataType::Binary, false)];
+    for col in columns {
+        let data_type = match col.col_type {
+            ColumnType::String => DataType::Utf8,
+            ColumnType::Integer => DataType::Int64,
+            ColumnType::Float => DataType::Float64,
+            ColumnType::Json => DataType::Utf8,
+        };
+        fields.push(Field::new(&col.name, data_type, true));
+    }
+    if include_properties {
+        fields.push(Field::new("properties", DataType::Utf8, false));
+    }
+
+    let schema = Arc::new(Schema::new(fields));
+
+    // GeoParquet 2 requires a native GEOMETRY annotation. Keep Arrow's
+    // binary representation while supplying the physical Parquet schema.
+    let converted = ArrowSchemaConverter::new().convert(&schema)?;
+    let mut parquet_fields = converted.root_schema().get_fields().to_vec();
+    if version == GeoParquetVersion::V2_0 {
+        parquet_fields[0] = Arc::new(
+            Type::primitive_type_builder("geometry", PhysicalType::BYTE_ARRAY)
+                .with_repetition(Repetition::REQUIRED)
+                .with_logical_type(Some(LogicalType::Geometry {
+                    crs: Some(EPSG_4326_PROJJSON.to_owned()),
+                }))
+                .build()?,
+        );
+    }
+    let parquet_schema = SchemaDescriptor::new(Arc::new(
+        Type::group_type_builder("schema")
+            .with_fields(parquet_fields)
+            .build()?,
+    ));
+    // `none` uses exactly the writer's default properties.
+    let mut properties = match compression {
+        ParquetCompression::None => WriterProperties::builder(),
+        _ => WriterProperties::builder().set_compression(compression.codec()?),
+    };
+    if let Some(rows) = row_group_rows {
+        properties = properties.set_max_row_group_size(rows);
+    }
+    let options = ArrowWriterOptions::new()
+        .with_properties(properties.build())
+        .with_parquet_schema(parquet_schema);
+    Ok((schema, options))
+}
+
+/// Most row groups of one file that are encoded at the same time.
+const MAX_ROW_GROUP_ENCODERS: usize = 4;
+
+/// Record batches that may wait for a row-group encoder, in bytes of Arrow
+/// data, per encoder thread of a file. The limit is shared by all GeoParquet
+/// files of the process.
+const BACKLOG_BYTES_PER_ENCODER: usize = 64 << 20;
+
+/// Row groups of one file are encoded side by side only while the Arrow data
+/// handed to the unfinished ones is below this many times the backlog limit:
+/// each holds its encoded pages until it is appended to the file, so groups
+/// of large rows are encoded one after the other, as a single writer would.
+const IN_FLIGHT_BACKLOGS: usize = 4;
+
+/// Row-group encoder threads per file for a run on `threads` worker threads.
+/// Encoding and compressing a row group is serial (a page depends on the
+/// pages before it), and one thread keeps up with about two workers.
+fn row_group_encoders(threads: usize) -> usize {
+    (threads / 2).clamp(1, MAX_ROW_GROUP_ENCODERS)
+}
+
+/// Bytes of record batches queued for, or being encoded by, row-group
+/// encoders. The thread that feeds them waits while the budget is exceeded.
+struct Backlog {
+    held: Mutex<usize>,
+    freed: Condvar,
+    budget: usize,
+}
+
+impl Backlog {
+    fn new(budget: usize) -> Arc<Self> {
+        Arc::new(Self {
+            held: Mutex::new(0),
+            freed: Condvar::new(),
+            budget,
+        })
+    }
+
+    /// The backlog shared by the files of this process.
+    fn shared() -> Arc<Self> {
+        static SHARED: OnceLock<Arc<Backlog>> = OnceLock::new();
+        Arc::clone(SHARED.get_or_init(|| {
+            let encoders = row_group_encoders(rayon::current_num_threads());
+            Backlog::new(encoders * BACKLOG_BYTES_PER_ENCODER)
+        }))
+    }
+
+    /// Wait until `bytes` fit. A batch is never made to wait for an empty
+    /// backlog, so one larger than the budget passes, and whatever is held
+    /// is released by an encoder thread that needs nothing from the caller.
+    fn acquire(self: &Arc<Self>, bytes: usize) -> Permit {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        while *held > 0 && *held + bytes > self.budget {
+            held = self
+                .freed
+                .wait(held)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *held += bytes;
+        Permit {
+            backlog: Arc::clone(self),
+            bytes,
+        }
+    }
+}
+
+/// A batch's share of the backlog, given back when it is dropped: after the
+/// batch was encoded, or with the queue of an encoder that failed.
+struct Permit {
+    backlog: Arc<Backlog>,
+    bytes: usize,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut held = self
+            .backlog
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *held = held.saturating_sub(self.bytes);
+        drop(held);
+        self.backlog.freed.notify_all();
+    }
+}
+
+/// The output file and the encoded row groups that wait for their turn.
+/// Locked by encoder threads while they append, and for the footer.
+struct OutputFile {
+    writer: SerializedFileWriter<File>,
+    /// Index of the row group the file gets next.
+    next: usize,
+    /// Encoded row groups that wait for an earlier one.
+    finished: BTreeMap<usize, Vec<ArrowColumnChunk>>,
+}
+
+/// What the thread that feeds the encoders needs to know. Never locked
+/// during I/O, so that thread does not wait for the disk.
+#[derive(Default)]
+struct Progress {
+    /// Arrow bytes handed to each row group that is not yet in the file.
+    in_flight: BTreeMap<usize, usize>,
+    /// What stopped an encoder thread or an append to the file, until it is
+    /// reported.
+    error: Option<anyhow::Error>,
+    failed: bool,
+}
+
+impl Progress {
+    /// Keep the first error.
+    fn fail(&mut self, error: anyhow::Error) {
+        if !self.failed {
+            self.failed = true;
+            self.error = Some(error);
+        }
+    }
+
+    /// The error of a failed file, once; a reminder after that.
+    fn check(&mut self) -> Result<()> {
+        if !self.failed {
+            return Ok(());
+        }
+        Err(self
+            .error
+            .take()
+            .unwrap_or_else(|| anyhow!("Parquet: the file failed earlier")))
+    }
+}
+
+struct SharedFile {
+    output: Mutex<OutputFile>,
+    progress: Mutex<Progress>,
+    /// A row group reached the file, or something failed.
+    changed: Condvar,
+}
+
+impl SharedFile {
+    fn progress(&self) -> MutexGuard<'_, Progress> {
+        self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait<'a>(&self, progress: MutexGuard<'a, Progress>) -> MutexGuard<'a, Progress> {
+        self.changed
+            .wait(progress)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Row group `index` is encoded: append it and the finished ones after
+    /// it, if it is its turn. Runs on the encoder threads.
+    fn complete(&self, index: usize, encoded: Result<Vec<ArrowColumnChunk>>) {
+        let mut appended = Vec::new();
+        let result = encoded.and_then(|chunks| {
+            // Nothing is appended to a file that failed.
+            if self.progress().failed {
+                return Ok(());
+            }
+            let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+            output.finished.insert(index, chunks);
+            while let Some(chunks) = {
+                let next = output.next;
+                output.finished.remove(&next)
+            } {
+                let mut row_group = output.writer.next_row_group()?;
+                for chunk in chunks {
+                    chunk.append_to_row_group(&mut row_group)?;
+                }
+                row_group.close()?;
+                appended.push(output.next);
+                output.next += 1;
+            }
+            Ok(())
+        });
+        let mut progress = self.progress();
+        for index in appended {
+            progress.in_flight.remove(&index);
+        }
+        if let Err(error) = result {
+            progress.fail(error);
+        }
+        drop(progress);
+        self.changed.notify_all();
+    }
+
+    fn fail(&self, error: anyhow::Error) {
+        self.progress().fail(error);
+        self.changed.notify_all();
+    }
+}
+
+/// Reports a row group's encoder thread as failed if it ends without
+/// reporting a result (a panic), so that nothing waits for it.
+struct EncoderExit<'a> {
+    shared: &'a SharedFile,
+    index: usize,
+    reported: bool,
+}
+
+impl Drop for EncoderExit<'_> {
+    fn drop(&mut self) {
+        if !self.reported {
+            let error = anyhow!("Parquet row group encoder thread panicked");
+            self.shared.complete(self.index, Err(error));
+        }
+    }
+}
+
+/// Writes record batches to a Parquet file like [`ArrowWriter`], byte for
+/// byte, with the row groups encoded and compressed on threads of their own.
+///
+/// A row group's pages depend only on the batches written to it, in order:
+/// every row group has its own column writers, which see exactly the calls
+/// `ArrowWriter::write` would make for the same sequence of batches. So a
+/// group can be encoded while the next ones are filled, and the finished
+/// column chunks are appended to the file in row group order.
+///
+/// Memory: at most `encoders` row groups are not yet in the file, the
+/// batches waiting to be encoded are bounded by the [`Backlog`], and the
+/// encoded pages by [`IN_FLIGHT_BACKLOGS`] (beyond the one row group any
+/// writer buffers).
+struct RowGroupPipeline {
+    shared: Arc<SharedFile>,
+    factory: ArrowRowGroupWriterFactory,
+    schema: Arc<Schema>,
+    row_group_rows: usize,
+    encoders: usize,
+    backlog: Arc<Backlog>,
+    /// Feeds the encoder thread of the row group that is receiving rows.
+    open: Option<Sender<(RecordBatch, Permit)>>,
+    /// Rows in that row group.
+    open_rows: usize,
+    /// Row groups started so far.
+    started: usize,
+    /// Row group whose encoder thread fails, and whether it panics.
+    #[cfg(test)]
+    fail_row_group: Option<(usize, bool)>,
+}
+
+impl RowGroupPipeline {
+    fn new(file: File, schema: Arc<Schema>, options: ArrowWriterOptions) -> Result<Self> {
+        // `ArrowWriter` sets up the file (schema, embedded Arrow schema) and
+        // is then taken apart into the pieces it is made of.
+        let (file, factory) = ArrowWriter::try_new_with_options(file, schema.clone(), options)?
+            .into_serialized_writer()?;
+        let row_group_rows = file.properties().max_row_group_size();
+        Ok(Self {
+            shared: Arc::new(SharedFile {
+                output: Mutex::new(OutputFile {
+                    writer: file,
+                    next: 0,
+                    finished: BTreeMap::new(),
+                }),
+                progress: Mutex::default(),
+                changed: Condvar::new(),
+            }),
+            factory,
+            schema,
+            row_group_rows,
+            encoders: row_group_encoders(rayon::current_num_threads()),
+            backlog: Backlog::shared(),
+            open: None,
+            open_rows: 0,
+            started: 0,
+            #[cfg(test)]
+            fail_row_group: None,
+        })
+    }
+
+    /// `ArrowWriter::write`: rows go to the open row group until it is full.
+    fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            if self.open.is_none() {
+                self.start_row_group()?;
+            }
+            let rows = (batch.num_rows() - offset).min(self.row_group_rows - self.open_rows);
+            let part = if rows == batch.num_rows() {
+                batch.clone()
+            } else {
+                batch.slice(offset, rows)
+            };
+            offset += rows;
+            self.send(part)?;
+        }
+        Ok(())
+    }
+
+    fn start_row_group(&mut self) -> Result<()> {
+        let index = self.started;
+        let mut writers = self.factory.create_column_writers(index)?;
+        let in_flight_limit = self.backlog.budget.saturating_mul(IN_FLIGHT_BACKLOGS);
+        {
+            // Every row group in flight has all its rows, so each of them
+            // reaches the file without anything from this thread.
+            let mut progress = self.shared.progress();
+            while !progress.failed
+                && (progress.in_flight.len() >= self.encoders
+                    || progress.in_flight.values().sum::<usize>() > in_flight_limit)
+            {
+                progress = self.shared.wait(progress);
+            }
+            progress.check()?;
+            progress.in_flight.insert(index, 0);
+        }
+
+        let schema = self.schema.clone();
+        let shared = Arc::clone(&self.shared);
+        #[cfg(test)]
+        let fail = self.fail_row_group.filter(|(failing, _)| *failing == index);
+        let (batches, queue) = unbounded::<(RecordBatch, Permit)>();
+        let spawned = std::thread::Builder::new()
+            .name(format!("parquet-row-group-{index}"))
+            .spawn(move || {
+                let mut exit = EncoderExit {
+                    shared: &shared,
+                    index,
+                    reported: false,
+                };
+                let encode = || -> Result<Vec<ArrowColumnChunk>> {
+                    for (batch, permit) in queue {
+                        #[cfg(test)]
+                        match fail {
+                            Some((_, true)) => panic!("injected row group panic"),
+                            Some(_) => return Err(anyhow!("injected row group failure")),
+                            None => {}
+                        }
+                        encode_batch(&schema, &mut writers, &batch)?;
+                        drop(batch);
+                        drop(permit);
+                    }
+                    writers
+                        .into_iter()
+                        .map(|writer| Ok(writer.close()?))
+                        .collect()
+                };
+                // The queue is gone when `encode` returns: what was left in
+                // it after an error gave its share of the backlog back.
+                let encoded = encode();
+                shared.complete(index, encoded);
+                exit.reported = true;
+            })
+            .context("Failed to start a Parquet row group encoder thread");
+        if let Err(error) = spawned {
+            // Nothing will report this row group; do not wait for it.
+            self.shared.fail(error);
+            return self.shared.progress().check();
+        }
+        self.open = Some(batches);
+        self.started += 1;
+        self.open_rows = 0;
+        Ok(())
+    }
+
+    /// Queue `batch` for the open row group, which has room for it.
+    fn send(&mut self, batch: RecordBatch) -> Result<()> {
+        let rows = batch.num_rows();
+        let bytes = batch.get_array_memory_size();
+        let permit = self.backlog.acquire(bytes);
+        let sent = match &self.open {
+            Some(batches) => batches.send((batch, permit)).is_ok(),
+            None => false,
+        };
+        let mut progress = self.shared.progress();
+        if !sent {
+            // The encoder thread ended early: it reports what ended it.
+            while !progress.failed {
+                progress = self.shared.wait(progress);
+            }
+        }
+        progress.check()?;
+        if let Some(in_flight) = progress.in_flight.get_mut(&(self.started - 1)) {
+            *in_flight += bytes;
+        }
+        drop(progress);
+
+        self.open_rows += rows;
+        if self.open_rows >= self.row_group_rows {
+            self.open = None;
+        }
+        Ok(())
+    }
+
+    /// Wait for the row groups to reach the file and write the footer.
+    fn finish(mut self, metadata: KeyValue) -> Result<()> {
+        self.open = None;
+        let mut progress = self.shared.progress();
+        while !progress.failed && !progress.in_flight.is_empty() {
+            progress = self.shared.wait(progress);
+        }
+        progress.check()?;
+        drop(progress);
+        let mut output = self
+            .shared
+            .output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        output.writer.append_key_value_metadata(metadata);
+        output.writer.finish()?;
+        Ok(())
+    }
+}
+
+/// `ArrowRowGroupWriter::write`: every column's leaves to its writer.
+fn encode_batch(
+    schema: &Schema,
+    writers: &mut [ArrowColumnWriter],
+    batch: &RecordBatch,
+) -> Result<()> {
+    let mut writers = writers.iter_mut();
+    for (field, column) in schema.fields().iter().zip(batch.columns()) {
+        for leaf in compute_leaves(field.as_ref(), column)? {
+            writers
+                .next()
+                .ok_or_else(|| anyhow!("Parquet: more leaf columns than column writers"))?
+                .write(&leaf)?;
+        }
+    }
+    Ok(())
+}
+
 impl GeoParquetSink {
     #[cfg(test)]
     pub fn new<P: AsRef<Path>>(path: P, columns: Vec<ColumnSpec>) -> Result<Self> {
@@ -305,8 +788,27 @@ impl GeoParquetSink {
         version: GeoParquetVersion,
         compression: ParquetCompression,
     ) -> Result<Self> {
+        Self::create(
+            path,
+            columns,
+            include_properties,
+            version,
+            compression,
+            None,
+        )
+    }
+
+    /// `row_group_rows`: `None` for the Parquet writer's default.
+    fn create<P: AsRef<Path>>(
+        path: P,
+        columns: Vec<ColumnSpec>,
+        include_properties: bool,
+        version: GeoParquetVersion,
+        compression: ParquetCompression,
+        row_group_rows: Option<usize>,
+    ) -> Result<Self> {
         // Validated before the output file is created.
-        let codec = compression.codec()?;
+        compression.codec()?;
         let mut names = BTreeSet::from(["geometry"]);
         if include_properties {
             names.insert("properties");
@@ -328,51 +830,14 @@ impl GeoParquetSink {
 
         let file = File::create(path.as_ref())
             .with_context(|| format!("Failed to create geoparquet file {:?}", path.as_ref()))?;
-
-        let mut fields = vec![Field::new("geometry", DataType::Binary, false)];
-        for col in &columns {
-            let data_type = match col.col_type {
-                ColumnType::String => DataType::Utf8,
-                ColumnType::Integer => DataType::Int64,
-                ColumnType::Float => DataType::Float64,
-                ColumnType::Json => DataType::Utf8,
-            };
-            fields.push(Field::new(&col.name, data_type, true));
-        }
-        if include_properties {
-            fields.push(Field::new("properties", DataType::Utf8, false));
-        }
-
-        let schema = Arc::new(Schema::new(fields));
-
-        // GeoParquet 2 requires a native GEOMETRY annotation. Keep Arrow's
-        // binary representation while supplying the physical Parquet schema.
-        let converted = ArrowSchemaConverter::new().convert(&schema)?;
-        let mut parquet_fields = converted.root_schema().get_fields().to_vec();
-        if version == GeoParquetVersion::V2_0 {
-            parquet_fields[0] = Arc::new(
-                Type::primitive_type_builder("geometry", PhysicalType::BYTE_ARRAY)
-                    .with_repetition(Repetition::REQUIRED)
-                    .with_logical_type(Some(LogicalType::Geometry {
-                        crs: Some(EPSG_4326_PROJJSON.to_owned()),
-                    }))
-                    .build()?,
-            );
-        }
-        let parquet_schema = SchemaDescriptor::new(Arc::new(
-            Type::group_type_builder("schema")
-                .with_fields(parquet_fields)
-                .build()?,
-        ));
-        // `none` uses exactly the writer's default properties.
-        let properties = match compression {
-            ParquetCompression::None => WriterProperties::builder().build(),
-            _ => WriterProperties::builder().set_compression(codec).build(),
-        };
-        let options = ArrowWriterOptions::new()
-            .with_properties(properties)
-            .with_parquet_schema(parquet_schema);
-        let writer = ArrowWriter::try_new_with_options(file, schema.clone(), options)?;
+        let (schema, options) = writer_options(
+            &columns,
+            include_properties,
+            version,
+            compression,
+            row_group_rows,
+        )?;
+        let writer = RowGroupPipeline::new(file, schema.clone(), options)?;
 
         Ok(Self {
             writer: Some(writer),
@@ -397,6 +862,48 @@ impl GeoParquetSink {
         self
     }
 
+    /// A sink with small row groups (`row_group_rows`), `encoders` encoder
+    /// threads and a backlog of its own of `backlog_bytes`.
+    #[cfg(test)]
+    pub(crate) fn for_pipeline_test(
+        path: &Path,
+        columns: Vec<ColumnSpec>,
+        row_group_rows: usize,
+        encoders: usize,
+        backlog_bytes: usize,
+    ) -> Result<Self> {
+        let mut sink = Self::create(
+            path,
+            columns,
+            true,
+            GeoParquetVersion::default(),
+            ParquetCompression::default(),
+            Some(row_group_rows),
+        )?;
+        if let Some(writer) = sink.writer.as_mut() {
+            writer.encoders = encoders;
+            writer.backlog = Backlog::new(backlog_bytes);
+        }
+        Ok(sink)
+    }
+
+    /// The encoder thread of row group `index` fails at its first batch.
+    #[cfg(test)]
+    pub(crate) fn failing_at_row_group(mut self, index: usize) -> Self {
+        if let Some(writer) = self.writer.as_mut() {
+            writer.fail_row_group = Some((index, false));
+        }
+        self
+    }
+
+    /// The encoder thread of row group `index` panics at its first batch.
+    #[cfg(test)]
+    fn panicking_at_row_group(mut self, index: usize) -> Self {
+        if let Some(writer) = self.writer.as_mut() {
+            writer.fail_row_group = Some((index, true));
+        }
+        self
+    }
     /// Encode the rows buffered by `add_feature`.
     fn encode_buffered_rows(&mut self) -> Result<()> {
         if self.rows_buf.is_empty() {
@@ -505,31 +1012,36 @@ impl DataSink for GeoParquetSink {
     fn finish(&mut self) -> Result<()> {
         self.encode_buffered_rows()?;
         self.write_rows(self.pending_rows)?;
-        if let Some(mut writer) = self.writer.take() {
-            let crs: serde_json::Value = serde_json::from_str(EPSG_4326_PROJJSON)
-                .context("Invalid embedded CRS definition")?;
-            let geometry_types: BTreeSet<&'static str> = GEOMETRY_TYPE_NAMES
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| self.geometry_types & (1 << index) != 0)
-                .map(|(_, name)| *name)
-                .collect();
-            let metadata = serde_json::json!({
-                "version": self.version.as_str(),
-                "primary_column": "geometry",
-                "columns": {
-                    "geometry": {
-                        "encoding": "WKB",
-                        "geometry_types": geometry_types,
-                        "crs": crs
-                    }
-                }
-            });
-            writer.append_key_value_metadata(KeyValue::new("geo".to_owned(), metadata.to_string()));
-            writer.close()?;
+        if let Some(writer) = self.writer.take() {
+            writer.finish(geo_key_value(self.version, self.geometry_types)?)?;
         }
         Ok(())
     }
+}
+
+/// The file's `geo` metadata entry. Bit `i` of `geometry_types` set:
+/// `GEOMETRY_TYPE_NAMES[i]` occurs in the output.
+fn geo_key_value(version: GeoParquetVersion, geometry_types: u8) -> Result<KeyValue> {
+    let crs: serde_json::Value =
+        serde_json::from_str(EPSG_4326_PROJJSON).context("Invalid embedded CRS definition")?;
+    let geometry_types: BTreeSet<&'static str> = GEOMETRY_TYPE_NAMES
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| geometry_types & (1 << index) != 0)
+        .map(|(_, name)| *name)
+        .collect();
+    let metadata = serde_json::json!({
+        "version": version.as_str(),
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "geometry_types": geometry_types,
+                "crs": crs
+            }
+        }
+    });
+    Ok(KeyValue::new("geo".to_owned(), metadata.to_string()))
 }
 
 fn value_as_string(value: Option<&ColumnValue>) -> Option<&str> {
@@ -1015,6 +1527,220 @@ mod tests {
         assert_eq!(
             metadata["columns"]["geometry"]["geometry_types"],
             serde_json::json!([])
+        );
+    }
+
+    // ============================================
+    // Row groups encoded on their own threads
+    // ============================================
+
+    fn pipeline_columns() -> Vec<ColumnSpec> {
+        [
+            ("name", ColumnType::String),
+            ("kind", ColumnType::String),
+            ("id", ColumnType::Integer),
+            ("height", ColumnType::Float),
+        ]
+        .into_iter()
+        .map(|(name, col_type)| ColumnSpec {
+            name: name.to_string(),
+            col_type,
+        })
+        .collect()
+    }
+
+    /// Rows whose geometry column outgrows a dictionary and a data page
+    /// within one test row group: unique names, a repeated kind, nulls.
+    fn pipeline_row(index: usize) -> FeatureRow {
+        let x = index as f64 * 1e-4;
+        let points = 40 + (index * 37) % 160;
+        let line: Vec<(f64, f64)> = (0..points)
+            .map(|k| (x + k as f64 * 1e-5, 51.0 + ((index + k) % 97) as f64 * 1e-5))
+            .collect();
+        let geometry: geo_types::Geometry<f64> = match index % 5 {
+            0 => Point::new(x, 51.0).into(),
+            1 | 2 => LineString::from(line).into(),
+            _ => {
+                let mut ring = line;
+                ring.push(ring[0]);
+                Polygon::new(LineString::from(ring), vec![]).into()
+            }
+        };
+        let mut columns = HashMap::new();
+        if index % 3 != 0 {
+            columns.insert(
+                "name".to_string(),
+                ColumnValue::String(format!("name {index}")),
+            );
+        }
+        let kind = ["yes", "house", "garage"][index % 3];
+        columns.insert("kind".to_string(), ColumnValue::String(kind.to_string()));
+        columns.insert("id".to_string(), ColumnValue::Integer(index as i64 * 7));
+        if index % 4 == 0 {
+            columns.insert("height".to_string(), ColumnValue::Float(index as f64 / 8.0));
+        }
+        let mut extras = Map::new();
+        extras.insert("tags".to_string(), serde_json::json!({ "ref": index }));
+        FeatureRow {
+            geometry,
+            columns,
+            extras,
+        }
+    }
+
+    /// The same rows through a plain `ArrowWriter`, `batch` rows per call.
+    fn arrow_writer_reference(
+        rows: &[FeatureRow],
+        batch: usize,
+        row_group_rows: usize,
+        version: GeoParquetVersion,
+        compression: ParquetCompression,
+    ) -> Vec<u8> {
+        let file = NamedTempFile::with_suffix(".parquet").unwrap();
+        let columns = pipeline_columns();
+        let (schema, options) =
+            writer_options(&columns, true, version, compression, Some(row_group_rows)).unwrap();
+        let mut writer =
+            ArrowWriter::try_new_with_options(file.reopen().unwrap(), schema.clone(), options)
+                .unwrap();
+        let encoder = GeoParquetEncoder {
+            schema,
+            columns,
+            include_properties: true,
+        };
+        let mut geometry_types = 0;
+        for chunk in rows.chunks(batch) {
+            let payload = encoder.encode_rows(chunk).unwrap();
+            geometry_types |= payload.geometry_types;
+            writer.write(&payload.batch).unwrap();
+        }
+        writer.append_key_value_metadata(geo_key_value(version, geometry_types).unwrap());
+        writer.close().unwrap();
+
+        // The reference has what the tests are about: several row groups,
+        // and a geometry column chunk that left dictionary encoding.
+        let reader = SerializedFileReader::new(file.reopen().unwrap()).unwrap();
+        let metadata = reader.metadata();
+        assert_eq!(
+            metadata.num_row_groups(),
+            rows.len().div_ceil(row_group_rows)
+        );
+        let geometry = metadata.row_group(0).column(0);
+        assert!(geometry.dictionary_page_offset().is_some());
+        assert!(geometry.uncompressed_size() > 1 << 20);
+        std::fs::read(file.path()).unwrap()
+    }
+
+    #[test]
+    fn row_groups_encoded_side_by_side_match_a_serial_arrow_writer() {
+        // 1,000 rows per row group, written 300 at a time: every row group
+        // boundary splits a batch, and the last row group is partial.
+        const ROWS: usize = 6_300;
+        const BATCH: usize = 300;
+        const GROUP: usize = 1_000;
+        let rows: Vec<FeatureRow> = (0..ROWS).map(pipeline_row).collect();
+
+        for (version, compression) in [
+            (GeoParquetVersion::V2_0, ParquetCompression::Zstd(1)),
+            (GeoParquetVersion::V1_1, ParquetCompression::Snappy),
+            (GeoParquetVersion::V2_0, ParquetCompression::None),
+        ] {
+            let expected = arrow_writer_reference(&rows, BATCH, GROUP, version, compression);
+            // Encoder threads, and a backlog that makes the feeding thread
+            // wait for every batch, for some, or never.
+            for (encoders, backlog_bytes) in [(1, 1), (2, 1), (3, 400 << 10), (4, 64 << 20)] {
+                let file = NamedTempFile::with_suffix(".parquet").unwrap();
+                let mut sink = GeoParquetSink::create(
+                    file.path(),
+                    pipeline_columns(),
+                    true,
+                    version,
+                    compression,
+                    Some(GROUP),
+                )
+                .unwrap()
+                .with_batch_size(BATCH);
+                let writer = sink.writer.as_mut().unwrap();
+                writer.encoders = encoders;
+                writer.backlog = Backlog::new(backlog_bytes);
+                // Worker batches of uneven sizes, as the pipeline sends them.
+                let encoder = sink.batch_encoder().unwrap();
+                let mut start = 0;
+                let mut size = 1;
+                while start < ROWS {
+                    let end = (start + size).min(ROWS);
+                    let batch = encoder.encode(rows[start..end].to_vec()).unwrap();
+                    sink.write_encoded(batch).unwrap();
+                    start = end;
+                    size = size * 3 % 1_117 + 1;
+                }
+                sink.finish().unwrap();
+                let written = std::fs::read(file.path()).unwrap();
+                assert!(
+                    written == expected,
+                    "{version:?} {compression} with {encoders} encoders, backlog {backlog_bytes}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failing_row_group_encoder_fails_the_sink_without_hanging() {
+        // A backlog of one byte: the feeding thread waits for the encoders
+        // after every batch, also for the one that failed.
+        for (failing, panics) in [(0, false), (2, false), (4, false), (0, true), (3, true)] {
+            let file = NamedTempFile::with_suffix(".parquet").unwrap();
+            let sink =
+                GeoParquetSink::for_pipeline_test(file.path(), pipeline_columns(), 100, 2, 1)
+                    .unwrap()
+                    .with_batch_size(30);
+            let mut sink = if panics {
+                sink.panicking_at_row_group(failing)
+            } else {
+                sink.failing_at_row_group(failing)
+            };
+            // 450 rows: row groups 0 to 4, the last one partial.
+            let fed = (0..450).try_for_each(|index| sink.add_feature(pipeline_row(index)));
+            let error = match fed.and_then(|()| sink.finish()) {
+                Ok(()) => panic!("row group {failing} failed but the sink did not"),
+                Err(error) => error,
+            };
+            let expected = if panics {
+                "row group encoder thread panicked"
+            } else {
+                "injected row group failure"
+            };
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            // A sink that failed does not wait for the row groups it lost.
+            let _ = sink.finish();
+        }
+    }
+
+    #[test]
+    fn backlog_lets_an_oversized_batch_pass_and_bounds_the_rest() {
+        let backlog = Backlog::new(100);
+        let big = backlog.acquire(1_000);
+        assert_eq!(*backlog.held.lock().unwrap(), 1_000);
+        let waiter = {
+            let backlog = Arc::clone(&backlog);
+            std::thread::spawn(move || drop(backlog.acquire(10)))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!waiter.is_finished(), "a batch passed a full backlog");
+        drop(big);
+        waiter.join().unwrap();
+        assert_eq!(*backlog.held.lock().unwrap(), 0);
+        // Within the budget nothing waits.
+        let (a, b) = (backlog.acquire(60), backlog.acquire(40));
+        assert_eq!(*backlog.held.lock().unwrap(), 100);
+        drop((a, b));
+    }
+
+    #[test]
+    fn encoder_threads_follow_the_worker_threads() {
+        assert_eq!(
+            [1, 2, 3, 4, 6, 8, 10, 64].map(row_group_encoders),
+            [1, 1, 1, 2, 3, 4, 4, 4]
         );
     }
 }

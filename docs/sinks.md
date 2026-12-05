@@ -71,13 +71,43 @@ All built-in sinks do this:
 | GeoJSONL, MapRoulette | finished lines for the block | `write_all` through a 128 KiB buffer (64 KiB for stdout) |
 | GeoJSON | features joined by `,\n` | separator before every batch but the first, then the bytes |
 | CSV | CSV records | header before the first batch, then the bytes |
-| GeoParquet | WKB + Arrow `RecordBatch` | re-chunks batches to 10,000 rows and calls `ArrowWriter::write` |
+| GeoParquet | WKB + Arrow `RecordBatch` | re-chunks batches to 10,000 rows and queues them for the row group's encoder thread |
 
 A byte batch is never split across buffer flushes, so every `write` to the
 output (including stdout) starts and ends on a record boundary.
 
 The channel between workers and the writer holds two batches per worker
 thread; workers block when the writer falls behind, which bounds memory.
+
+### GeoParquet: row groups on their own threads
+
+Encoding and compressing Parquet pages is serial within a row group (a page
+depends on the pages before it) and is most of the cost of writing the file,
+so the writer thread does not do it. Every row group (1,048,576 rows, the
+Parquet writer's default) has its own column writers on its own thread; the
+writer thread only cuts the 10,000-row batches and hands them over. A
+finished row group is appended to the file by its encoder thread when the
+ones before it are in (so the writer thread does not wait for the disk
+either), and the footer is written by `finish`. The column writers see the
+calls `ArrowWriter::write` would make, so the file is byte for byte what a
+single `ArrowWriter` produces, whatever the number of threads (see
+`row_groups_encoded_side_by_side_match_a_serial_arrow_writer`).
+
+Bounds, in `src/sinks/geoparquet.rs`:
+
+- at most `--jobs / 2` row groups of a file are not yet in the file, never more than 4
+  (`MAX_ROW_GROUP_ENCODERS`);
+- batches waiting for an encoder: 64 MiB of Arrow data per encoder thread
+  (256 MiB at 8 jobs), shared by all tables (`BACKLOG_BYTES_PER_ENCODER`); the
+  writer thread waits when it is full, and the workers behind it as before;
+- a second row group of a file is started only while the unfinished ones were
+  handed less than four times that (`IN_FLIGHT_BACKLOGS`): a row group keeps
+  its encoded pages in memory until it is complete, as it always did, so row
+  groups of large rows are encoded one at a time.
+
+A row group that fails on its thread (encoding, or appending to the file)
+fails the next call into the sink, or `finish`, with the same error; what was
+queued for it is dropped and nothing waits for it.
 
 The writer thread and its queue live in `src/app/sink_writer.rs`. Any pass that
 produces rows on worker threads should use it rather than its own writer loop:
