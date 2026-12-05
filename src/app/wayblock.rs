@@ -559,19 +559,25 @@ pub(crate) fn collect_member_ways(
     wanted: &HashSet<i64>,
     block_done: impl Fn() + Sync,
 ) -> Result<WayStore> {
-    let found = par_node_blobs(index, &[index.ways()])
-        .try_fold(Vec::new, |mut found, entry| -> Result<_> {
-            let (_, blob) = entry?;
-            if member_ways_of_blob(blob, wanted, &mut found)? {
-                block_done();
-            }
-            Ok(found)
-        })
-        .try_reduce(Vec::new, |mut left, mut right| {
-            left.append(&mut right);
+    // Each block's ways go into the compact store at once: only one
+    // block's refs per thread are ever held as plain lists.
+    par_node_blobs(index, &[index.ways()])
+        .try_fold(
+            || (WayStore::new(), Vec::new()),
+            |(mut store, mut found), entry| -> Result<_> {
+                let (_, blob) = entry?;
+                if member_ways_of_blob(blob, wanted, &mut found)? {
+                    block_done();
+                }
+                store.extend(found.drain(..));
+                Ok((store, found))
+            },
+        )
+        .map(|folded| folded.map(|(store, _)| store))
+        .try_reduce(WayStore::new, |mut left, right| {
+            left.merge(right);
             Ok(left)
-        })?;
-    Ok(found.into_iter().collect())
+        })
 }
 
 #[cfg(test)]

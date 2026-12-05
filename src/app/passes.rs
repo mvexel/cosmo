@@ -596,7 +596,7 @@ pub(crate) fn pass1_index_nodes(
     // does not see every block.
     let data_blocks = Arc::new(AtomicU64::new(0));
     let (tx, rx) = bounded::<(u64, NodeBatch)>(64);
-    let way_store: Arc<Mutex<WayStore>> = Arc::new(Mutex::new(HashMap::new()));
+    let way_store: Arc<Mutex<WayStore>> = Arc::new(Mutex::new(WayStore::new()));
     let header_logged = Arc::new(AtomicBool::new(false));
     if let Some(index) = sections {
         // The header blob is outside the blocks read below.
@@ -798,9 +798,7 @@ fn index_blob(
                 let mut ws = way_store
                     .lock()
                     .map_err(|_| anyhow!("Pipeline: way store lock poisoned"))?;
-                for (id, refs) in way_batch {
-                    ws.insert(id, refs);
-                }
+                ws.extend(way_batch);
             }
         }
         Ok(BlobDecode::Unknown(unknown)) => {

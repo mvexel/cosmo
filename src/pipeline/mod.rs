@@ -28,11 +28,12 @@ use crate::storage::{NodeLookup, NodeStoreReader};
 use crate::utils::build_tag_map;
 
 mod prefilter;
+mod way_store;
 
 pub use prefilter::{BlockPrefilter, BlockStrings, PrefilterScope};
 
 /// In-memory store mapping way ID → node ref IDs, used for relation assembly.
-pub type WayStore = HashMap<i64, Vec<i64>>;
+pub use way_store::WayStore;
 
 /// Check if a geometry intersects with a bounding box.
 /// Returns true if no bbox is set (no filtering), or if the geometry intersects the bbox.
@@ -630,13 +631,24 @@ fn build_relation_geometry(
     nodes: &mut NodeLookup<'_>,
     way_store: &WayStore,
 ) -> Result<Geometry<f64>, crate::multipolygon::Problem> {
-    let members: Vec<_> = rel
+    // The refs of the member ways, one after the other, and where each
+    // way's are; `None` for a way that is not in the store.
+    let mut refs: Vec<i64> = Vec::new();
+    let spans: Vec<_> = rel
         .members()
         .filter(|member| member.member_type == RelMemberType::Way)
-        .map(|member| crate::multipolygon::WayMember {
+        .map(|member| {
+            let start = refs.len();
+            let found = way_store.read_into(member.member_id, &mut refs);
+            (member, found.then_some(start..refs.len()))
+        })
+        .collect();
+    let members: Vec<_> = spans
+        .into_iter()
+        .map(|(member, span)| crate::multipolygon::WayMember {
             way_id: member.member_id,
             role: member.role().unwrap_or(""),
-            nodes: way_store.get(&member.member_id).map(Vec::as_slice),
+            nodes: span.map(|span| &refs[span]),
         })
         .collect();
     let assembled = crate::multipolygon::assemble(&members, &mut |id| {
