@@ -174,6 +174,10 @@ pub enum PrefilterScope {
     Extraction,
     /// Relation pre-scan: only relation-enabled tables select anything.
     RelationScan,
+    /// Scan for the ways a table selects (the needed-nodes strategy): only
+    /// way-processing tables select anything. Says nothing about ways that
+    /// are wanted for another reason, such as relation member ways.
+    WayScan,
 }
 
 /// With at most this many distinct required strings, each string table entry
@@ -192,6 +196,8 @@ pub struct BlockPrefilter {
     extraction: Requirement<usize>,
     /// Some relation-enabled table can match.
     relation_scan: Requirement<usize>,
+    /// Some way-processing table can match.
+    way_scan: Requirement<usize>,
     extraction_blocks_tested: AtomicU64,
     extraction_blocks_skipped: AtomicU64,
 }
@@ -213,10 +219,14 @@ impl BlockPrefilter {
 
         let mut all_tables = Vec::new();
         let mut relation_tables = Vec::new();
+        let mut way_tables = Vec::new();
         for table in tables {
             let requirement = required_strings(&table.filter).map(&mut intern);
             if table.geometry.relation {
                 relation_tables.push(requirement.clone());
+            }
+            if table.geometry.processes_ways() {
+                way_tables.push(requirement.clone());
             }
             all_tables.push(requirement);
         }
@@ -224,6 +234,7 @@ impl BlockPrefilter {
         Self {
             extraction: Requirement::any(all_tables),
             relation_scan: Requirement::any(relation_tables),
+            way_scan: Requirement::any(way_tables),
             strings,
             index,
             extraction_blocks_tested: AtomicU64::new(0),
@@ -250,6 +261,7 @@ impl BlockPrefilter {
         let requirement = match scope {
             PrefilterScope::Extraction => &self.extraction,
             PrefilterScope::RelationScan => &self.relation_scan,
+            PrefilterScope::WayScan => &self.way_scan,
         };
         match requirement {
             Requirement::Unknown => false,

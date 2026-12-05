@@ -172,6 +172,40 @@ pub struct ConvertArgs {
     /// Bounding box filter: min_lon,min_lat,max_lon,max_lat
     #[arg(long, value_parser = parse_bbox, allow_hyphen_values = true, env = "COSMO_BBOX")]
     pub bbox: Option<[f64; 4]>,
+
+    /// Needed-nodes strategy for sorted inputs: read only the node
+    /// coordinates the matched ways and relations use instead of caching
+    /// every node. `auto` tries it and falls back to the node cache when
+    /// --selective-memory-mb is exceeded; `on` never falls back; `off`
+    /// always builds the node cache.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = SelectiveMode::Auto,
+        env = "COSMO_SELECTIVE",
+        hide = true
+    )]
+    pub selective: SelectiveMode,
+
+    /// Memory budget in MiB for skipping the node cache on sorted inputs
+    /// when the filters need few enough nodes to hold in RAM
+    #[arg(
+        long,
+        default_value_t = DEFAULT_SELECTIVE_MEMORY_MB,
+        env = "COSMO_SELECTIVE_MEMORY_MB"
+    )]
+    pub selective_memory_mb: u64,
+}
+
+/// Conservative: this is anonymous memory, which counts in full against a
+/// container memory limit (unlike the page cache behind an mmap'd node cache).
+pub const DEFAULT_SELECTIVE_MEMORY_MB: u64 = 256;
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectiveMode {
+    Auto,
+    On,
+    Off,
 }
 
 /// Parse a bounding box from a comma-separated string: min_lon,min_lat,max_lon,max_lat

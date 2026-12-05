@@ -883,6 +883,13 @@ pub(crate) fn pass2_process(
         sinks,
         "Pass 2/2: blocks",
     )?;
+    log_extraction_summaries(&processor)?;
+    Ok(counts)
+}
+
+/// The once-per-run summaries that follow feature extraction, whichever
+/// strategy ran it.
+pub(crate) fn log_extraction_summaries(processor: &StandardProcessor) -> Result<()> {
     processor.config.block_prefilter.log_extraction_stats();
     let failures = processor
         .relation_failures
@@ -895,7 +902,7 @@ pub(crate) fn pass2_process(
     if let Some(summary) = processor.runtime.missing_nodes.snapshot().summary() {
         tracing::warn!("{}", summary);
     }
-    Ok(counts)
+    Ok(())
 }
 
 pub(crate) fn pass_nodes_only(

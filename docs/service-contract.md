@@ -51,6 +51,14 @@ never emitted (and no phase at all when the file is rejected). `scanning_relatio
 the selected relations (which otherwise happens during `indexing_nodes`).
 `index-nodes` emits only `indexing_nodes`.
 
+Under the needed-nodes strategy (see below) the phases and their order are
+unchanged. `indexing_nodes` then covers the scan of the way section that finds
+the needed nodes, followed by one read of the node section that keeps their
+coordinates in memory and already writes node features; `extracting_features`
+processes only the blocks holding a selected way or relation. If the scan
+exceeds the memory budget, `indexing_nodes` simply continues with the ordinary
+node indexing: the phase is not emitted a second time.
+
 ### `progress`
 
 ```json
@@ -71,9 +79,9 @@ the selected relations (which otherwise happens during `indexing_nodes`).
 |---|---|---|---|---|
 | `prescanned_nodes` | `nodes` | `prescanning_nodes` | nodes read by the auto-mode pre-scan; absent when the input was sampled instead | always `null` |
 | `selected_relations` | `relations` | `scanning_relations` | relations matched by a relation-enabled table (not all relations read) | always `null` |
-| `indexed_nodes` | `nodes` | `indexing_nodes` | node coordinates written to the node cache | node count from the pre-scan when it read every node, else `null` (explicit cache mode, a sampled input, or `index-nodes`) |
+| `indexed_nodes` | `nodes` | `indexing_nodes` | node coordinates written to the node cache | node count from the pre-scan when it read every node, else `null` (explicit cache mode, a sampled input, or `index-nodes`). Under the needed-nodes strategy the store is in memory, only needed coordinates are written, and `total` is `null` |
 | `scanned_way_blocks` | `blocks` | `scanning_relations` | only with `--node-cache-file`, and only when a relation was selected: data blocks read to collect the member ways of selected relations | number of blocks in the way section when the input is sorted by type (`Sort.Type_then_ID`), else `null` |
-| `processed_blocks` | `blocks` | `extracting_features` | decoded PBF data blocks handed to extraction | data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; else `null` |
+| `processed_blocks` | `blocks` | `extracting_features` | decoded PBF data blocks handed to extraction | data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; under the needed-nodes strategy, the number of blocks holding a selected way or relation (established by its scan), which is all it hands to extraction; else `null` |
 
 On a type-sorted input, extraction reads only the sections its tables can emit
 features from, so damage in a section a job skips is not detected by that job.
@@ -84,6 +92,46 @@ Each counter emits a record at `count: 0`, at counter-specific intervals, and a
 final record when its phase ends. Parallel updates may arrive out of count
 order; take the maximum. `count / total` is a fraction of that phase's work, not
 of the whole run, and not an ETA: blocks differ widely in cost.
+
+### Needed-nodes strategy
+
+Where node coordinates come from, in order of preference:
+
+1. `--node-cache-file`: a supplied persisted node cache always wins; the
+   strategy is not attempted.
+2. The needed-nodes strategy, when it applies and fits its memory budget.
+3. A node cache built by `indexing_nodes`.
+
+The strategy applies only to inputs whose header declares `Sort.Type_then_ID`
+and whose layout Cosmo verified, when a table extracts ways or relations, and
+not when `--node-cache <PATH>` or `--node-cache-file` is given. Output is the
+same set of features as with a node cache. It writes no scratch file.
+
+It runs after the pre-scan (which on such inputs is normally a short sample)
+and after `scanning_relations`, whose result it uses, so the counters of those
+phases keep their meaning. A run that abandons the strategy repeats neither.
+
+`--selective-memory-mb <MiB>` (`COSMO_SELECTIVE_MEMORY_MB`, default 256) is the
+budget for the memory the strategy itself holds. It is a fixed number, never
+derived from host RAM, and it is anonymous memory: it counts in full against a
+container memory limit. Counted against it:
+
+- 17 bytes per distinct node referenced by a selected way or by a member way of
+  a selected relation (ID, coordinates, presence bit), and
+- 8 bytes per node ref plus 64 bytes per member way of selected relations.
+
+Not counted: block decode buffers and feature batches in flight (as in every
+run, proportional to `--jobs`), and the set of member way IDs from the relation
+scan (the normal path holds the same set). During the scan the ID list still
+contains duplicates; it stays within the counted node bytes plus 2 MiB.
+
+The decision is made from these measured counts only. As soon as they exceed
+the budget the scan stops, nothing has been written to any output, and the run
+continues with the node cache as if the strategy did not exist; an `INFO`
+diagnostic says so. The hidden option `--selective <auto|on|off>`
+(`COSMO_SELECTIVE`) forces the strategy off, or on with no budget (and
+regardless of `--node-cache`), for benchmarking and comparison. A supplied
+`--node-cache-file` wins even over `on`.
 
 ### `diagnostic`
 

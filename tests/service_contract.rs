@@ -1197,9 +1197,13 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
             .collect()
     };
 
-    // Every node store reports the same totals.
-    let store_options: [&[&str]; 5] = [
+    // Every node store reports the same totals, and so does the needed-nodes
+    // strategy (`--selective on`) as the passes it replaces (`off`).
+    let store_options: [&[&str]; 8] = [
         &[],
+        &["--selective", "on"],
+        &["--selective", "on", "--node-cache-mode", "dense"],
+        &["--selective", "off"],
         &["--node-cache-mode", "memory"],
         &["--node-cache-mode", "sparse"],
         &["--node-cache-mode", "dense"],

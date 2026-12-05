@@ -101,6 +101,7 @@ OSM ways reference nodes by ID, so Cosmo needs a way to look up node coordinates
 | `--node-cache <PATH>` | Custom cache file path (dense mode only) | Temp file in `$TMPDIR` if set, otherwise `/var/tmp` |
 | `--node-cache-file <PATH>` | Read-only node cache built by `cosmo index-nodes` from the same input; skips node pre-scan and indexing | none |
 | `--node-cache-max-nodes <N>` | Maximum node ID to allocate address space for (dense mode) | 16,000,000,000 |
+| `--selective-memory-mb <MiB>` | On sorted inputs, skip the node cache when the nodes the filters need fit this much RAM (see [service contract](docs/service-contract.md#needed-nodes-strategy)) | 256 |
 
 **Cache Modes:**
 - **auto** - Runs a node ID pre-scan, then selects `memory` for small inputs, `sparse` for sorted sparse ID distributions, or `dense` when direct indexing is smaller or sparse is unavailable. Large inputs whose header declares `Sort.Type_then_ID` (anything written by `osmium sort`, Geofabrik and planet files) are sampled instead of pre-scanned. For a large PBF that is unsorted or does not declare its order, Cosmo says so; sort it with `osmium sort`, or set `--node-cache-mode` explicitly to avoid the initial node pre-scan.

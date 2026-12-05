@@ -331,6 +331,57 @@ pub(crate) fn selecting_relation_tables<'a, 'b, T: TagSource + ?Sized>(
         .collect()
 }
 
+/// Whether some way-processing table could select a way without tags.
+/// Extraction skips untagged ways outright when none could.
+pub(crate) fn untagged_ways_may_match(config: &CompiledConfig) -> bool {
+    config
+        .tables
+        .values()
+        .any(|table| table.geometry.processes_ways() && table.may_match_untagged)
+}
+
+/// Whether any way-processing table selects this way: the same decision
+/// feature extraction (`process_block_collect`) makes before it resolves the
+/// way's node references, with the same metadata observations. Anything that
+/// changes which ways extraction resolves must change this too: a caller
+/// uses it to learn in advance which nodes extraction will look up.
+///
+/// `tags` is scratch space reused across the ways of a block;
+/// `untagged_may_match` is [`untagged_ways_may_match`] for `config`.
+pub(crate) fn way_matches_any_table<'b>(
+    way: &osmpbf::Way<'b>,
+    tags: &mut TagBuffer<'b>,
+    config: &CompiledConfig,
+    untagged_may_match: bool,
+    observations: Option<&MetadataObservations>,
+) -> bool {
+    tags.clear();
+    tags.extend(way.tags());
+    if tags.is_empty() && !untagged_may_match {
+        return false;
+    }
+    let mut metadata: Option<MetadataFields> = None;
+    let mut matched = false;
+    // Every table is evaluated, as in extraction, so the same elements are
+    // observed for metadata availability.
+    for table in config.tables.values() {
+        if !table.geometry.processes_ways() {
+            continue;
+        }
+        let fields = if table.filter_uses_metadata {
+            Some(get_or_insert_observed_metadata(
+                &mut metadata,
+                observations,
+                || build_metadata_from_info(way.id(), ElementType::Way, &way.info()),
+            ))
+        } else {
+            None
+        };
+        matched |= table_filter_matches(table, tags.as_slice(), fields);
+    }
+    matched
+}
+
 fn columns_need_metadata(columns: &[CompiledColumn]) -> bool {
     columns.iter().any(|col| {
         matches!(

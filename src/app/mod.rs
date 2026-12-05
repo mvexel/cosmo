@@ -8,6 +8,7 @@ mod prefilter_tests;
 mod reporting;
 mod runner;
 mod sections;
+mod selective;
 mod sink_setup;
 
 pub use crate::sinks::OutputFormat;
