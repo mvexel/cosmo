@@ -50,12 +50,10 @@ pub(crate) fn prescan_node_cache_stats(
     sections: Option<&SectionIndex>,
 ) -> Result<NodeCacheStats> {
     match sections {
-        Some(index) => {
-            let blobs = index
-                .blobs(index.nodes())
-                .context("Pre-scan: failed to open the node section")?;
-            prescan_node_cache_stats_from_blobs(blobs)
-        }
+        // Workers read their own blobs of the node section.
+        Some(index) => prescan_node_cache_stats_from_indexed_blobs(
+            index.par_blobs(std::slice::from_ref(&index.nodes())),
+        ),
         None => {
             let reader = BlobReader::from_path(path)
                 .with_context(|| format!("Pre-scan: failed to open {}", path.display()))?;
@@ -76,6 +74,20 @@ fn prescan_node_cache_stats_from_blobs<I>(blobs: I) -> Result<NodeCacheStats>
 where
     I: Iterator<Item = osmpbf::Result<Blob>> + Send,
 {
+    prescan_node_cache_stats_from_indexed_blobs(
+        blobs
+            .enumerate()
+            .par_bridge()
+            .map(|(index, blob)| Ok((index, blob?))),
+    )
+}
+
+/// Pre-scan blobs that arrive in any order, each with its position in file
+/// order (any strictly increasing numbering works).
+fn prescan_node_cache_stats_from_indexed_blobs<I>(blobs: I) -> Result<NodeCacheStats>
+where
+    I: ParallelIterator<Item = Result<(usize, Blob)>>,
+{
     let progress = ProgressCounter::new(
         "Pre-scan: nodes",
         CounterKind::PRESCANNED_NODES,
@@ -84,10 +96,8 @@ where
     );
 
     let runs = blobs
-        .enumerate()
-        .par_bridge()
-        .try_fold(Vec::new, |mut runs, (index, blob_result)| -> Result<_> {
-            let blob = blob_result.context("Pre-scan: failed to read blob")?;
+        .try_fold(Vec::new, |mut runs, entry| -> Result<_> {
+            let (index, blob) = entry.context("Pre-scan: failed to read blob")?;
             if blob.get_type() != BlobType::OsmData {
                 return Ok(runs);
             }
