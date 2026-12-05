@@ -26,7 +26,8 @@ cosmo/
 │   │   ├── geojsonl.rs      # Newline-delimited GeoJSON (streaming to stdout supported)
 │   │   └── geoparquet.rs    # GeoParquet with Arrow/Parquet integration
 │   └── storage/
-│       └── mod.rs           # Node coordinate cache (sparse, dense, memory modes)
+│       ├── mod.rs           # Node coordinate cache (sparse, dense, memory modes)
+│       └── persisted.rs     # Persisted read-only node cache file (index-nodes / --node-cache-file)
 ├── tests/
 │   ├── pbf_integration.rs   # Integration tests using fixture PBF
 │   └── service_contract.rs  # Subprocess contract tests (events, manifest, failure classes)

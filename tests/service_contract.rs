@@ -722,3 +722,326 @@ fn panic_is_the_terminal_record_and_stops_the_run() {
         .collect();
     assert!(counts.contains(&100) && counts.contains(&300), "{counts:?}");
 }
+
+const RELATIONS: &str = "tables:\n  buildings:\n    filter: 'building'\n    geometry:\n      way: false\n      closed_way: polygon\n      relation: true\n    columns: []\n";
+
+fn index_nodes(input: &Path, cache: &Path) -> Command {
+    let mut command = command();
+    command
+        .args(["index-nodes", "--input"])
+        .arg(input)
+        .arg("--output")
+        .arg(cache);
+    command
+}
+fn phases(events: &[Value]) -> Vec<&str> {
+    events
+        .iter()
+        .filter(|e| e["event"] == "phase")
+        .map(|e| e["phase"].as_str().unwrap())
+        .collect()
+}
+fn counter_ids(events: &[Value]) -> std::collections::BTreeSet<&str> {
+    events
+        .iter()
+        .filter(|e| e["event"] == "progress")
+        .map(|e| e["counter_id"].as_str().unwrap())
+        .collect()
+}
+fn sorted_lines(path: &Path) -> Vec<String> {
+    let mut lines: Vec<String> = fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    lines
+}
+
+#[test]
+fn node_cache_file_is_built_once_and_replaces_node_indexing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("fixture.nodecache");
+
+    let built = index_nodes(&fixture(), &cache)
+        .arg("--input-sha256")
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{:?}", events(&built));
+    assert!(built.stdout.is_empty());
+    let build_events = events(&built);
+    assert_eq!(phases(&build_events), ["indexing_nodes"]);
+    assert_eq!(
+        counter_ids(&build_events).into_iter().collect::<Vec<_>>(),
+        ["indexed_nodes"]
+    );
+    let completed = build_events.last().unwrap();
+    assert_eq!(completed["event"], "completed");
+    assert!(completed["elapsed_seconds"].is_f64());
+    let report = &completed["node_cache"];
+    assert_eq!(report["path"], cache.to_str().unwrap());
+    assert_eq!(report["bytes"], fs::metadata(&cache).unwrap().len());
+    assert_eq!(report["bytes"], 4096 + 16 * 3119);
+    assert_eq!(
+        (&report["format_version"], &report["layout"]),
+        (&1.into(), &"sparse".into())
+    );
+    assert_eq!(report["node_count"], 3119);
+    assert!(report["max_node_id"].as_u64().unwrap() > 0);
+    assert_eq!(
+        report["input_bytes"],
+        fs::metadata(fixture()).unwrap().len()
+    );
+    for digest in ["input_sample_digest", "input_sha256"] {
+        let hex = report[digest].as_str().unwrap();
+        assert!(hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    let last_indexed = build_events
+        .iter()
+        .rfind(|e| e["counter_id"] == "indexed_nodes")
+        .unwrap();
+    assert_eq!(last_indexed["count"], 3119);
+    assert!(last_indexed["total"].is_null());
+
+    // Rebuilding replaces the file with identical bytes and leaves no temp file;
+    // without --input-sha256 the full digest is null, the sample digest is the same.
+    let first = fs::read(&cache).unwrap();
+    let again = index_nodes(&fixture(), &cache)
+        .arg("--input-sha256")
+        .output()
+        .unwrap();
+    assert!(again.status.success());
+    assert_eq!(first, fs::read(&cache).unwrap());
+    let plain = dir.path().join("plain.nodecache");
+    let plain_built = index_nodes(&fixture(), &plain).output().unwrap();
+    let plain_report = events(&plain_built).last().unwrap()["node_cache"].clone();
+    assert!(plain_report["input_sha256"].is_null());
+    assert_eq!(
+        plain_report["input_sample_digest"],
+        report["input_sample_digest"]
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+
+    // The cache is used strictly read-only, and nothing is written to TMPDIR.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    let scratch = dir.path().join("scratch");
+    for (name, yaml, relations) in [("ways", WAYS, false), ("relations", RELATIONS, true)] {
+        let work = dir.path().join(name);
+        fs::create_dir(&work).unwrap();
+        let filters = filters_in(&work, yaml);
+        let reference = work.join("reference.geojsonl");
+        let output = convert_plain(&fixture(), &filters, &reference)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", events(&output));
+
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir(&scratch).unwrap();
+        let cached = work.join("cached.geojsonl");
+        let output = convert_plain(&fixture(), &filters, &cached)
+            .arg("--node-cache-file")
+            .arg(&cache)
+            .env("TMPDIR", &scratch)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", events(&output));
+        assert_eq!(
+            fs::read_dir(&scratch).unwrap().count(),
+            0,
+            "{name}: scratch"
+        );
+        let run = events(&output);
+        assert_eq!(run.last().unwrap()["event"], "completed");
+        let lines = sorted_lines(&cached);
+        assert!(!lines.is_empty(), "{name}");
+        assert_eq!(lines, sorted_lines(&reference), "{name}");
+
+        let mut expected_phases = vec!["initializing_outputs"];
+        let mut expected_counters = vec!["processed_blocks"];
+        if relations {
+            expected_phases.push("scanning_relations");
+            expected_counters = vec![
+                "processed_blocks",
+                "scanned_way_blocks",
+                "selected_relations",
+            ];
+        }
+        expected_phases.extend(["extracting_features", "finalizing_outputs"]);
+        assert_eq!(phases(&run), expected_phases, "{name}");
+        assert_eq!(
+            counter_ids(&run).into_iter().collect::<Vec<_>>(),
+            expected_counters,
+            "{name}"
+        );
+        for event in run.iter().filter(|e| e["event"] == "progress") {
+            assert!(event["count"].is_u64() && event["unit"].is_string());
+            if let Some(total) = event["total"].as_u64() {
+                assert!(event["count"].as_u64().unwrap() <= total);
+            }
+        }
+        // The fixture has no section index. With relations the member-way read
+        // covered the whole input and so established the block total; without
+        // it nothing read the input before extraction.
+        let blocks = run
+            .iter()
+            .rfind(|e| e["counter_id"] == "processed_blocks")
+            .unwrap();
+        if relations {
+            assert_eq!(blocks["count"], blocks["total"]);
+        } else {
+            assert!(blocks["total"].is_null());
+        }
+    }
+}
+
+#[test]
+fn unusable_node_cache_files_fail_fast_as_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), WAYS);
+    let cache = dir.path().join("fixture.nodecache");
+    assert!(index_nodes(&fixture(), &cache)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let good = fs::read(&cache).unwrap();
+
+    // PBF is a sequence of blobs, so the fixture twice is a valid, different input.
+    let other_input = dir.path().join("other.osm.pbf");
+    fs::write(&other_input, fs::read(fixture()).unwrap().repeat(2)).unwrap();
+
+    let truncated = dir.path().join("truncated.nodecache");
+    fs::write(&truncated, &good[..good.len() - 16]).unwrap();
+    let headerless = dir.path().join("headerless.nodecache");
+    fs::write(&headerless, &good[..100]).unwrap();
+    let garbage = dir.path().join("garbage.nodecache");
+    fs::write(&garbage, vec![7u8; good.len()]).unwrap();
+    let future = dir.path().join("future.nodecache");
+    let mut bytes = good.clone();
+    bytes[8] = 2;
+    fs::write(&future, bytes).unwrap();
+    let missing = dir.path().join("missing.nodecache");
+    let fixture = fixture();
+
+    let cases: [(&str, &Path, &Path, &str); 6] = [
+        ("mismatch", &other_input, &cache, "different input"),
+        ("truncated", &fixture, &truncated, "truncated"),
+        ("headerless", &fixture, &headerless, "truncated"),
+        ("garbage", &fixture, &garbage, "bad magic"),
+        (
+            "future",
+            &fixture,
+            &future,
+            "unsupported node cache format version 2",
+        ),
+        ("missing", &fixture, &missing, "failed to open"),
+    ];
+    for (name, input, cache_file, expected) in cases {
+        let out = dir.path().join(format!("{name}.geojsonl"));
+        let manifest = dir.path().join(format!("{name}.json"));
+        let output = convert_plain(input, &filters, &out)
+            .arg("--node-cache-file")
+            .arg(cache_file)
+            .arg("--manifest")
+            .arg(&manifest)
+            .output()
+            .unwrap();
+        let failed = failure(&output, 1);
+        assert_eq!(failed["code"], "conversion_failed", "{name}");
+        assert_eq!(failed["class"], "environment", "{name}: {failed}");
+        assert_eq!(failed["retryable"], true, "{name}");
+        assert!(failed.get("diagnostics").is_none(), "{name}");
+        let message = failed["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{name}: {message}");
+        // Rejected before any pass over the input, and never silently rebuilt.
+        let run = events(&output);
+        assert_eq!(phases(&run), ["initializing_outputs"], "{name}");
+        assert!(counter_ids(&run).is_empty(), "{name}");
+        assert!(!manifest.exists(), "{name}");
+    }
+
+    // The mismatch message names both identities for the operator.
+    let output = convert_plain(&other_input, &filters, &dir.path().join("m.geojsonl"))
+        .arg("--node-cache-file")
+        .arg(&cache)
+        .output()
+        .unwrap();
+    let message = failure(&output, 1)["message"].as_str().unwrap().to_owned();
+    let expected_len = fs::metadata(&fixture).unwrap().len();
+    assert!(
+        message.contains(&format!("cache expects {expected_len} bytes"))
+            && message.contains(&format!("input has {} bytes", expected_len * 2)),
+        "{message}"
+    );
+
+    // A supplied file is verified even when the tables need no node cache.
+    let nodes_only = dir.path().join("nodes");
+    fs::create_dir(&nodes_only).unwrap();
+    let yaml = FILTERS.replace(
+        "node: true",
+        "node: true\n      way: false\n      closed_way: false",
+    );
+    let filters = filters_in(&nodes_only, &yaml);
+    let output = convert_plain(&fixture, &filters, &nodes_only.join("out.geojsonl"))
+        .arg("--node-cache-file")
+        .arg(&truncated)
+        .output()
+        .unwrap();
+    assert_eq!(failure(&output, 1)["class"], "environment");
+    let output = convert_plain(&fixture, &filters, &nodes_only.join("ok.geojsonl"))
+        .arg("--node-cache-file")
+        .arg(&cache)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", events(&output));
+}
+
+#[test]
+fn index_nodes_failures_are_classified_and_publish_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("out.nodecache");
+
+    let missing_input = index_nodes(&dir.path().join("absent.osm.pbf"), &cache)
+        .output()
+        .unwrap();
+    let failed = failure(&missing_input, 1);
+    assert_eq!(
+        (&failed["code"], &failed["class"]),
+        (&"indexing_failed".into(), &"environment".into())
+    );
+
+    let no_dir = index_nodes(&fixture(), &dir.path().join("absent/out.nodecache"))
+        .output()
+        .unwrap();
+    assert_eq!(failure(&no_dir, 1)["class"], "environment");
+
+    let stdout = index_nodes(&fixture(), Path::new("-")).output().unwrap();
+    assert_eq!(failure(&stdout, 1)["class"], "input");
+
+    // Not a PBF: nothing is published and no temporary file is left behind.
+    let junk = dir.path().join("junk.osm.pbf");
+    fs::write(&junk, b"this is not a pbf file at all").unwrap();
+    let failed = failure(&index_nodes(&junk, &cache).output().unwrap(), 1);
+    assert_eq!(failed["class"], "input", "{failed}");
+    assert!(!cache.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    let usage = command().args(["index-nodes", "--nope"]).output().unwrap();
+    assert_eq!(failure(&usage, 2)["code"], "invalid_arguments");
+
+    // Human mode: the result is printed as JSON on stdout.
+    let human = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+        .args(["index-nodes", "--input"])
+        .arg(fixture())
+        .arg("--output")
+        .arg(&cache)
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    let report: Value = serde_json::from_slice(&human.stdout).unwrap();
+    assert_eq!(report["node_count"], 3119);
+}

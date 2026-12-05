@@ -19,8 +19,9 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use app::{
-    init_sink, init_sinks, needs_node_store_compiled, process_pbf, summarize_filters_compiled, Cli,
-    Commands, ConvertArgs, OutputFormat, ValidateArgs,
+    index_nodes, init_sink, init_sinks, needs_node_store_compiled, node_cache_report, process_pbf,
+    summarize_filters_compiled, Cli, Commands, ConvertArgs, IndexNodesArgs, OutputFormat,
+    ValidateArgs,
 };
 use config::{FiltersConfig, RuntimeConfig};
 
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
     let failure_code = match &cli.command {
         Commands::Validate(_) => "validation_failed",
         Commands::Convert(_) => "conversion_failed",
+        Commands::IndexNodes(_) => "indexing_failed",
     };
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -105,7 +107,35 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Validate(args) => run_validate(args),
         Commands::Convert(args) => run_convert(args, cli.verbose),
+        Commands::IndexNodes(args) => run_index_nodes(args),
     }
+}
+
+fn run_index_nodes(args: IndexNodesArgs) -> Result<()> {
+    if let Some(jobs) = args.jobs {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(jobs)
+            .build_global()
+            .context("CLI: Failed to initialize thread pool")?;
+    }
+    if events::enabled() && args.output.to_str().is_none() {
+        return Err(failure::input(anyhow::anyhow!(
+            "CLI: the node cache path must be valid UTF-8 with --json-events"
+        )));
+    }
+    let start = std::time::Instant::now();
+    let info = index_nodes(&args)?;
+    let elapsed = start.elapsed();
+    let report = node_cache_report(&args.output, &info);
+    if events::enabled() {
+        // `completed` is the terminal record: nothing is emitted after it.
+        events::emit(serde_json::json!({
+            "event": "completed", "elapsed_seconds": elapsed.as_secs_f64(), "node_cache": report
+        }));
+    } else {
+        println!("{report:#}");
+    }
+    Ok(())
 }
 
 /// Parse RUST_LOG like `from_env_lossy`, but return rejected directives (with the

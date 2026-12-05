@@ -25,6 +25,27 @@ pub enum Commands {
     Convert(ConvertArgs),
     /// Validate filter configuration
     Validate(ValidateArgs),
+    /// Build a reusable node cache file for an input (see convert --node-cache-file)
+    IndexNodes(IndexNodesArgs),
+}
+
+#[derive(Args)]
+pub struct IndexNodesArgs {
+    /// Input PBF file; its nodes must be sorted by ID
+    #[arg(short, long, env = "COSMO_INPUT")]
+    pub input: PathBuf,
+
+    /// Node cache file to write (replaced atomically if it exists)
+    #[arg(short, long)]
+    pub output: PathBuf,
+
+    /// Number of parallel jobs (default: all cores)
+    #[arg(short, long, env = "COSMO_JOBS")]
+    pub jobs: Option<usize>,
+
+    /// Also record the SHA-256 of the whole input in the cache file (reads the input once more)
+    #[arg(long)]
+    pub input_sha256: bool,
 }
 
 #[derive(Args)]
@@ -59,6 +80,11 @@ pub struct ConvertArgs {
     /// Dense node cache file path
     #[arg(long, env = "COSMO_NODE_CACHE")]
     pub node_cache: Option<PathBuf>,
+
+    /// Read-only node cache file built by `cosmo index-nodes` from this exact input;
+    /// no node cache is built, and the other node cache options are ignored
+    #[arg(long, env = "COSMO_NODE_CACHE_FILE")]
+    pub node_cache_file: Option<PathBuf>,
 
     /// Maximum nodes for dense cache (default: 16B)
     #[arg(long, env = "COSMO_NODE_CACHE_MAX_NODES")]

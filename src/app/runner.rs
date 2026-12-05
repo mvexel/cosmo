@@ -8,6 +8,7 @@ use crate::storage::NodeStoreWriter;
 
 use super::cache::resolve_node_cache_mode;
 use super::cli::ConvertArgs;
+use super::node_cache_file::{extract_with_node_cache, open_node_cache_file};
 use super::passes::{
     needs_way_store, pass0_scan_relations, pass1_index_nodes, pass2_process, pass_nodes_only,
     prescan_node_cache_stats, ExtractionInput, IndexedInput,
@@ -31,8 +32,21 @@ pub fn process_pbf(
         None
     };
 
+    // A supplied node cache file is verified before anything reads the input.
+    let persisted_nodes = open_node_cache_file(args)?;
+
     tracing::info!("Node cache required: {}", needs_nodes);
-    let result = if needs_nodes {
+    let result = if let (true, Some(node_store)) = (needs_nodes, persisted_nodes) {
+        // Valid persisted cache supplied: no pre-scan, no node indexing.
+        extract_with_node_cache(
+            args,
+            config,
+            runtime,
+            sinks,
+            metadata_availability.clone(),
+            node_store,
+        )?
+    } else if needs_nodes {
         if verbose {
             if let Ok(metadata) = std::fs::metadata(&args.input) {
                 let size_gb = metadata.len() as f64 / (1024.0 * 1024.0 * 1024.0);

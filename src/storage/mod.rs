@@ -16,6 +16,8 @@ const SPARSE_ENTRY_SIZE: usize = 16;
 const SCALE_FACTOR: f64 = 10_000_000.0;
 const DENSE_TEMP_PREFIX: &str = "cosmo-dense-node-cache-";
 
+pub mod persisted;
+
 pub struct NodeStoreWriter {
     inner: NodeStoreWriterImpl,
 }
@@ -34,6 +36,7 @@ enum NodeStoreReaderImpl {
     Sparse(SparseNodeStoreReader),
     Dense(DenseNodeStoreReader),
     Memory(MemoryNodeStore),
+    Persisted(persisted::PersistedNodeStore),
 }
 
 struct SparseNodeStoreWriter {
@@ -287,11 +290,30 @@ fn bytes_to_gib(bytes: u64) -> f64 {
 }
 
 impl NodeStoreReader {
+    /// Open a persisted node cache file read-only, verifying that it is
+    /// complete and was built from `input`. See [`persisted`].
+    pub fn open_persisted(path: &Path, input: &Path) -> Result<Self> {
+        Ok(Self {
+            inner: NodeStoreReaderImpl::Persisted(persisted::PersistedNodeStore::open(
+                path, input,
+            )?),
+        })
+    }
+
+    /// Header information when this reader is a persisted node cache file.
+    pub fn persisted_info(&self) -> Option<&persisted::NodeCacheInfo> {
+        match &self.inner {
+            NodeStoreReaderImpl::Persisted(store) => Some(store.info()),
+            _ => None,
+        }
+    }
+
     pub fn get(&self, id: u64) -> Option<(f64, f64)> {
         match &self.inner {
             NodeStoreReaderImpl::Sparse(store) => store.get(id),
             NodeStoreReaderImpl::Dense(store) => store.get(id),
             NodeStoreReaderImpl::Memory(store) => store.get(id),
+            NodeStoreReaderImpl::Persisted(store) => store.get(id),
         }
     }
 }
