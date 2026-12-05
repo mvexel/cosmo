@@ -13,6 +13,7 @@ use super::passes::{
     prescan_node_cache_stats, ExtractionInput, IndexedInput,
 };
 use super::reporting::user_metadata_warning;
+use super::sections::SectionIndex;
 use super::sink_setup::SinkMap;
 
 pub fn process_pbf(
@@ -39,10 +40,14 @@ pub fn process_pbf(
             }
         }
 
+        // On a sorted input, the pre-scan and passes 0 and 1 read only the
+        // sections they need.
+        let sections = SectionIndex::try_build(&args.input);
+
         let node_cache_stats = if matches!(runtime.node_cache_mode, NodeCacheMode::Auto) {
             tracing::info!("Pre-scan: collecting node cache statistics...");
             crate::events::phase("prescanning_nodes");
-            Some(prescan_node_cache_stats(&args.input)?)
+            Some(prescan_node_cache_stats(&args.input, sections.as_ref())?)
         } else {
             None
         };
@@ -116,8 +121,12 @@ pub fn process_pbf(
         let way_filter = if needs_relations {
             tracing::info!("Pass 0: Scanning relations for member way IDs...");
             crate::events::phase("scanning_relations");
-            let way_ids =
-                pass0_scan_relations(&args.input, &config, metadata_availability.as_deref())?;
+            let way_ids = pass0_scan_relations(
+                &args.input,
+                sections.as_ref(),
+                &config,
+                metadata_availability.as_deref(),
+            )?;
             Some(Arc::new(way_ids))
         } else {
             None
@@ -131,6 +140,7 @@ pub fn process_pbf(
             data_blocks,
         } = pass1_index_nodes(
             &args.input,
+            sections.as_ref(),
             node_store,
             use_parallel,
             way_filter,

@@ -3,6 +3,7 @@ mod cli;
 mod passes;
 mod reporting;
 mod runner;
+mod sections;
 mod sink_setup;
 
 pub use crate::sinks::OutputFormat;
