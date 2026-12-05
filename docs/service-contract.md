@@ -111,11 +111,15 @@ By default it is attempted only for selective way filters, because it reads
 the way section twice and pays off when little of that section is wanted.
 Before the scan Cosmo reads the string tables of up to 32 evenly spaced way
 blocks and attempts the strategy when at most a quarter of them can hold a way
-that some table's filter selects (always, when no table takes ways by their own
-tags and only relation member ways need nodes; never, when a way filter names
-no tag key or value a block could lack). The decision depends on the input and
-the filters only, not on the host or on timing, and one `INFO` diagnostic
-states it with the two counts.
+that some table's filter selects, or, when no table emits node features, when
+that share of the way section's bytes is at most one eighth of the node
+section's bytes (always, when no table takes ways by their own tags and only
+relation member ways need nodes; never, when a way filter names no tag key or
+value a block could lack). Nothing else is read before the decision: a filter
+that is not attempted costs those 32 string tables, not a way scan. The
+decision depends on the input and the filters only, not on the host or on
+timing, and one `INFO` diagnostic states it with the two counts and the two
+section sizes.
 
 When no table emits node features, the read of the node section decodes only
 the node blocks that can hold a needed node: a block is left undecoded when no
@@ -153,8 +157,19 @@ container memory limit. Counted against it:
 
 Not counted: block decode buffers and feature batches in flight (as in every
 run, proportional to `--jobs`), and the set of member way IDs from the relation
-scan (the normal path holds the same set). During the scan the ID list still
-contains duplicates; it stays within the counted node bytes plus 2 MiB.
+scan (the normal path holds the same set), and 8 bytes per way block holding a
+selected way.
+
+The 17 bytes per node are what the strategy holds once the scan is over (the
+ID and the coordinate store that the node read fills), so the budget is
+checked against the final footprint before the coordinate store is allocated.
+During the scan only the ID list exists, with duplicates: it is deduplicated
+whenever it has doubled, so its contents stay within the counted node bytes
+plus 2 MiB, and it grows by a quarter at a time, so the memory it occupies
+stays within 1.25 times that plus 2 MiB, or about 2.25 times while it is being
+reallocated. At the moment the strategy is abandoned it therefore holds at
+most about 2.25 times the budget plus 5 MiB, all of which is released before
+node indexing starts.
 
 The decision is made from these measured counts only. As soon as they exceed
 the budget the scan stops, nothing has been written to any output, and the run

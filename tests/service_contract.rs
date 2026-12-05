@@ -227,7 +227,9 @@ fn filters_in(dir: &Path, yaml: &str) -> std::path::PathBuf {
     path
 }
 /// Output is written in input order: the bytes do not depend on `--jobs`, on
-/// the default path and with the needed-nodes strategy turned off.
+/// the default path and with the needed-nodes strategy turned off or forced
+/// on. (By default the strategy is not attempted for the filters here, which
+/// select every way; forcing it covers its node read and extraction.)
 ///
 /// The fixture has three data blocks, too few for threads to finish them out
 /// of order often, so the same is asked of a generated file with many small
@@ -273,7 +275,7 @@ fn output_bytes_do_not_depend_on_jobs() {
         }),
     ];
     for (name, input, filters) in &inputs {
-        for selective in [None, Some("off")] {
+        for selective in [None, Some("off"), Some("on")] {
             for extension in ["geojsonl", "parquet"] {
                 let run = |jobs: &str| {
                     let output = dir.path().join(format!(

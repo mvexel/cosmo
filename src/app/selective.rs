@@ -173,6 +173,18 @@ const AUTO_SAMPLE_WAY_BLOCKS: usize = 32;
 /// The strategy is attempted automatically when at most this share of the
 /// sampled way blocks can hold a way some table selects.
 const AUTO_MAX_SELECTED_WAY_BLOCKS: (usize, usize) = (1, 4);
+/// When no table emits node features (so node blocks can be skipped), the
+/// strategy is also attempted while the bytes of way blocks the scan has to
+/// parse (sampled share times the way section) are at most the node section
+/// divided by this.
+///
+/// Parsing a way block costs about 4.6 times as much per compressed byte as
+/// decoding a node block for its coordinates (Utah: 6.2 against 1.36 ms/MiB
+/// on 4 threads), and selective filters skip about 0.8 of the node blocks,
+/// so the extra way scan pays for itself up to a ratio of about 1/6; 1/8
+/// leaves a margin. Utah motorway (17 of 32 blocks; ratio 1/4.3) is slower
+/// with the strategy and stays on the normal path.
+const AUTO_NODE_BYTES_PER_PARSED_WAY_BYTE: u128 = 8;
 
 /// Whether `auto` attempts the strategy: only for filters that leave most
 /// of the way section untouched.
@@ -186,8 +198,10 @@ const AUTO_MAX_SELECTED_WAY_BLOCKS: (usize, usize) = (1, 4);
 /// second read, so it is left to the normal path.
 ///
 /// Decided from the input and the filters alone: the string tables of
-/// `AUTO_SAMPLE_WAY_BLOCKS` evenly spaced way blocks.
+/// `AUTO_SAMPLE_WAY_BLOCKS` evenly spaced way blocks, and the sizes of the
+/// way and node sections. Nothing is scanned before the decision.
 fn auto_rule_attempts(index: &SectionIndex, config: &CompiledConfig) -> Result<bool> {
+    let emits_nodes = config.tables.values().any(|table| table.geometry.node);
     let any_way_table = config
         .tables
         .values()
@@ -223,16 +237,51 @@ fn auto_rule_attempts(index: &SectionIndex, config: &CompiledConfig) -> Result<b
         })
         .try_reduce(|| 0, |a, b| Ok(a + b))?;
     let (max_selected, of) = AUTO_MAX_SELECTED_WAY_BLOCKS;
-    let attempt = selected * of <= sampled * max_selected;
+    let way_bytes = section_bytes(index, &ways)?;
+    let node_bytes = section_bytes(index, &index.nodes())?;
+    let attempt = auto_decision(selected, sampled, way_bytes, node_bytes, emits_nodes);
+    const MIB: u64 = 1024 * 1024;
     tracing::info!(
-            "Needed-nodes strategy: {} ({} of {} sampled way blocks can hold a selected way; attempted at up to {} in {}).",
+        "Needed-nodes strategy: {} ({} of {} sampled way blocks can hold a selected way; way section {} MiB, node section {} MiB; attempted at up to {} in {} blocks{}).",
         if attempt { "attempted" } else { "not attempted" },
         selected,
         sampled,
+        way_bytes / MIB,
+        node_bytes / MIB,
         max_selected,
-        of
+        of,
+        if emits_nodes {
+            String::from("; node features are emitted, so no node block can be skipped")
+        } else {
+            format!(
+                ", or when that share of the way section is at most 1/{AUTO_NODE_BYTES_PER_PARSED_WAY_BYTE} of the node section"
+            )
+        }
     );
     Ok(attempt)
+}
+
+/// The automatic rule, given `selected` of `sampled` way blocks that can
+/// hold a selected way and the compressed sizes of the two sections.
+fn auto_decision(
+    selected: usize,
+    sampled: usize,
+    way_bytes: u64,
+    node_bytes: u64,
+    emits_nodes: bool,
+) -> bool {
+    let (max_selected, of) = AUTO_MAX_SELECTED_WAY_BLOCKS;
+    let few_blocks = selected * of <= sampled * max_selected;
+    // selected / sampled * way_bytes <= node_bytes / ratio, in integers.
+    let small_next_to_nodes = !emits_nodes
+        && selected as u128 * u128::from(way_bytes) * AUTO_NODE_BYTES_PER_PARSED_WAY_BYTE
+            <= sampled as u128 * u128::from(node_bytes);
+    few_blocks || small_next_to_nodes
+}
+
+fn section_bytes(index: &SectionIndex, blocks: &Range<usize>) -> Result<u64> {
+    let bytes = index.byte_range(blocks)?;
+    Ok(bytes.end - bytes.start)
 }
 
 fn run(
@@ -408,6 +457,18 @@ impl Needed {
             .saturating_add((self.way_store.len() as u64).saturating_mul(BYTES_PER_WAY))
     }
 
+    /// Make room for `more` IDs without the doubling `Vec` does on its own:
+    /// the list grows by a quarter at a time (at least `MIN_DEDUP_GROWTH`
+    /// IDs), so that the memory it holds stays close to what the budget
+    /// counts, and a reallocation holds little more than twice that.
+    fn reserve_ids(&mut self, more: usize) {
+        let len = self.node_ids.len();
+        if self.node_ids.capacity() - len < more {
+            self.node_ids
+                .reserve_exact(more.max(len / 4).max(MIN_DEDUP_GROWTH));
+        }
+    }
+
     /// Sort and deduplicate the ID list.
     ///
     /// `parallel` must be false on a rayon worker that holds a lock other
@@ -536,6 +597,7 @@ fn scan_ways(
                     .lock()
                     .map_err(|e| anyhow!("Needed-nodes scan: state lock poisoned: {e}"))?;
                 let _held = HoldsScanState::new();
+                state.reserve_ids(ids.len());
                 state.node_ids.append(&mut ids);
                 for (id, refs) in members {
                     state.way_store_refs += refs.len() as u64;
@@ -1576,6 +1638,36 @@ tables:
                 ways_with_missing_nodes: 1,
             }
         );
+    }
+
+    #[test]
+    fn auto_decision_weighs_way_blocks_against_the_node_section() {
+        const MB: u64 = 1 << 20;
+        // Utah: 45 MiB of ways, 103 MiB of nodes.
+        for (selected, emits_nodes, attempted) in [
+            (0, true, true),
+            (8, true, true),
+            (9, true, false),
+            (9, false, true),
+            (10, false, false),
+            // Motorways, and anything broader.
+            (17, false, false),
+            (32, false, false),
+        ] {
+            assert_eq!(
+                auto_decision(selected, 32, 45 * MB, 103 * MB, emits_nodes),
+                attempted,
+                "{selected} of 32, node features: {emits_nodes}"
+            );
+        }
+        // A way section that is small next to the nodes may be parsed whole.
+        assert!(auto_decision(32, 32, MB, 8 * MB, false));
+        assert!(!auto_decision(32, 32, MB, 8 * MB - 1, false));
+        assert!(!auto_decision(32, 32, MB, 800 * MB, true));
+        // A planet-sized input, every way block holding a selected way.
+        assert!(!auto_decision(32, 32, 23_000 * MB, 61_500 * MB, false));
+        assert!(auto_decision(10, 32, 23_000 * MB, 61_500 * MB, false));
+        assert!(!auto_decision(11, 32, 23_000 * MB, 61_500 * MB, false));
     }
 
     #[test]
