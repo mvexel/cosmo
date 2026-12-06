@@ -25,7 +25,8 @@ use std::io::{BufWriter, Write};
 use tempfile::NamedTempFile;
 
 use super::compressed::{
-    pack_fixed, unpack_fixed, BlockWriter, Codec, CompressedReader, DEFAULT_BLOCK_SIZE,
+    pack_fixed, unpack_fixed, BlockWriter, Codec, CompressedReader, EncodedBlocks,
+    DEFAULT_BLOCK_SIZE,
 };
 use super::persisted::HEADER_LEN;
 use super::{unpack_coords, NodePutError};
@@ -92,6 +93,47 @@ impl CompactNodeStoreWriter {
             }
         }
         Ok(())
+    }
+
+    /// Number of pending nodes modulo the block size: what
+    /// [`encode_blocks`] needs to know to cut a batch into this writer's
+    /// blocks.
+    pub(super) fn phase(&self) -> usize {
+        self.blocks.pending() % DEFAULT_BLOCK_SIZE as usize
+    }
+
+    /// [`Self::put_packed_batch`] for a batch whose whole blocks were
+    /// encoded ahead by [`encode_blocks`]. The blocks are appended as they
+    /// are when they are the blocks this writer would cut (it has the
+    /// number of nodes pending that the encoder assumed, and the batch
+    /// continues above the last node); otherwise `encoded` is ignored. The
+    /// file is the same either way.
+    pub(super) fn put_encoded_batch(
+        &mut self,
+        nodes: &[(u64, i64)],
+        encoded: &EncodedBlocks,
+    ) -> Result<(), NodePutError> {
+        let continues = match (nodes.first(), self.blocks.last_id()) {
+            (Some(&(first, _)), Some(last)) => first > last,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let whole = encoded.head + encoded.nodes();
+        if !continues
+            || encoded.phase != self.phase()
+            || !self.blocks.takes(encoded)
+            || whole >= nodes.len()
+        {
+            return self.put_packed_batch(nodes);
+        }
+        self.put_packed_batch(&nodes[..encoded.head])?;
+        self.blocks
+            .append_encoded(encoded)
+            .map_err(|error| NodePutError {
+                id: nodes[encoded.head].0,
+                error,
+            })?;
+        self.put_packed_batch(&nodes[whole..])
     }
 
     pub(super) fn finalize(self) -> Result<CompactNodeStoreReader> {
@@ -314,5 +356,95 @@ mod tests {
 
         drop(reader);
         assert!(!path.exists());
+    }
+
+    /// The cache file written from `nodes` in batches of `batch` nodes.
+    /// `phase_for` gives, per batch, the phase its blocks are encoded for
+    /// from the writer's actual phase; `None` leaves the batch unencoded.
+    fn file_bytes(
+        nodes: &[(u64, i64)],
+        batch: usize,
+        phase_for: impl Fn(usize, usize) -> Option<usize>,
+    ) -> (Vec<u8>, usize) {
+        let mut writer = CompactNodeStoreWriter::new().unwrap();
+        let mut encoded_batches = 0;
+        for (number, run) in nodes.chunks(batch).enumerate() {
+            let encoded = phase_for(number, writer.phase())
+                .and_then(|phase| crate::storage::encode_node_blocks(run, phase));
+            encoded_batches += usize::from(encoded.is_some());
+            let put = match &encoded {
+                Some(encoded) => writer.put_encoded_batch(run, encoded),
+                None => writer.put_packed_batch(run),
+            };
+            assert!(put.is_ok());
+        }
+        let reader = writer.finalize().unwrap();
+        reader.check_integrity().unwrap();
+        (reader.mmap.to_vec(), encoded_batches)
+    }
+
+    #[test]
+    fn blocks_encoded_ahead_give_the_same_file() {
+        for repeat_every in [0, 97] {
+            let nodes: Vec<(u64, i64)> = nodes(20_011, repeat_every)
+                .into_iter()
+                .map(|(id, lat, lon)| (id, crate::storage::pack_coords(lat, lon)))
+                .collect();
+            let (plain, _) = file_bytes(&nodes, 8_000, |_, _| None);
+            // Batches of whole blocks, of ragged sizes, smaller than a block,
+            // and of one node.
+            for batch in [8_000, 6_400, 64, 1_000, 257, 129, 65, 63, 1] {
+                // Encoded for the phase the writer is in.
+                let (exact, encoded) = file_bytes(&nodes, batch, |_, phase| Some(phase));
+                assert!(exact == plain, "batch {batch}, repeats {repeat_every}");
+                if repeat_every == 0 && batch > 128 {
+                    assert!(encoded >= nodes.len() / batch, "batch {batch}");
+                }
+                // Encoded for a phase the writer is not always in: those
+                // batches are written as if they had not been encoded.
+                let (guessed, _) = file_bytes(&nodes, batch, |number, phase| {
+                    Some(if number % 3 == 0 {
+                        phase
+                    } else {
+                        (number * 7) % 64
+                    })
+                });
+                assert!(guessed == plain, "batch {batch}, repeats {repeat_every}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_encoded_ahead_obeys_the_input_rules() {
+        let sorted: Vec<(u64, i64)> = (0..300u64).map(|k| (10 + 2 * k, k as i64)).collect();
+
+        // Not strictly increasing inside: nothing is encoded.
+        let mut repeated = sorted.clone();
+        repeated[150].0 = repeated[149].0;
+        assert!(crate::storage::encode_node_blocks(&repeated, 0).is_none());
+        // No whole block besides the node that stays with the writer.
+        assert!(crate::storage::encode_node_blocks(&sorted[..64], 0).is_none());
+        assert!(crate::storage::encode_node_blocks(&sorted[..65], 0).is_some());
+        assert!(crate::storage::encode_node_blocks(&sorted[..65], 63).is_none());
+        assert!(crate::storage::encode_node_blocks(&sorted, 64).is_none());
+
+        // A batch that starts at the last node replaces it; one that starts
+        // below it fails, exactly as when it was not encoded.
+        let encoded = crate::storage::encode_node_blocks(&sorted, 1).unwrap();
+        let mut writer = CompactNodeStoreWriter::new().unwrap();
+        assert!(writer.put_packed_batch(&[(10, 77)]).is_ok());
+        assert!(writer.put_encoded_batch(&sorted, &encoded).is_ok());
+        let reader = writer.finalize().unwrap();
+        assert_eq!(reader.reader.get(&reader.mmap, 10), Some(unpack_fixed(0)));
+        assert_eq!(
+            reader.reader.get(&reader.mmap, 608),
+            Some(unpack_fixed(299))
+        );
+
+        let mut writer = CompactNodeStoreWriter::new().unwrap();
+        assert!(writer.put_packed_batch(&[(11, 77)]).is_ok());
+        let failed = writer.put_encoded_batch(&sorted, &encoded).err().unwrap();
+        assert_eq!(failed.id, 10);
+        assert_eq!(classify(&failed.error), FailureClass::Input);
     }
 }

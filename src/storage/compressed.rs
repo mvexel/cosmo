@@ -508,6 +508,83 @@ fn encode_delta(ids: &[u64], lons: &[i32], lats: &[i32], out: &mut Vec<u8>) {
     bits.finish();
 }
 
+/// Whole frame-of-reference blocks encoded away from the writer, by the
+/// thread that decoded their nodes; see [`encode_blocks`].
+pub struct EncodedBlocks {
+    /// What the writer's pending node count, modulo the block size, was
+    /// taken to be. The blocks are only the writer's blocks if it is.
+    pub(super) phase: usize,
+    /// Nodes of the batch before the first encoded block.
+    pub(super) head: usize,
+    /// First node ID and encoded length of each block, in order.
+    blocks: Vec<(u64, u32)>,
+    /// The encoded blocks, one after the other.
+    bytes: Vec<u8>,
+    block_size: usize,
+}
+
+impl EncodedBlocks {
+    /// Number of nodes in the encoded blocks.
+    pub(super) fn nodes(&self) -> usize {
+        self.blocks.len() * self.block_size
+    }
+}
+
+/// Encode the whole blocks of `nodes` (`(id, packed coordinates)`, a batch
+/// about to be appended to a [`BlockWriter`] of the frame-of-reference
+/// codec) for a writer that has `phase` nodes pending, modulo `block_size`,
+/// when the batch arrives.
+///
+/// The first `block_size - phase` nodes complete the writer's pending block
+/// and are left to it, as are the nodes after the last whole block and
+/// always the last node of the batch (a repeated ID in the next batch
+/// replaces it). `None` when no whole block remains or the IDs do not
+/// strictly increase: the writer then takes every node itself.
+///
+/// The bytes are what the writer produces for the same nodes: a block is a
+/// function of its nodes alone.
+pub(super) fn encode_blocks(
+    nodes: &[(u64, i64)],
+    phase: usize,
+    block_size: usize,
+) -> Option<EncodedBlocks> {
+    if block_size == 0 || phase >= block_size {
+        return None;
+    }
+    let head = (block_size - phase) % block_size;
+    let count = nodes.len().checked_sub(head + 1)? / block_size;
+    if count == 0 || !nodes.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+        return None;
+    }
+    let mut ids = Vec::with_capacity(block_size);
+    let mut lons = Vec::with_capacity(block_size);
+    let mut lats = Vec::with_capacity(block_size);
+    let mut blocks = Vec::with_capacity(count);
+    // A block of 64 nodes of an extract is around 400 bytes.
+    let mut bytes = Vec::with_capacity(count * block_size * 7);
+    for block in nodes[head..head + count * block_size].chunks_exact(block_size) {
+        ids.clear();
+        lons.clear();
+        lats.clear();
+        for &(id, packed) in block {
+            let (lon, lat) = unpack_fixed(packed);
+            ids.push(id);
+            lons.push(lon);
+            lats.push(lat);
+        }
+        let start = bytes.len();
+        encode_for(&ids, &lons, &lats, &mut bytes);
+        blocks.push((ids[0], u32::try_from(bytes.len() - start).ok()?));
+    }
+    Some(EncodedBlocks {
+        phase,
+        head,
+        blocks,
+        bytes,
+        block_size,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Writer
 
@@ -605,24 +682,70 @@ impl BlockWriter {
     }
 
     fn flush_block(&mut self) -> Result<()> {
-        let mut entry = [0u8; INDEX_ENTRY_SIZE as usize];
-        entry[0..8].copy_from_slice(&self.ids[0].to_le_bytes());
-        entry[8..16].copy_from_slice(&self.data_len.to_le_bytes());
-        self.index.write_all(&entry).map_err(write_failed)?;
-        if self.block_count % TOP_STRIDE as u64 == 0 {
-            self.top.push(self.ids[0]);
-        }
-        self.block.clear();
+        let mut block = std::mem::take(&mut self.block);
+        block.clear();
         match self.codec {
-            Codec::For => encode_for(&self.ids, &self.lons, &self.lats, &mut self.block),
-            Codec::Delta => encode_delta(&self.ids, &self.lons, &self.lats, &mut self.block),
+            Codec::For => encode_for(&self.ids, &self.lons, &self.lats, &mut block),
+            Codec::Delta => encode_delta(&self.ids, &self.lons, &self.lats, &mut block),
         }
-        self.data.write_all(&self.block).map_err(write_failed)?;
-        self.data_len += self.block.len() as u64;
-        self.block_count += 1;
+        let written = self.write_block(self.ids[0], &block);
+        self.block = block;
         self.ids.clear();
         self.lons.clear();
         self.lats.clear();
+        written
+    }
+
+    /// Append one encoded block, whose first node is `first_id`, to DATA and
+    /// its entry to the block index.
+    fn write_block(&mut self, first_id: u64, block: &[u8]) -> Result<()> {
+        let mut entry = [0u8; INDEX_ENTRY_SIZE as usize];
+        entry[0..8].copy_from_slice(&first_id.to_le_bytes());
+        entry[8..16].copy_from_slice(&self.data_len.to_le_bytes());
+        self.index.write_all(&entry).map_err(write_failed)?;
+        if self.block_count % TOP_STRIDE as u64 == 0 {
+            self.top.push(first_id);
+        }
+        self.data.write_all(block).map_err(write_failed)?;
+        self.data_len += block.len() as u64;
+        self.block_count += 1;
+        Ok(())
+    }
+
+    /// Number of nodes appended but not yet written as a block: at most the
+    /// block size, and at least one once a node has been appended with
+    /// [`Self::push`].
+    #[inline]
+    pub(super) fn pending(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Whether `encoded` holds blocks as this writer would encode them.
+    pub(super) fn takes(&self, encoded: &EncodedBlocks) -> bool {
+        self.codec == Codec::For && self.block_size == encoded.block_size
+    }
+
+    /// Append the blocks of `encoded` as they are: the same as a
+    /// [`Self::push`] for each of their nodes, in order.
+    ///
+    /// The caller guarantees that [`Self::takes`] holds, that the pending
+    /// nodes are none or exactly one block, that the IDs in `encoded` are
+    /// above [`Self::last_id`], and that it appends at least one more node
+    /// with `push` afterwards (so that `last_id` names the last node again).
+    pub(super) fn append_encoded(&mut self, encoded: &EncodedBlocks) -> Result<()> {
+        if !self.ids.is_empty() {
+            self.flush_block()?;
+        }
+        let mut start = 0;
+        for &(first_id, len) in &encoded.blocks {
+            let end = start + len as usize;
+            if self.count == 0 {
+                self.min_id = first_id;
+            }
+            self.write_block(first_id, &encoded.bytes[start..end])?;
+            self.count += self.block_size as u64;
+            start = end;
+        }
         Ok(())
     }
 

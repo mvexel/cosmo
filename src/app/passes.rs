@@ -17,7 +17,7 @@ use crate::pipeline::{
     PrefilterScope, StandardProcessor, WayStore,
 };
 
-use crate::storage::{NodeStoreReader, NodeStoreWriter};
+use crate::storage::{encode_node_blocks, EncodedNodeBlocks, NodeStoreReader, NodeStoreWriter};
 use crate::utils::{CounterKind, ProgressCounter};
 
 use super::nodeblock::{
@@ -478,6 +478,10 @@ pub(crate) struct IndexedInput {
 /// coordinates as [`crate::storage::pack_fixed_coords`] packs them.
 type NodeBatch = Vec<(u64, i64)>;
 
+/// "The node store takes no blocks encoded ahead" for the block phase the
+/// writer of [`pass1_index_nodes`] shares with its workers.
+const NO_BLOCK_PHASE: usize = usize::MAX;
+
 /// Typical number of nodes in a block written by osmium/osmosis.
 const NODE_BATCH_CAPACITY: usize = 8_000;
 
@@ -596,7 +600,19 @@ pub(crate) fn pass1_index_nodes(
     // total. Only meaningful without a section index: with one, this pass
     // does not see every block.
     let data_blocks = Arc::new(AtomicU64::new(0));
-    let (tx, rx) = bounded::<(u64, NodeBatch)>(64);
+    let (tx, rx) = bounded::<(u64, NodeBatch, Option<EncodedNodeBlocks>)>(64);
+    // A store of encoded blocks (the compact cache) tells the workers where
+    // in a block its next node falls, and they encode the whole blocks of
+    // their batch for that; the writer then only appends them. Blocks of an
+    // input mostly hold the same number of nodes, so what was true when a
+    // worker looked is usually still true when its batch is committed; when
+    // it is not, the writer encodes that batch itself.
+    let block_phase = Arc::new(AtomicUsize::new(
+        node_store
+            .block_phase()
+            .filter(|_| ordered)
+            .unwrap_or(NO_BLOCK_PHASE),
+    ));
     let way_store: Arc<Mutex<WayStore>> = Arc::new(Mutex::new(WayStore::new()));
     let header_logged = Arc::new(AtomicBool::new(false));
     if let Some(index) = sections {
@@ -608,6 +624,7 @@ pub(crate) fn pass1_index_nodes(
     let gate = Arc::new(CommitGate::new(window));
 
     let writer_gate = Arc::clone(&gate);
+    let writer_phase = Arc::clone(&block_phase);
     let writer = std::thread::spawn(move || -> Result<(NodeStoreWriter, u64, usize)> {
         let _guard = WriterGuard(Arc::clone(&writer_gate));
         let mut node_store = node_store;
@@ -618,24 +635,32 @@ pub(crate) fn pass1_index_nodes(
             expected_nodes,
             100_000,
         );
-        let mut commit = |batch: NodeBatch| -> Result<()> {
+        let mut commit = |(batch, encoded): (NodeBatch, Option<EncodedNodeBlocks>)| -> Result<()> {
             if batch.is_empty() {
                 return Ok(());
             }
-            node_store.put_packed_batch(&batch).map_err(|failed| {
-                failed
-                    .error
-                    .context(format!("Pipeline: Failed writing node {}", failed.id))
-            })?;
+            node_store
+                .put_encoded_batch(&batch, encoded.as_ref())
+                .map_err(|failed| {
+                    failed
+                        .error
+                        .context(format!("Pipeline: Failed writing node {}", failed.id))
+                })?;
+            if ordered {
+                if let Some(phase) = node_store.block_phase() {
+                    writer_phase.store(phase, Ordering::Relaxed);
+                }
+            }
             node_count += batch.len() as u64;
             progress.inc(batch.len() as u64);
             Ok(())
         };
 
         // Blocks that arrived before their turn, by sequence number.
-        let mut early: HashMap<u64, NodeBatch> = HashMap::new();
+        let mut early: HashMap<u64, (NodeBatch, Option<EncodedNodeBlocks>)> = HashMap::new();
         let mut next = 0u64;
-        for (seq, batch) in rx {
+        for (seq, batch, encoded) in rx {
+            let batch = (batch, encoded);
             if !ordered {
                 commit(batch)?;
                 continue;
@@ -679,7 +704,11 @@ pub(crate) fn pass1_index_nodes(
                 // An ordered writer needs every sequence number, even
                 // for a blob without nodes.
                 if ordered || !node_batch.is_empty() {
-                    tx.send((seq, node_batch))
+                    let encoded = match block_phase.load(Ordering::Relaxed) {
+                        NO_BLOCK_PHASE => None,
+                        phase => encode_node_blocks(&node_batch, phase),
+                    };
+                    tx.send((seq, node_batch, encoded))
                         .map_err(|err| anyhow!("Pipeline: Failed to send node batch: {err}"))?;
                 }
                 Ok(())
