@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - When several tables are invalid, the error reported is for the first table in sorted name order rather than an arbitrary one.
 - The node pre-scan used by `--node-cache-mode auto` now decodes blocks on all cores and no longer iterates ways and relations. Its statistics, and therefore the cache mode chosen, are unchanged.
 - For inputs whose header declares `Sort.Type_then_ID`, the pre-scan, the relation scan and node indexing read only the node, way or relation section of the file they need instead of the whole file. The sections are located from blob headers and a few dozen decoded blocks; if those contradict the declared order, Cosmo warns and reads the whole file in every pass as before. Inputs that do not declare the order are read as before.
+- Feature extraction and the relation scan skip a block without iterating its elements when the block's string table shows that no table filter can match in it. A filter requires a string when it tests for a tag key (`key`, `key=...`, `key>=n`), an exact tag value, or an exact `meta:user` name, combined with `&` and `|`; negations, globs, `*` and all other metadata tests never cause a block to be skipped. Outputs, counts and warnings are unchanged. `RUST_LOG=cosmo=debug` reports how many blocks were skipped.
 
 ### Fixed
 

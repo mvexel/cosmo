@@ -18,6 +18,9 @@ arrow-array = "57.1.0"
 arrow-schema = "57.1.0"
 clap = { version = "4.5.53", features = ["derive", "env"] }
 crossbeam-channel = "0.5.15"
+# Same crate and zlib backend osmpbf already uses; needed to inflate node
+# blocks directly (src/app/nodeblock.rs).
+flate2 = { version = "1.1", default-features = false }
 geo = "0.32.0"
 geo-types = "0.7.18"
 geojson = "0.24.2"
@@ -36,3 +39,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 cel = "0.11"
 sha2 = "0.10"
+# One-shot inflate of node blocks (src/app/nodeblock.rs): bundled C source
+# built with `cc`, so it needs a C compiler, as zstd-sys already does.
+libdeflater = "1.27"

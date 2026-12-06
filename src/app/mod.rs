@@ -1,7 +1,10 @@
 mod cache;
 mod cli;
 mod node_cache_file;
+mod nodeblock;
 mod passes;
+#[cfg(test)]
+mod prefilter_tests;
 mod reporting;
 mod runner;
 mod sections;

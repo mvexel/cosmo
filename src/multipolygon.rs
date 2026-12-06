@@ -42,11 +42,8 @@ pub type WayId = i64;
 
 /// Whether `tags` describe a relation that is assembled as an area: a
 /// multipolygon or a boundary.
-pub fn is_area_relation(tags: &HashMap<String, String>) -> bool {
-    matches!(
-        tags.get("type").map(String::as_str),
-        Some("multipolygon" | "boundary")
-    )
+pub fn is_area_relation<T: crate::dsl::TagSource + ?Sized>(tags: &T) -> bool {
+    matches!(tags.tag("type"), Some("multipolygon" | "boundary"))
 }
 
 /// One way member of a relation, as the assembler needs it.

@@ -2,18 +2,41 @@
 
 use super::ast::{CompareOp, FilterAst, MetadataCompareValue, TagValue};
 use crate::metadata::{
-    metadata_integer_value, metadata_value_exists, metadata_value_string, MetadataField,
-    MetadataFields,
+    metadata_integer_value, metadata_value_exists, metadata_value_str, metadata_value_string,
+    MetadataField, MetadataFieldKind, MetadataFields,
 };
 use std::collections::HashMap;
 
-pub struct FilterContext<'a> {
-    pub tags: &'a HashMap<String, String>,
-    pub metadata: Option<&'a MetadataFields>,
+/// Read access to an element's tags, so a filter can be evaluated against
+/// tags borrowed from a block without first copying them into a map.
+pub trait TagSource {
+    fn tag(&self, key: &str) -> Option<&str>;
+}
+
+impl TagSource for HashMap<String, String> {
+    fn tag(&self, key: &str) -> Option<&str> {
+        self.get(key).map(String::as_str)
+    }
+}
+
+/// Tag pairs in element order. As in a map collected from them, the last
+/// value of a repeated key wins.
+impl TagSource for [(&str, &str)] {
+    fn tag(&self, key: &str) -> Option<&str> {
+        self.iter()
+            .rev()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, value)| *value)
+    }
+}
+
+pub struct FilterContext<'a, T: ?Sized = HashMap<String, String>> {
+    pub tags: &'a T,
+    pub metadata: Option<&'a MetadataFields<'a>>,
 }
 
 /// Evaluate a filter AST against a set of tags.
-pub fn evaluate_filter(ast: &FilterAst, tags: &HashMap<String, String>) -> bool {
+pub fn evaluate_filter<T: TagSource + ?Sized>(ast: &FilterAst, tags: &T) -> bool {
     evaluate_filter_with_context(
         ast,
         &FilterContext {
@@ -23,12 +46,15 @@ pub fn evaluate_filter(ast: &FilterAst, tags: &HashMap<String, String>) -> bool 
     )
 }
 
-pub fn evaluate_filter_with_context(ast: &FilterAst, ctx: &FilterContext<'_>) -> bool {
+pub fn evaluate_filter_with_context<T: TagSource + ?Sized>(
+    ast: &FilterAst,
+    ctx: &FilterContext<'_, T>,
+) -> bool {
     match ast {
         FilterAst::True => true,
 
         FilterAst::TagExists { key, negated } => {
-            let exists = ctx.tags.contains_key(key);
+            let exists = ctx.tags.tag(key).is_some();
             if *negated {
                 !exists
             } else {
@@ -36,12 +62,12 @@ pub fn evaluate_filter_with_context(ast: &FilterAst, ctx: &FilterContext<'_>) ->
             }
         }
 
-        FilterAst::TagMatch { key, values } => match ctx.tags.get(key) {
+        FilterAst::TagMatch { key, values } => match ctx.tags.tag(key) {
             None => false,
             Some(actual) => values.iter().any(|v| match_value(v, actual)),
         },
 
-        FilterAst::NumericCompare { key, op, value } => match ctx.tags.get(key) {
+        FilterAst::NumericCompare { key, op, value } => match ctx.tags.tag(key) {
             None => false,
             Some(actual) => match parse_numeric(actual) {
                 None => false,
@@ -59,6 +85,13 @@ pub fn evaluate_filter_with_context(ast: &FilterAst, ctx: &FilterContext<'_>) ->
         }
 
         FilterAst::MetadataMatch { field, values } => {
+            if field.kind() == MetadataFieldKind::String {
+                // `meta:user`, `meta:type`: compared in place, nothing allocated.
+                return match metadata_value_str(*field, ctx.metadata) {
+                    None => false,
+                    Some(actual) => values.iter().any(|v| match_value(v, actual)),
+                };
+            }
             match metadata_value_string(*field, ctx.metadata) {
                 None => false,
                 Some(actual) => values.iter().any(|v| match_value(v, &actual)),
@@ -186,7 +219,7 @@ mod tests {
             .collect()
     }
 
-    fn metadata() -> MetadataFields {
+    fn metadata() -> MetadataFields<'static> {
         MetadataFields {
             id: 42,
             element_type: ElementType::Node,
@@ -195,7 +228,7 @@ mod tests {
             changeset: Some(99),
             timestamp_millis: Some(1_704_067_200_000),
             uid: Some(7),
-            user: Some("Jane Doe".to_string()),
+            user: Some("Jane Doe"),
         }
     }
 
@@ -278,6 +311,41 @@ mod tests {
         ));
         assert!(evaluate_filter(&ast, &tags(&[("highway", "trunk_link")])));
         assert!(!evaluate_filter(&ast, &tags(&[("highway", "motorway")])));
+    }
+
+    #[test]
+    fn borrowed_tag_pairs_evaluate_like_the_map_built_from_them() {
+        let filters = [
+            "name",
+            "!name",
+            "highway=primary|secondary",
+            "highway=*_link",
+            "lanes>=2",
+            "highway & !(lanes<2) | amenity=cafe",
+            "!highway & !amenity",
+        ];
+        let elements: [&[(&str, &str)]; 5] = [
+            &[],
+            &[("highway", "primary"), ("lanes", "1")],
+            &[("name", "Foo"), ("amenity", "cafe")],
+            // A repeated key: the last value is the one a map keeps.
+            &[("highway", "primary"), ("highway", "path"), ("lanes", "3")],
+            &[
+                ("highway", "path"),
+                ("lanes", "1"),
+                ("highway", "trunk_link"),
+            ],
+        ];
+        for filter in filters {
+            let ast = parse_filter(filter).unwrap();
+            for pairs in elements {
+                assert_eq!(
+                    evaluate_filter(&ast, pairs),
+                    evaluate_filter(&ast, &tags(pairs)),
+                    "{filter} on {pairs:?}"
+                );
+            }
+        }
     }
 
     #[test]

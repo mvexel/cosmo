@@ -693,12 +693,21 @@ impl NodeCacheBuilder {
         })
     }
 
-    /// Append one node, coordinates packed as [`super::persisted::pack_entry_coords`] does.
-    #[inline]
+    /// Append one node.
+    #[cfg(test)]
     pub fn put_packed(&mut self, id: u64, packed: i64) -> Result<()> {
+        self.put_packed_batch(&[(id, packed)])
+    }
+
+    /// Append the nodes of one input block in order, coordinates packed as
+    /// [`super::persisted::pack_entry_coords`] does. Each layout applies its
+    /// own ordering rule to every node, exactly as it does one at a time.
+    pub fn put_packed_batch(&mut self, entries: &[(u64, i64)]) -> Result<()> {
         match self {
-            Self::Sparse(writer) => writer.put_packed(id, packed),
-            Self::Compressed(writer) => writer.put_packed(id, packed),
+            Self::Sparse(writer) => writer.put_packed_batch(entries),
+            Self::Compressed(writer) => entries
+                .iter()
+                .try_for_each(|&(id, packed)| writer.put_packed(id, packed)),
         }
     }
 
