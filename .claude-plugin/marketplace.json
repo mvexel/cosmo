@@ -1,0 +1,25 @@
+{
+  "name": "cosmo",
+  "owner": {
+    "name": "Martijn van Exel"
+  },
+  "metadata": {
+    "description": "Agent skills for Cosmo, the OSM PBF converter."
+  },
+  "plugins": [
+    {
+      "name": "cosmo-filters",
+      "source": "./skills",
+      "strict": false,
+      "skills": ["./cosmo-filters"],
+      "description": "Write, translate and explain Cosmo YAML filter configs for extracting OpenStreetMap data, including translation from Overpass QL.",
+      "author": {
+        "name": "Martijn van Exel"
+      },
+      "homepage": "https://github.com/mvexel/cosmo",
+      "repository": "https://github.com/mvexel/cosmo",
+      "license": "ISC",
+      "keywords": ["osm", "openstreetmap", "overpass", "geoparquet", "geojson"]
+    }
+  ]
+}
