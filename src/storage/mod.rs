@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 
 // 8 bytes per node: 4 bytes lon (i32), 4 bytes lat (i32)
@@ -83,6 +84,70 @@ enum NodeStoreReaderImpl {
     Dense(DenseNodeStoreReader),
     Memory(MemoryNodeStore),
     Persisted(persisted::PersistedNodeStore),
+    Subset(SubsetNodeStore),
+}
+
+/// Coordinates of an explicit, fixed set of nodes: 16 bytes and one bit per
+/// node, allocated once. Lookups return exactly what the cache of a full
+/// indexing pass returns for those nodes.
+///
+/// Create it from the sorted, distinct IDs that will be looked up, fill it
+/// with [`SubsetNodeStore::put_at`] (from any number of threads), then turn
+/// it into a reader with [`SubsetNodeStore::into_reader`].
+pub struct SubsetNodeStore {
+    ids: Vec<u64>,
+    /// Packed `(lon, lat)` of `ids[i]`, in the fixed precision of the other
+    /// stores; meaningful only where `present` is set.
+    coords: Vec<AtomicU64>,
+    present: Vec<AtomicU64>,
+}
+
+impl SubsetNodeStore {
+    /// `ids` must be sorted and distinct.
+    pub fn new(ids: Vec<u64>) -> Self {
+        debug_assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        let coords = std::iter::repeat_with(|| AtomicU64::new(0))
+            .take(ids.len())
+            .collect();
+        let present = std::iter::repeat_with(|| AtomicU64::new(0))
+            .take(ids.len().div_ceil(64))
+            .collect();
+        Self {
+            ids,
+            coords,
+            present,
+        }
+    }
+
+    /// The IDs this store has a slot for; slot `i` belongs to `ids()[i]`.
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+
+    /// Store the coordinates of the node in `slot`. Returns whether the slot
+    /// was empty before.
+    pub fn put_at(&self, slot: usize, lat: f64, lon: f64) -> bool {
+        self.coords[slot].store(pack_coords(lat, lon) as u64, Ordering::Relaxed);
+        let bit = 1u64 << (slot % 64);
+        self.present[slot / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0
+    }
+
+    pub fn into_reader(self) -> NodeStoreReader {
+        NodeStoreReader {
+            inner: NodeStoreReaderImpl::Subset(self),
+        }
+    }
+
+    fn get(&self, id: u64) -> Option<(f64, f64)> {
+        if let Ok(slot) = self.ids.binary_search(&id) {
+            if self.present[slot / 64].load(Ordering::Relaxed) & (1u64 << (slot % 64)) != 0 {
+                return Some(unpack_coords(
+                    self.coords[slot].load(Ordering::Relaxed) as i64
+                ));
+            }
+        }
+        None
+    }
 }
 
 struct SparseNodeStoreWriter {
@@ -367,6 +432,15 @@ impl NodeStoreReader {
         }
     }
 
+    /// Walk and hash the whole persisted cache file; see
+    /// [`persisted`]. `None` when this reader is not a persisted file.
+    pub fn verify_persisted_full(&self) -> Option<Result<[u8; 32]>> {
+        match &self.inner {
+            NodeStoreReaderImpl::Persisted(store) => Some(store.verify_full()),
+            _ => None,
+        }
+    }
+
     /// An error (`node_cache_unusable`) if any lookup so far found the
     /// persisted cache file corrupt. Other stores have nothing to report.
     pub fn check_integrity(&self) -> Result<()> {
@@ -382,6 +456,7 @@ impl NodeStoreReader {
             NodeStoreReaderImpl::Dense(store) => store.get(id),
             NodeStoreReaderImpl::Memory(store) => store.get(id),
             NodeStoreReaderImpl::Persisted(store) => store.get(id),
+            NodeStoreReaderImpl::Subset(store) => store.get(id),
         }
     }
 }
@@ -859,6 +934,44 @@ mod tests {
         let (decoded_lon, decoded_lat) = decode_coords(&data);
         assert_eq!(decoded_lon, 0.0);
         assert_eq!(decoded_lat, 0.0);
+    }
+
+    // ============================================
+    // Subset node store tests
+    // ============================================
+
+    /// The subset store must return bit-identical coordinates to every other
+    /// store, and `None` for absent nodes like them.
+    #[test]
+    fn subset_store_matches_other_stores() {
+        let nodes = [
+            (7u64, 51.5073509, -0.1277583),
+            (3, -33.8688197, 151.2092955),
+            (900, 89.9999999, -179.9999999),
+        ];
+        let mut memory = NodeStoreWriter::new_memory();
+        let mut dense = NodeStoreWriter::new_dense_temp_in(std::env::temp_dir(), 1000).unwrap();
+        for &(id, lat, lon) in &nodes {
+            memory.put(id, lat, lon).unwrap();
+            dense.put(id, lat, lon).unwrap();
+        }
+        let memory = memory.finalize().unwrap();
+        let dense = dense.finalize().unwrap();
+
+        // Slot 1 (node 5) is never filled: a needed node missing from the input.
+        let subset = SubsetNodeStore::new(vec![3, 5, 7, 900]);
+        for &(id, lat, lon) in &nodes {
+            let slot = subset.ids().binary_search(&id).unwrap();
+            assert!(subset.put_at(slot, lat, lon));
+            assert!(!subset.put_at(slot, lat, lon));
+        }
+        let subset = subset.into_reader();
+
+        for id in [0u64, 3, 5, 7, 900, 999, 1000, 5000, u64::MAX] {
+            assert_eq!(subset.get(id), memory.get(id), "id {id}");
+            assert_eq!(subset.get(id), dense.get(id), "id {id}");
+        }
+        assert_eq!(subset.get(5), None);
     }
 
     // ============================================

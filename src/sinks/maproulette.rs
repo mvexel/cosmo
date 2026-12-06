@@ -1,10 +1,13 @@
-use super::{ColumnValue, DataSink, FeatureRow};
+use super::{
+    expect_bytes, merge_properties, BatchEncoder, DataSink, EncodedBatch, EncodedPayload,
+    FeatureRow, BYTE_SINK_BUFFER, STDOUT_SINK_BUFFER,
+};
 use anyhow::Result;
 use geojson::{Feature, FeatureCollection, GeoJson};
-use serde_json::Value;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 /// RFC 7464 record separator (0x1E).
 const RS: u8 = 0x1E;
@@ -16,58 +19,70 @@ const RS: u8 = 0x1E;
 /// See <https://learn.maproulette.org/en-US/documentation/line-by-line-geojson/>.
 pub struct MapRouletteSink {
     writer: BufWriter<Box<dyn Write + Send>>,
+    record: Vec<u8>,
 }
 
 impl MapRouletteSink {
     pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
         let file = File::create(path)?;
         Ok(Self {
-            writer: BufWriter::new(Box::new(file)),
+            writer: BufWriter::with_capacity(BYTE_SINK_BUFFER, Box::new(file)),
+            record: Vec::new(),
         })
     }
 
     pub fn stdout() -> Result<Self> {
         Ok(Self {
-            writer: BufWriter::new(Box::new(std::io::stdout())),
+            writer: BufWriter::with_capacity(STDOUT_SINK_BUFFER, Box::new(std::io::stdout())),
+            record: Vec::new(),
+        })
+    }
+}
+
+/// One RFC 7464 record: `RS`, a single-feature `FeatureCollection`, `\n`.
+fn write_record(out: &mut Vec<u8>, row: FeatureRow) -> Result<()> {
+    let geometry = geojson::Geometry::from(&row.geometry);
+    let feature = Feature {
+        bbox: None,
+        geometry: Some(geometry),
+        id: None,
+        properties: Some(merge_properties(row.extras, row.columns)),
+        foreign_members: None,
+    };
+
+    let fc = FeatureCollection {
+        bbox: None,
+        features: vec![feature],
+        foreign_members: None,
+    };
+
+    out.push(RS);
+    serde_json::to_writer(&mut *out, &GeoJson::FeatureCollection(fc))?;
+    out.push(b'\n');
+    Ok(())
+}
+
+struct MapRouletteEncoder;
+
+impl BatchEncoder for MapRouletteEncoder {
+    fn encode(&self, rows: Vec<FeatureRow>) -> Result<EncodedBatch> {
+        let count = rows.len();
+        let mut out = Vec::new();
+        for row in rows {
+            write_record(&mut out, row)?;
+        }
+        Ok(EncodedBatch {
+            rows: count,
+            payload: EncodedPayload::Bytes(out),
         })
     }
 }
 
 impl DataSink for MapRouletteSink {
     fn add_feature(&mut self, row: FeatureRow) -> Result<()> {
-        let mut properties = row.extras;
-        for (name, value) in row.columns {
-            if properties.contains_key(&name) {
-                continue;
-            }
-            let json_value = match value {
-                ColumnValue::String(val) => Value::String(val),
-                ColumnValue::Integer(val) => Value::from(val),
-                ColumnValue::Float(val) => Value::from(val),
-                ColumnValue::Json(val) => val,
-            };
-            properties.insert(name, json_value);
-        }
-
-        let geometry = geojson::Geometry::from(&row.geometry);
-        let feature = Feature {
-            bbox: None,
-            geometry: Some(geometry),
-            id: None,
-            properties: Some(properties),
-            foreign_members: None,
-        };
-
-        let fc = FeatureCollection {
-            bbox: None,
-            features: vec![feature],
-            foreign_members: None,
-        };
-
-        self.writer.write_all(&[RS])?;
-        let geojson = GeoJson::FeatureCollection(fc);
-        serde_json::to_writer(&mut self.writer, &geojson)?;
-        writeln!(self.writer)?;
+        self.record.clear();
+        write_record(&mut self.record, row)?;
+        self.writer.write_all(&self.record)?;
         Ok(())
     }
 
@@ -75,11 +90,21 @@ impl DataSink for MapRouletteSink {
         self.writer.flush()?;
         Ok(())
     }
+
+    fn batch_encoder(&self) -> Option<Arc<dyn BatchEncoder>> {
+        Some(Arc::new(MapRouletteEncoder))
+    }
+
+    fn write_encoded(&mut self, batch: EncodedBatch) -> Result<()> {
+        self.writer.write_all(&expect_bytes(batch)?)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sinks::ColumnValue;
     use geo_types::{Geometry, Point};
     use serde_json::Map;
     use std::collections::HashMap;

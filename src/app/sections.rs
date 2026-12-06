@@ -14,7 +14,9 @@
 
 use anyhow::{anyhow, Context, Result};
 use osmpbf::{Blob, BlobDecode, BlobReader, BlobType, ByteOffset, HeaderBlock};
+#[cfg(test)]
 use rayon::iter::Either;
+#[cfg(test)]
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -366,6 +368,7 @@ impl SectionIndex {
     /// Blobs of the given data blocks, in file order. Any sub-range of a
     /// section works, so a caller can split a section into chunks and read
     /// them from several threads, each with its own iterator.
+    #[cfg(test)]
     pub(crate) fn blobs(&self, blocks: Range<usize>) -> Result<SectionBlobs> {
         self.check(&blocks)?;
         let mut reader = BlobReader::seekable_from_path(&self.path)
@@ -382,6 +385,7 @@ impl SectionIndex {
     /// so no thread waits for a shared reader. Blobs arrive in no particular
     /// order. `ranges` must not overlap (see [`SectionIndex::blocks_with`]),
     /// or the shared blocks are yielded more than once.
+    #[cfg(test)]
     pub(crate) fn par_blobs<'a>(
         &'a self,
         ranges: &[Range<usize>],
@@ -445,6 +449,7 @@ pub(crate) fn par_chunks(ranges: &[Range<usize>]) -> Vec<Range<usize>> {
 
 /// Iterator over the blobs of a block range; `Send`, so usable with
 /// `par_bridge()`.
+#[cfg(test)]
 pub(crate) type SectionBlobs = std::iter::Take<BlobReader<BufReader<File>>>;
 
 /// Whether the file's header declares `Sort.Type_then_ID`. `false` when the

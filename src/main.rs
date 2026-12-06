@@ -8,6 +8,7 @@ mod mapping;
 mod metadata;
 mod multipolygon;
 mod pipeline;
+mod resources;
 mod sinks;
 mod storage;
 mod utils;
@@ -106,6 +107,10 @@ fn run(cli: Cli) -> Result<()> {
             .init();
     }
 
+    // Peak memory is reported by the commands that end with `completed`.
+    if !matches!(cli.command, Commands::Validate(_)) {
+        resources::start();
+    }
     match cli.command {
         Commands::Validate(args) => run_validate(args),
         Commands::Convert(args) => run_convert(args, cli.verbose),
@@ -134,7 +139,7 @@ fn run_index_nodes(args: IndexNodesArgs) -> Result<()> {
     }
     let start = std::time::Instant::now();
     let info = if args.verify.is_some() {
-        verify_node_cache(path, &args.input)?
+        verify_node_cache(path, &args.input, args.full)?
     } else {
         index_nodes(&args.input, path, args.input_sha256, args.build_layout()?)?
     };
@@ -143,7 +148,8 @@ fn run_index_nodes(args: IndexNodesArgs) -> Result<()> {
     if events::enabled() {
         // `completed` is the terminal record: nothing is emitted after it.
         events::emit(serde_json::json!({
-            "event": "completed", "elapsed_seconds": elapsed.as_secs_f64(), "node_cache": report
+            "event": "completed", "elapsed_seconds": elapsed.as_secs_f64(), "node_cache": report,
+            "resources": resources::finish()
         }));
     } else {
         println!("{report:#}");
@@ -304,6 +310,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             .unwrap_or(runtime_defaults.node_cache_max_nodes),
         all_tags: args.all_tags,
         bbox: args.bbox,
+        missing_nodes: Arc::default(),
     });
 
     // Log bbox filter if active
@@ -333,6 +340,12 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
         )));
     }
     let geoparquet_version = args.geoparquet_version.unwrap_or_default();
+    if args.parquet_compression.is_some() && format != OutputFormat::GeoParquet {
+        return Err(failure::input(anyhow::anyhow!(
+            "CLI: --parquet-compression requires GeoParquet output"
+        )));
+    }
+    let parquet_compression = args.parquet_compression.unwrap_or_default();
 
     // A supplied node cache file is verified before any output is created
     // and before anything reads the input.
@@ -373,6 +386,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             &compiled,
             runtime.all_tags,
             geoparquet_version,
+            parquet_compression,
         )?;
         let mut map = HashMap::new();
         map.insert(table_name.clone(), Arc::new(Mutex::new(sink)));
@@ -385,6 +399,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             &compiled,
             runtime.all_tags,
             geoparquet_version,
+            parquet_compression,
         )?
     };
 
@@ -394,6 +409,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     ************************
     */
     let needs_nodes = needs_node_store_compiled(&compiled);
+    let missing_nodes = Arc::clone(&runtime.missing_nodes);
     let start = std::time::Instant::now();
     let match_counts = process_pbf(
         &args,
@@ -435,12 +451,20 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     // `completed` is the terminal record: nothing is emitted after it.
     if report_completion {
         let artifacts = events::artifacts(&outputs, &match_counts)?;
-        let completion = serde_json::json!({
+        let missing_nodes = missing_nodes.snapshot();
+        let mut completion = serde_json::json!({
             "event": "completed", "schema_version": 1,
             "cosmo_version": env!("CARGO_PKG_VERSION"),
             "format": format.metadata().canonical_name,
-            "elapsed_seconds": elapsed.as_secs_f64(), "artifacts": artifacts
+            "elapsed_seconds": elapsed.as_secs_f64(), "artifacts": artifacts,
+            "missing_node_refs": missing_nodes.missing_node_refs,
+            "ways_with_missing_nodes": missing_nodes.ways_with_missing_nodes,
+            "resources": resources::finish()
         });
+        // Format-level detail, present only for GeoParquet output.
+        if format == OutputFormat::GeoParquet {
+            completion["parquet_compression"] = parquet_compression.to_string().into();
+        }
         if let Some(manifest) = manifest {
             manifest.finish(&completion)?;
         }

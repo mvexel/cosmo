@@ -8,7 +8,9 @@ mod prefilter_tests;
 mod reporting;
 mod runner;
 mod sections;
+mod selective;
 mod sink_setup;
+mod sink_writer;
 
 pub use crate::sinks::OutputFormat;
 pub use cli::{Cli, Commands, ConvertArgs, IndexNodesArgs, ValidateArgs};

@@ -3,7 +3,7 @@
 //! live in `crate::storage::persisted`.
 
 use anyhow::{anyhow, Context, Result};
-use osmpbf::{Blob, BlobDecode, BlobReader};
+use osmpbf::BlobDecode;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -21,13 +21,11 @@ use crate::storage::NodeStoreReader;
 use crate::utils::{CounterKind, ProgressCounter};
 
 use super::cli::ConvertArgs;
-use super::nodeblock::{NodeBlob, NodeBlobs};
+use super::nodeblock::{DecodedBlob, NodeBlob, NodeBlobs};
 use super::passes::{needs_way_store, pass0_scan_relations, pass2_process, ExtractionInput};
 use super::reporting::log_sorted_header;
 use super::sections::SectionIndex;
 use super::sink_setup::SinkMap;
-
-type BlobIter = Box<dyn Iterator<Item = osmpbf::Result<Blob>> + Send>;
 
 fn require_input(input: &Path) -> Result<()> {
     if !input.exists() {
@@ -40,14 +38,24 @@ fn require_input(input: &Path) -> Result<()> {
 }
 
 /// `index-nodes --verify`: the check `convert --node-cache-file` runs before
-/// a job, and nothing else. Opens both files read-only and writes nothing.
-pub fn verify_node_cache(cache: &Path, input: &Path) -> Result<NodeCacheInfo> {
+/// a job and, with `full`, a walk over the whole payload plus the SHA-256 of
+/// the file. Opens both files read-only and writes nothing.
+pub fn verify_node_cache(cache: &Path, input: &Path, full: bool) -> Result<NodeCacheInfo> {
     require_input(input)?;
     let store = NodeStoreReader::open_persisted(cache, input)?;
-    store
+    let mut info = store
         .persisted_info()
         .cloned()
-        .context("Node cache: opened store is not a persisted cache")
+        .context("Node cache: opened store is not a persisted cache")?;
+    if full {
+        let digest = store
+            .verify_persisted_full()
+            .context("Node cache: opened store is not a persisted cache")?
+            .with_context(|| format!("Node cache file {} cannot be used", cache.display()))
+            .map_err(crate::failure::node_cache_unusable)?;
+        info.file_sha256 = Some(digest);
+    }
+    Ok(info)
 }
 
 /// Build a node cache file for `input` in `layout` and publish it at `output`.
@@ -195,6 +203,7 @@ pub fn node_cache_report(path: &Path, info: &NodeCacheInfo) -> serde_json::Value
         "layout": info.layout(),
         "codec": info.codec(),
         "block_size": info.block_size(),
+        "file_sha256": info.file_sha256.as_ref().map(|digest| hex(digest)),
         "node_count": info.node_count,
         "max_node_id": info.max_node_id,
         "input_bytes": info.input.len,
@@ -295,20 +304,17 @@ fn collect_relation_ways(
     sections: Option<&SectionIndex>,
     way_ids: &HashSet<i64>,
 ) -> Result<(WayStore, u64)> {
-    let (blobs, total): (BlobIter, Option<u64>) = match sections {
+    let (blobs, total) = match sections {
         Some(index) => {
             let ways = index.ways();
             let total = ways.len() as u64;
             (
-                Box::new(
-                    index
-                        .blobs(ways)
-                        .context("Relation ways: failed to open the way section")?,
-                ),
+                NodeBlobs::from_section(index, ways)
+                    .context("Relation ways: failed to open the way section")?,
                 Some(total),
             )
         }
-        None => (Box::new(BlobReader::from_path(path)?), None),
+        None => (NodeBlobs::from_path(path)?, None),
     };
     let progress = ProgressCounter::new(
         "Pass 0: relation member ways, blocks",
@@ -321,7 +327,7 @@ fn collect_relation_ways(
     let found = blobs
         .par_bridge()
         .try_fold(Vec::new, |mut found, blob| -> Result<_> {
-            if let BlobDecode::OsmData(block) = blob?.decode()? {
+            if let DecodedBlob::Block(block) = blob?.decode(None)? {
                 blocks_read.fetch_add(1, Ordering::Relaxed);
                 progress.inc(1);
                 for group in block.groups() {
@@ -369,7 +375,21 @@ mod tests {
 
             let cache = dir.path().join(format!("{case}.nodecache"));
             let info = index_nodes(path, &cache, false, NodeCacheLayout::Sparse).unwrap();
-            assert_eq!(verify_node_cache(&cache, path).unwrap(), info, "{label}");
+            // A full verification reproduces the build's report, digest included.
+            assert!(info.file_sha256.is_some(), "{label}");
+            assert_eq!(
+                verify_node_cache(&cache, path, true).unwrap(),
+                info,
+                "{label}"
+            );
+            assert_eq!(
+                verify_node_cache(&cache, path, false).unwrap(),
+                NodeCacheInfo {
+                    file_sha256: None,
+                    ..info.clone()
+                },
+                "{label}"
+            );
             assert_eq!(info.node_count, 200, "{label}");
             let persisted = NodeStoreReader::open_persisted(&cache, path).unwrap();
 

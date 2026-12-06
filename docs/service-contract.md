@@ -51,6 +51,14 @@ never emitted (and no phase at all when the file is rejected). `scanning_relatio
 the selected relations (which otherwise happens during `indexing_nodes`).
 `index-nodes` emits only `indexing_nodes`.
 
+Under the needed-nodes strategy (see below) the phases and their order are
+unchanged. `indexing_nodes` then covers the scan of the way section that finds
+the needed nodes, followed by one read of the node section that keeps their
+coordinates in memory and already writes node features; `extracting_features`
+processes only the blocks holding a selected way or relation. If the scan
+exceeds the memory budget, `indexing_nodes` simply continues with the ordinary
+node indexing: the phase is not emitted a second time.
+
 ### `progress`
 
 ```json
@@ -71,9 +79,9 @@ the selected relations (which otherwise happens during `indexing_nodes`).
 |---|---|---|---|---|
 | `prescanned_nodes` | `nodes` | `prescanning_nodes` | nodes read by the auto-mode pre-scan; absent when the input was sampled instead | always `null` |
 | `selected_relations` | `relations` | `scanning_relations` | relations matched by a relation-enabled table (not all relations read) | always `null` |
-| `indexed_nodes` | `nodes` | `indexing_nodes` | node coordinates written to the node cache | node count from the pre-scan when it read every node, else `null` (explicit cache mode, a sampled input, or `index-nodes`) |
+| `indexed_nodes` | `nodes` | `indexing_nodes` | node coordinates written to the node cache | node count from the pre-scan when it read every node, else `null` (explicit cache mode, a sampled input, or `index-nodes`). Under the needed-nodes strategy the store is in memory, only needed coordinates are written, and `total` is `null` |
 | `scanned_way_blocks` | `blocks` | `scanning_relations` | only with `--node-cache-file`, and only when a relation was selected: data blocks read to collect the member ways of selected relations | number of blocks in the way section when the input is sorted by type (`Sort.Type_then_ID`), else `null` |
-| `processed_blocks` | `blocks` | `extracting_features` | decoded PBF data blocks handed to extraction | data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; else `null` |
+| `processed_blocks` | `blocks` | `extracting_features` | decoded PBF data blocks handed to extraction | data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; under the needed-nodes strategy, the number of blocks holding a selected way or relation (established by its scan), which is all it hands to extraction; else `null` |
 
 On a type-sorted input, extraction reads only the sections its tables can emit
 features from, so damage in a section a job skips is not detected by that job.
@@ -84,6 +92,46 @@ Each counter emits a record at `count: 0`, at counter-specific intervals, and a
 final record when its phase ends. Parallel updates may arrive out of count
 order; take the maximum. `count / total` is a fraction of that phase's work, not
 of the whole run, and not an ETA: blocks differ widely in cost.
+
+### Needed-nodes strategy
+
+Where node coordinates come from, in order of preference:
+
+1. `--node-cache-file`: a supplied persisted node cache always wins; the
+   strategy is not attempted.
+2. The needed-nodes strategy, when it applies and fits its memory budget.
+3. A node cache built by `indexing_nodes`.
+
+The strategy applies only to inputs whose header declares `Sort.Type_then_ID`
+and whose layout Cosmo verified, when a table extracts ways or relations, and
+not when `--node-cache <PATH>` or `--node-cache-file` is given. Output is the
+same set of features as with a node cache. It writes no scratch file.
+
+It runs after the pre-scan (which on such inputs is normally a short sample)
+and after `scanning_relations`, whose result it uses, so the counters of those
+phases keep their meaning. A run that abandons the strategy repeats neither.
+
+`--selective-memory-mb <MiB>` (`COSMO_SELECTIVE_MEMORY_MB`, default 256) is the
+budget for the memory the strategy itself holds. It is a fixed number, never
+derived from host RAM, and it is anonymous memory: it counts in full against a
+container memory limit. Counted against it:
+
+- 17 bytes per distinct node referenced by a selected way or by a member way of
+  a selected relation (ID, coordinates, presence bit), and
+- 8 bytes per node ref plus 64 bytes per member way of selected relations.
+
+Not counted: block decode buffers and feature batches in flight (as in every
+run, proportional to `--jobs`), and the set of member way IDs from the relation
+scan (the normal path holds the same set). During the scan the ID list still
+contains duplicates; it stays within the counted node bytes plus 2 MiB.
+
+The decision is made from these measured counts only. As soon as they exceed
+the budget the scan stops, nothing has been written to any output, and the run
+continues with the node cache as if the strategy did not exist; an `INFO`
+diagnostic says so. The hidden option `--selective <auto|on|off>`
+(`COSMO_SELECTIVE`) forces the strategy off, or on with no budget (and
+regardless of `--node-cache`), for benchmarking and comparison. A supplied
+`--node-cache-file` wins even over `on`.
 
 ### `diagnostic`
 
@@ -111,13 +159,96 @@ Terminal record of a successful `convert`; nothing is emitted after it.
   tables. Each has `table`, `path`, `features`, and `bytes` (size on disk after
   the writer closed). Paths retain the supplied path's relative/absolute
   convention. Streamed artifacts have null `path` and `bytes`.
+- `missing_node_refs`, `ways_with_missing_nodes`: integers, always present, both
+  `0` for a run in which every way node was found. See
+  [Missing way nodes](#missing-way-nodes).
+- `resources`: an object, always present, with the peak memory of the cosmo
+  process. See [Peak memory](#peak-memory).
+
+- `parquet_compression`: present only when `format` is `geoparquet`. The page
+  compression of every table, in canonical spelling: `none` (the default),
+  `snappy`, or `zstd:<level>` (`--parquet-compression zstd` reports `zstd:3`).
+  Set with `convert --parquet-compression none|snappy|zstd[:LEVEL]` or
+  `COSMO_PARQUET_COMPRESSION`; levels are 1-22.
+
+```json
+{"event":"completed","schema_version":1,"cosmo_version":"0.3.0","format":"geoparquet","elapsed_seconds":12.8,"artifacts":[{"table":"roads","path":"out/roads.parquet","features":39850,"bytes":4521984}],"missing_node_refs":0,"ways_with_missing_nodes":0,"parquet_compression":"none","resources":{"peak_rss_bytes":63438848,"peak_rss_anon_bytes":41943040,"peak_rss_file_bytes":20971520,"peak_rss_shmem_bytes":0}}
+```
 
 A successful `index-nodes` also ends with `completed`, carrying
-`elapsed_seconds` and a `node_cache` object instead of `format`/`artifacts`;
-see [Persisted node cache](#persisted-node-cache).
+`elapsed_seconds`, `resources` and a `node_cache` object instead of
+`format`/`artifacts`; see [Persisted node cache](#persisted-node-cache).
+
+#### Peak memory
+
+`resources` reports how much memory the process used, so that a caller can
+size memory limits from real jobs. All values are bytes of resident memory of
+the cosmo process itself.
+
+| Field | Meaning |
+|-------|---------|
+| `peak_rss_bytes` | The highest resident set size the process reached: the kernel's own high-water mark (`VmHWM` in `/proc/self/status`), read once at the end. Not sampled, so no spike is missed. |
+| `peak_rss_anon_bytes` | Highest sampled anonymous resident memory (`RssAnon`): heap and stacks, the part that cannot be reclaimed without swap. |
+| `peak_rss_file_bytes` | Highest sampled file-backed resident memory (`RssFile`): the executable and any mapped files, including the pages of a memory-mapped node cache (`dense` mode, or a `--node-cache-file`) that were resident at the time. The kernel can reclaim these under memory pressure. |
+| `peak_rss_shmem_bytes` | Highest sampled shared-memory resident memory (`RssShmem`); normally `0`. |
+
+- The three `anon`/`file`/`shmem` values are **sampled** once a second and once
+  more at the end, each keeping its own maximum. A spike shorter than a second
+  can be missed, and a run shorter than a second is described by very few
+  samples. The three maxima need not occur at the same moment, so their sum can
+  exceed `peak_rss_bytes`.
+- Every field is an integer or `null`. All four are `null` on platforms other
+  than Linux. On Linux a field is `null` if it could not be read (for example a
+  kernel that does not report the `Rss*` breakdown); reading memory never fails
+  a run.
+- The same object is in the manifest, which is the `completed` record.
+- Memory of other processes is not included, and neither is page cache that is
+  not mapped into the process (ordinary reads of the input, written outputs).
+
+**Feature order.** The order of features within an output is not stable across
+runs when more than one thread is used: blocks are written as workers finish
+them, so two runs of the same input, configuration and `--jobs` produce the
+same set of features in different orders (and GeoParquet files whose size
+differs by a few bytes). `--jobs 1` writes features in input file order and is
+reproducible byte for byte.
 
 There are **no checksums** of outputs in `completed` or the manifest. The service computes
 digests of the artifacts it publishes.
+
+#### Missing way nodes
+
+An input can contain ways that reference nodes it does not contain (an extract
+cut without complete ways, typically). Cosmo does not fail on them: a way is
+written from the nodes that were found, in order, or dropped when fewer than
+two remain or the remaining nodes no longer form a geometry its table accepts.
+Which ways are written and with what geometry is not changed by the reporting
+described here.
+
+- `ways_with_missing_nodes`: the number of ways selected by at least one table's
+  filter that had one or more node references Cosmo could not resolve. A way
+  counts once, however many tables selected it, and whether it was then written
+  shortened, dropped, or excluded by `--bbox`.
+- `missing_node_refs`: the unresolved node references of those ways, summed. A
+  missing node that a way visits twice counts twice, and one that two ways
+  share counts for each.
+
+Ways no table selected are never looked up and are not counted. Relations are
+not part of these totals: a relation with a missing member node or way is
+skipped whole, and the number of skipped relations is reported per reason as
+`WARN` diagnostics.
+
+When the totals are non-zero, exactly one `WARN` diagnostic summarizing them is
+emitted at the end of `extracting_features`; its message contains the two
+totals and no path. (The first few affected ways are also reported one by one,
+with their IDs, as before.) Prefer the fields to parsing the message.
+
+The totals do not depend on the node cache: sparse, dense, memory, and a
+persisted cache (`--node-cache-file`) all report a node that is not in the
+input as missing, so the same input and filters give the same two numbers in
+every mode. A nodes-only run looks up no way nodes and reports `0` for both.
+
+These fields were added within schema version 1; consumers ignore unknown
+fields, so a consumer that predates them is unaffected.
 
 ### `failed`
 
@@ -157,7 +288,7 @@ bug, but `input` and `environment` are deliberate.
 `conversion_failed` covers several things that `class` distinguishes:
 
 - Usage errors that are only detectable after parsing are `input`: output format
-  not detectable from the extension, `--geoparquet-version` with a non-GeoParquet
+  not detectable from the extension, `--geoparquet-version` or `--parquet-compression` with a non-GeoParquet
   format, a format that cannot be written to stdout, multi-table output to
   stdout, an output path that is not valid UTF-8, a manifest that is `-`, already
   exists, or aliases a path this run writes. All are rejected before any output
@@ -346,11 +477,14 @@ second, unnamed temporary file holds its block index in the same directory
 `indexed_nodes` progress with a `null` total, and ends with:
 
 ```json
-{"event":"completed","elapsed_seconds":41.2,"node_cache":{"path":"region.nodecache","bytes":49908096,"format_version":1,"layout":"sparse","codec":null,"block_size":null,"node_count":3119000,"max_node_id":12345678901,"input_bytes":123456789,"input_sample_digest":"<64 hex>","input_sha256":null},"schema_version":1,"cosmo_version":"0.3.0"}
+{"event":"completed","elapsed_seconds":41.2,"node_cache":{"path":"region.nodecache","bytes":49908096,"format_version":1,"layout":"sparse","codec":null,"block_size":null,"file_sha256":"<64 hex>","node_count":3119000,"max_node_id":12345678901,"input_bytes":123456789,"input_sample_digest":"<64 hex>","input_sha256":null},"resources":{"peak_rss_bytes":212860928,"peak_rss_anon_bytes":158334976,"peak_rss_file_bytes":52428800,"peak_rss_shmem_bytes":0},"schema_version":1,"cosmo_version":"0.3.0"}
 ```
 
 `layout` is `sparse` or `compressed`; `codec` (`for` or `delta`) and
 `block_size` describe a compressed file and are `null` for a sparse one.
+`file_sha256` is the SHA-256 of the published cache file, as `sha256sum`
+prints it: store it at ingest and compare it later with any tool. (The build
+reads the finished file back once to compute it, before the rename.)
 `input_bytes` and `input_sample_digest` are the identity recorded in the file
 (below); `input_sha256` is `null` unless `--input-sha256` was given. Without
 `--json-events` the `node_cache` object is printed to stdout. Failures use code
@@ -371,9 +505,44 @@ with the layout options (the layout is read from the file).
 On success it emits no phases or progress and ends with the same `completed`
 record as a build: `node_cache` describes the file as its header records it
 (`path` is the `--verify` path; `input_sha256` is the digest stored at build
-time, or `null`; it is reported, not recomputed). On failure it ends with
+time, or `null`; it is reported, not recomputed; `file_sha256` is `null`,
+because the file is not read). On failure it ends with
 `failed`, code `node_cache_unusable`, class `environment`, and the same message
 a job would get. A missing input file is `indexing_failed`/`environment`.
+
+### Full verification: `index-nodes --verify FILE --full`
+
+```sh
+cosmo --json-events index-nodes --input region.osm.pbf --verify region.nodecache --full
+```
+
+For ingest and after copying a cache file between hosts, not per job: it reads
+the whole file (through a read-only mapping, on `--jobs` threads), so its cost
+is proportional to the file size. Nothing is created or written. It
+
+1. runs the check above;
+2. walks the payload. Sparse: node IDs strictly increase from entry to entry.
+   Compressed: every block decodes to exactly the node count and byte length
+   the block index and header give it; node IDs strictly increase within and
+   across blocks, starting at the header's minimum and ending at its maximum;
+   every block index entry, top-level index entry and the index sentinel agree
+   with the blocks they point at; the bytes the writer leaves zero after the
+   data are zero; and the stored nodes are found again by the lookup code
+   jobs use;
+3. computes the SHA-256 of the whole cache file.
+
+On success the `completed` record is the one the build emitted, including
+`file_sha256` (now computed from the file as it is, not read from anywhere:
+the file does not contain its own digest). On failure it ends with `failed`,
+code `node_cache_unusable`, class `environment`; the message is
+`... failed full verification: ` followed by what is wrong and where, e.g.
+`block 19: its offsets in the block index are out of order or beyond the data`
+or `entry 1001: its node ID is not above the previous entry's`. Blocks and
+entries are numbered from 0; no node IDs or coordinates are printed. No digest
+is reported for a file that fails. `--full` is only valid with `--verify`.
+
+A sparse file built from an input in which a node ID repeats builds and works
+(as before) but fails `--full`: its entries are not strictly increasing.
 
 ### Using: `convert --node-cache-file PATH`
 
@@ -385,8 +554,8 @@ a job would get. A missing input file is `indexing_failed`/`environment`.
   `prescanning_nodes` and `indexing_nodes` phases do not run.
   `--node-cache-mode`, `--node-cache`, and `--node-cache-max-nodes` are ignored.
 - Output is the same as with `--node-cache-mode sparse`, whatever the layout
-  of the file (lookups return the same coordinates; a node missing from the
-  input is missing, where the dense mode would report it at 0,0).
+  of the file (lookups return the same coordinates, and a node missing from
+  the input is missing, as in every other mode).
 - When a table enables relation geometry, the member ways of the selected
   relations are still read from the input and held in memory, as before. On an
   input sorted by type only the way section is read for this.
@@ -416,6 +585,25 @@ Neither modification times nor paths are part of the identity; a copy or rename
 of the same input matches. The failure `message` states the expected and found
 length and sample digest. It is for operator logs only.
 
+**What each level of checking catches.**
+
+| Check | Cost | Catches | Does not catch |
+|---|---|---|---|
+| Open (`convert --node-cache-file`, `--verify`) | O(1), a few MiB of reads | truncation or extra bytes, a damaged or foreign header, an unsupported version/layout/codec, a cache built from another input, damage to the first or last entry or to the ends of the block index | anything else inside the payload |
+| `--verify --full` | reads the whole file | additionally, structural damage anywhere: entries or blocks out of order, a block whose length, field widths or ID encoding contradict the index, damaged index or top-level entries | damage that leaves the structure valid: a flipped bit inside a coordinate, or inside a node ID that still sorts between its neighbours |
+| `file_sha256` from `--full` (or `sha256sum`) compared with the value the build reported | same read | any change to the file at all | nothing, provided the stored digest is trustworthy |
+
+So the complete check after a copy is `--verify --full` plus comparing its
+`file_sha256` with the stored one; `--full` alone cannot see a coordinate that
+changed. Jobs run only the first row.
+
+**Late failure.** A corrupt block found by a lookup during a job (compressed
+layout only, next paragraph) ends the run with `failed`, code
+`node_cache_unusable`, class `environment`, after the `extracting_features`
+phase: there is no `finalizing_outputs` phase, no `completed` record and no
+manifest, and output files written so far may exist and are not valid results
+(remove the attempt directory, as for any failed attempt).
+
 **What this does not prove.** The sample digest is not a content hash: an input
 of identical length that differs only outside the sampled windows is accepted.
 Snapshots from different days differ in length and throughout, so they are
@@ -428,8 +616,9 @@ lookup answer "node missing", is logged once, and fails the run after
 extraction with `node_cache_unusable`, class `environment`: outputs written so
 far are incomplete, are not finalized, and no manifest is written. This is the
 one case in which `node_cache_unusable` arrives after phases have run and
-output files exist. The service should verify full digests of both files where it
-stores them, and must never modify or truncate a cache file that running jobs
+output files exist. The service should run `--verify --full` and compare
+`file_sha256` wherever it stores or receives a cache file, verify the input's
+full digest likewise, and must never modify or truncate a cache file that running jobs
 may have mapped (replace by rename instead): truncating a mapped file kills its
 readers with a bus error.
 

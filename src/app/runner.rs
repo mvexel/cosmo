@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::config::{CompiledConfig, NodeCacheMode, RuntimeConfig};
+use crate::config::{CompiledConfig, NodeCacheMode, RuntimeConfig, UserMetadataReferences};
 use crate::metadata::MetadataAvailability;
 use crate::storage::{NodeStoreReader, NodeStoreWriter};
 
@@ -17,6 +17,7 @@ use super::passes::{
 };
 use super::reporting::{user_metadata_warning, SortOrderNotice};
 use super::sections::{header_declares_sorted, SectionIndex};
+use super::selective::{self, Attempt};
 use super::sink_setup::SinkMap;
 
 pub fn process_pbf(
@@ -37,6 +38,11 @@ pub fn process_pbf(
     };
 
     tracing::info!("Node cache required: {}", needs_nodes);
+    // Where node coordinates come from, in order of preference:
+    // 1. a persisted node cache the caller supplied (`--node-cache-file`);
+    // 2. the needed-nodes strategy (`selective::attempt`): no node cache at
+    //    all when the input is sorted and the filters need few enough nodes;
+    // 3. a node cache built by pass 1.
     let result = if let (true, Some(node_store)) = (needs_nodes, persisted_nodes) {
         // Valid persisted cache supplied: no pre-scan, no node indexing.
         extract_with_node_cache(
@@ -77,6 +83,66 @@ pub fn process_pbf(
         )?;
         let resolved_mode = resolved.mode;
 
+        let needs_relations = needs_way_store(&config);
+        if needs_relations {
+            if let Ok(metadata) = std::fs::metadata(&args.input) {
+                if metadata.len() >= crate::config::LARGE_INPUT_WARNING_BYTES {
+                    let size_gb = metadata.len() as f64 / (1024.0 * 1024.0 * 1024.0);
+                    tracing::warn!(
+                        "Input is {:.1} GB with relation processing enabled. \
+                         Way store memory usage depends on the number of relation members. \
+                         Pass 0 pre-scan will filter to only needed ways.",
+                        size_gb
+                    );
+                }
+            }
+        }
+
+        let way_filter = if needs_relations {
+            tracing::info!("Pass 0: Scanning relations for member way IDs...");
+            crate::events::phase("scanning_relations");
+            let way_ids = pass0_scan_relations(
+                &args.input,
+                sections.as_ref(),
+                &config,
+                metadata_availability.as_deref(),
+            )?;
+            Some(Arc::new(way_ids))
+        } else {
+            None
+        };
+
+        // 2. Needed-nodes strategy. It runs after the cache mode is resolved
+        // (it rejects the inputs that cache would reject) and after pass 0
+        // (it needs the member ways), and before any node cache is created.
+        let sampled_stats = node_cache_stats.is_some_and(|stats| stats.estimated);
+        let selective_attempt = match sections.as_ref() {
+            Some(index) => selective::attempt(
+                args,
+                selective::Input {
+                    index,
+                    member_ways: way_filter.as_deref(),
+                    cache: &resolved,
+                    cache_from_sample: sampled_stats,
+                },
+                &config,
+                &runtime,
+                &sinks,
+                metadata_availability.as_ref(),
+            )?,
+            None => Attempt::NotTried,
+        };
+        let indexing_phase_open = match selective_attempt {
+            Attempt::Completed(counts) => {
+                warn_about_user_metadata(user_metadata_usage, metadata_availability.as_deref());
+                return Ok(counts);
+            }
+            // The abandoned scan already opened the phase pass 1 continues.
+            Attempt::Abandoned => true,
+            Attempt::NotTried => false,
+        };
+
+        // 3. Build a node cache.
         let node_store = match resolved_mode {
             NodeCacheMode::Sparse => {
                 tracing::info!("Node cache: {} (temp file)", resolved.description);
@@ -122,37 +188,9 @@ pub fn process_pbf(
             pass1_mode
         );
 
-        let needs_relations = needs_way_store(&config);
-        if needs_relations {
-            if let Ok(metadata) = std::fs::metadata(&args.input) {
-                if metadata.len() >= crate::config::LARGE_INPUT_WARNING_BYTES {
-                    let size_gb = metadata.len() as f64 / (1024.0 * 1024.0 * 1024.0);
-                    tracing::warn!(
-                        "Input is {:.1} GB with relation processing enabled. \
-                         Way store memory usage depends on the number of relation members. \
-                         Pass 0 pre-scan will filter to only needed ways.",
-                        size_gb
-                    );
-                }
-            }
+        if !indexing_phase_open {
+            crate::events::phase("indexing_nodes");
         }
-
-        let way_filter = if needs_relations {
-            tracing::info!("Pass 0: Scanning relations for member way IDs...");
-            crate::events::phase("scanning_relations");
-            let way_ids = pass0_scan_relations(
-                &args.input,
-                sections.as_ref(),
-                &config,
-                metadata_availability.as_deref(),
-            )?;
-            Some(Arc::new(way_ids))
-        } else {
-            None
-        };
-
-        crate::events::phase("indexing_nodes");
-        let sampled_stats = node_cache_stats.is_some_and(|stats| stats.estimated);
         let indexed = pass1_index_nodes(
             &args.input,
             sections.as_ref(),
@@ -173,11 +211,7 @@ pub fn process_pbf(
             // The cache writers reject what the sample could not rule out
             // (out-of-order IDs in sparse mode, IDs above the sized maximum
             // in dense mode); say why that can happen here.
-            indexed.context(
-                "Pass 1 failed after the node cache was chosen from a sample of the input, \
-                 trusting its declared Sort.Type_then_ID order; if the node IDs are not in \
-                 that order, sort the input with `osmium sort`",
-            )?
+            indexed.context(SAMPLED_CACHE_CONTEXT)?
         } else {
             indexed?
         };
@@ -224,13 +258,26 @@ pub fn process_pbf(
         )?
     };
 
-    if let Some(stats) = metadata_availability.as_ref() {
-        if let Some(warning) = user_metadata_warning(user_metadata_usage, stats.snapshot()) {
+    warn_about_user_metadata(user_metadata_usage, metadata_availability.as_deref());
+
+    Ok(result)
+}
+
+/// Added to a node indexing failure when the cache mode came from a sample.
+pub(super) const SAMPLED_CACHE_CONTEXT: &str =
+    "Pass 1 failed after the node cache was chosen from a sample of the input, \
+     trusting its declared Sort.Type_then_ID order; if the node IDs are not in \
+     that order, sort the input with `osmium sort`";
+
+fn warn_about_user_metadata(
+    usage: UserMetadataReferences,
+    availability: Option<&MetadataAvailability>,
+) {
+    if let Some(stats) = availability {
+        if let Some(warning) = user_metadata_warning(usage, stats.snapshot()) {
             tracing::warn!("{}", warning);
         }
     }
-
-    Ok(result)
 }
 
 /// Node statistics for `--node-cache-mode auto`, and the notices about the

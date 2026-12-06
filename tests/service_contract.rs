@@ -88,6 +88,75 @@ fn streamed_data_is_separate_from_events_and_manifest() {
     assert_eq!(events(&output).last().unwrap(), &manifest);
 }
 #[test]
+fn parquet_compression_is_optional_recorded_and_applied() {
+    use parquet::basic::Compression;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let filters = dir.path().join("filters.yaml");
+    fs::write(&filters, FILTERS).unwrap();
+    let run = |name: &str, option: Option<&str>, env: Option<&str>| {
+        let output = dir.path().join(format!("{name}.parquet"));
+        let mut command = convert_plain(&fixture(), &filters, &output);
+        command.env_remove("COSMO_PARQUET_COMPRESSION");
+        if let Some(option) = option {
+            command.args(["--parquet-compression", option]);
+        }
+        if let Some(env) = env {
+            command.env("COSMO_PARQUET_COMPRESSION", env);
+        }
+        let result = command.output().unwrap();
+        assert!(result.status.success(), "{:?}", events(&result));
+        let completed = events(&result).last().unwrap().clone();
+        let reader = SerializedFileReader::new(fs::File::open(&output).unwrap()).unwrap();
+        let codec = reader.metadata().row_group(0).column(0).compression();
+        (completed, codec, fs::read(&output).unwrap())
+    };
+
+    // Default: uncompressed, and the same bytes as an explicit `none`.
+    let (completed, codec, default_bytes) = run("default", None, None);
+    assert_eq!(completed["parquet_compression"], "none");
+    assert_eq!(codec, Compression::UNCOMPRESSED);
+    let (completed, _, none_bytes) = run("none", Some("none"), None);
+    assert_eq!(completed["parquet_compression"], "none");
+    assert!(default_bytes == none_bytes);
+
+    let (completed, codec, _) = run("snappy", Some("snappy"), None);
+    assert_eq!(completed["parquet_compression"], "snappy");
+    assert_eq!(codec, Compression::SNAPPY);
+
+    // The record carries the canonical spelling, level included.
+    let (completed, codec, _) = run("zstd", Some("zstd"), None);
+    assert_eq!(completed["parquet_compression"], "zstd:3");
+    assert!(matches!(codec, Compression::ZSTD(_)));
+    let (completed, codec, _) = run("zstd-env", None, Some("zstd:9"));
+    assert_eq!(completed["parquet_compression"], "zstd:9");
+    assert!(matches!(codec, Compression::ZSTD(_)));
+
+    // Bad values are usage errors and create no output.
+    for bad in ["gzip", "zstd:0", "zstd:23", "zstd:x"] {
+        let output = dir.path().join("bad.parquet");
+        let result = convert_plain(&fixture(), &filters, &output)
+            .args(["--parquet-compression", bad])
+            .output()
+            .unwrap();
+        assert_eq!(failure(&result, 2)["code"], "invalid_arguments", "{bad}");
+        assert!(!output.exists());
+    }
+
+    // Other formats do not carry the field.
+    let output = dir.path().join("plain.geojsonl");
+    let result = convert_plain(&fixture(), &filters, &output)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(events(&result)
+        .last()
+        .unwrap()
+        .get("parquet_compression")
+        .is_none());
+}
+#[test]
 fn manifest_lists_all_tables_including_empty_outputs_and_never_clobbers() {
     let dir = tempfile::tempdir().unwrap();
     let filters = dir.path().join("filters.yaml");
@@ -199,6 +268,11 @@ fn failures_are_classified_for_retry_decisions() {
         {
             let mut c = convert_plain(&fixture(), &filters, &out);
             c.args(["--geoparquet-version", "1.1.0"]);
+            c
+        },
+        {
+            let mut c = convert_plain(&fixture(), &filters, &out);
+            c.args(["--parquet-compression", "zstd"]);
             c
         },
         {
@@ -1077,6 +1151,12 @@ fn index_nodes_failures_are_classified_and_publish_nothing() {
 /// A minimal PBF of plain nodes, one uncompressed data block per entry of
 /// `blocks`, optionally declaring `Sort.Type_then_ID`.
 fn node_pbf(declare_sorted: bool, blocks: &[&[i64]]) -> Vec<u8> {
+    test_pbf(declare_sorted, blocks, &[])
+}
+
+/// [`node_pbf`] followed by one block of ways. Each way is (id, tagged, node
+/// refs); a tagged way carries `highway=road`.
+fn test_pbf(declare_sorted: bool, blocks: &[&[i64]], ways: &[(i64, bool, &[i64])]) -> Vec<u8> {
     fn varint(out: &mut Vec<u8>, mut value: u64) {
         while value >= 0x80 {
             out.push((value as u8 & 0x7f) | 0x80);
@@ -1128,7 +1208,153 @@ fn node_pbf(declare_sorted: bool, blocks: &[&[i64]]) -> Vec<u8> {
         bytes(&mut block, 2, &group);
         blob(&mut out, "OSMData", &block);
     }
+    if !ways.is_empty() {
+        let mut strings = Vec::new();
+        for string in ["", "highway", "road"] {
+            bytes(&mut strings, 1, string.as_bytes());
+        }
+        let mut group = Vec::new();
+        for &(id, tagged, refs) in ways {
+            let mut way = Vec::new();
+            varint(&mut way, 1 << 3);
+            varint(&mut way, id as u64);
+            if tagged {
+                bytes(&mut way, 2, &[1]); // keys: "highway"
+                bytes(&mut way, 3, &[2]); // vals: "road"
+            }
+            let mut deltas = Vec::new();
+            let mut previous = 0;
+            for &node in refs {
+                let delta: i64 = node - previous;
+                varint(&mut deltas, ((delta << 1) ^ (delta >> 63)) as u64);
+                previous = node;
+            }
+            bytes(&mut way, 8, &deltas);
+            bytes(&mut group, 3, &way);
+        }
+        let mut block = Vec::new();
+        bytes(&mut block, 1, &strings);
+        bytes(&mut block, 2, &group);
+        blob(&mut out, "OSMData", &block);
+    }
     out
+}
+
+#[test]
+fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
+    const SUMMARY: &str = "2 way(s) reference 3 node(s) that are not in the input";
+    let dir = tempfile::tempdir().unwrap();
+    // Two tables select the same ways: a way must still count once.
+    let filters = filters_in(
+        dir.path(),
+        &format!("{WAYS}  again:\n    filter: 'highway'\n    geometry:\n      way: linestring\n    columns: []\n"),
+    );
+    let input = dir.path().join("clipped.osm.pbf");
+    let ways: &[(i64, bool, &[i64])] = &[
+        (10, true, &[1, 2, 3]),      // complete
+        (11, true, &[1, 99, 2, 98]), // two refs missing: written from nodes 1 and 2
+        (12, true, &[97, 3]),        // one ref missing: one node left, dropped
+        (13, false, &[96, 95]),      // selected by no table: never looked up
+    ];
+    fs::write(&input, test_pbf(true, &[&[1, 2], &[3, 4]], ways)).unwrap();
+    let cache = dir.path().join("clipped.nodecache");
+    let built = index_nodes(&input, &cache).output().unwrap();
+    assert!(built.status.success(), "{:?}", events(&built));
+
+    let summaries = |events: &[Value]| -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| e["event"] == "diagnostic")
+            .filter_map(|e| e["fields"]["message"].as_str())
+            .filter(|message| message.contains("way(s) reference"))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // Every node store reports the same totals, and so does the needed-nodes
+    // strategy (`--selective on`) as the passes it replaces (`off`).
+    let store_options: [&[&str]; 8] = [
+        &[],
+        &["--selective", "on"],
+        &["--selective", "on", "--node-cache-mode", "dense"],
+        &["--selective", "off"],
+        &["--node-cache-mode", "memory"],
+        &["--node-cache-mode", "sparse"],
+        &["--node-cache-mode", "dense"],
+        &["--node-cache-file", cache.to_str().unwrap()],
+    ];
+    for (run, options) in store_options.iter().enumerate() {
+        let outputs = dir.path().join(format!("out-{run}"));
+        let manifest = dir.path().join(format!("manifest-{run}.json"));
+        let output = convert_plain(&input, &filters, &outputs)
+            .args(["--format", "geojsonl", "--manifest"])
+            .arg(&manifest)
+            .args(*options)
+            .output()
+            .unwrap();
+        let events = events(&output);
+        assert!(output.status.success(), "{options:?}: {events:?}");
+
+        let completed = events.last().unwrap();
+        assert_eq!(completed["event"], "completed");
+        assert_eq!(completed["ways_with_missing_nodes"], 2, "{options:?}");
+        assert_eq!(completed["missing_node_refs"], 3, "{options:?}");
+        let manifest: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(completed, &manifest);
+
+        // Reporting changes nothing about what is written: per table, the
+        // complete way and the shortened one.
+        for artifact in completed["artifacts"].as_array().unwrap() {
+            assert_eq!(artifact["features"], 2, "{options:?}");
+            let lines = sorted_lines(Path::new(artifact["path"].as_str().unwrap()));
+            let lengths: Vec<usize> = lines
+                .iter()
+                .map(|line| {
+                    let feature: Value = serde_json::from_str(line).unwrap();
+                    feature["geometry"]["coordinates"].as_array().unwrap().len()
+                })
+                .collect();
+            assert!(
+                lengths == [2, 3] || lengths == [3, 2],
+                "{options:?}: {lines:?}"
+            );
+        }
+
+        let seen = summaries(&events);
+        assert_eq!(seen.len(), 1, "{options:?}: {seen:?}");
+        assert!(seen[0].starts_with(SUMMARY), "{}", seen[0]);
+        assert!(!seen[0].contains('/') && !seen[0].contains("clipped"));
+        let warn = events
+            .iter()
+            .find(|e| e["fields"]["message"] == seen[0].as_str())
+            .unwrap();
+        assert_eq!(warn["level"], "WARN");
+    }
+
+    // A clean run: both totals present as the number 0, and no summary.
+    let manifest = dir.path().join("clean.json");
+    let clean = convert(&filters, &dir.path().join("clean"), &manifest)
+        .output()
+        .unwrap();
+    let events = events(&clean);
+    assert!(clean.status.success(), "{events:?}");
+    let completed = events.last().unwrap();
+    assert_eq!(completed["missing_node_refs"].as_u64(), Some(0));
+    assert_eq!(completed["ways_with_missing_nodes"].as_u64(), Some(0));
+    assert!(summaries(&events).is_empty());
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(completed, &manifest);
+
+    // Nodes only: no way node is looked up, and the fields are still there.
+    let nodes_only = filters_in(dir.path(), FILTERS);
+    let output = convert_plain(&fixture(), &nodes_only, &dir.path().join("trees.geojsonl"))
+        .output()
+        .unwrap();
+    let events = self::events(&output);
+    assert!(output.status.success(), "{events:?}");
+    let completed = events.last().unwrap();
+    assert_eq!(completed["missing_node_refs"].as_u64(), Some(0));
+    assert_eq!(completed["ways_with_missing_nodes"].as_u64(), Some(0));
 }
 
 #[test]
@@ -1202,8 +1428,12 @@ fn index_nodes_verify_runs_the_job_check_and_writes_nothing() {
         .output()
         .unwrap();
     assert!(built.status.success(), "{:?}", events(&built));
-    let build_report = events(&built).last().unwrap()["node_cache"].clone();
+    let mut build_report = events(&built).last().unwrap()["node_cache"].clone();
     let bytes = fs::read(&cache).unwrap();
+    // The build reports the digest of the file it published; a plain --verify
+    // does not read the file and reports null.
+    assert_eq!(build_report["file_sha256"], sha256_hex(&bytes));
+    build_report["file_sha256"] = Value::Null;
 
     // Read-only file in a read-only directory, and an empty scratch directory.
     #[cfg(unix)]
@@ -1360,7 +1590,17 @@ fn compressed_node_cache_layouts_are_reported_and_give_identical_output() {
         // --verify reports the same object, read from the file.
         let verified = index_nodes_verify(&fixture, &cache).output().unwrap();
         assert!(verified.status.success(), "{name}");
-        assert_eq!(events(&verified).last().unwrap()["node_cache"], report);
+        let mut unhashed = report.clone();
+        unhashed["file_sha256"] = Value::Null;
+        assert_eq!(events(&verified).last().unwrap()["node_cache"], unhashed);
+        // --verify --full walks the file and reports the digest the build did.
+        assert_eq!(report["file_sha256"], sha256_hex(&bytes), "{name}");
+        let full = index_nodes_verify(&fixture, &cache)
+            .arg("--full")
+            .output()
+            .unwrap();
+        assert!(full.status.success(), "{name}: {:?}", events(&full));
+        assert_eq!(events(&full).last().unwrap()["node_cache"], report);
 
         for (work, filters, reference) in &references {
             let out = work.join(format!("{name}.geojsonl"));
@@ -1394,6 +1634,21 @@ fn compressed_node_cache_layouts_are_reported_and_give_identical_output() {
             .unwrap()
             .status
             .success());
+        // ... but the full verification finds it and says where.
+        full_verify_fails(&fixture, &damaged_cache, "block 19: its offsets");
+        // So does a flipped bit in a block header's field width.
+        let block_20 =
+            4096 + u64::from_le_bytes(bytes[entry..entry + 8].try_into().unwrap()) as usize;
+        let mut damaged = bytes.clone();
+        damaged[block_20 + 8] ^= 1;
+        let header_damaged = dir.path().join("header-damaged.nodecache");
+        fs::write(&header_damaged, damaged).unwrap();
+        assert!(index_nodes_verify(&fixture, &header_damaged)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        full_verify_fails(&fixture, &header_damaged, "block 20: it does not decode");
         let (work, filters, _) = &references[0];
         let manifest = work.join(format!("{name}-damaged.json"));
         let output = convert_plain(&fixture, filters, &work.join("damaged.geojsonl"))
@@ -1411,7 +1666,11 @@ fn compressed_node_cache_layouts_are_reported_and_give_identical_output() {
         );
         assert!(failed["message"].as_str().unwrap().contains("corrupt"));
         assert!(!manifest.exists(), "{name}");
-        assert!(!phases(&events(&output)).contains(&"finalizing_outputs"));
+        // The late failure: extraction ran, nothing was finalized or completed.
+        let run = events(&output);
+        assert!(phases(&run).contains(&"extracting_features"), "{name}");
+        assert!(!phases(&run).contains(&"finalizing_outputs"), "{name}");
+        assert!(!run.iter().any(|e| e["event"] == "completed"), "{name}");
     }
 
     // Codec options describe the compressed layout only.
@@ -1448,4 +1707,196 @@ fn compressed_node_cache_layouts_are_reported_and_give_identical_output() {
         .output()
         .unwrap();
     assert_eq!(failure(&output, 2)["code"], "invalid_arguments");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `index-nodes --verify FILE --full` must fail with `node_cache_unusable`
+/// and a message that locates the damage without naming IDs.
+fn full_verify_fails(input: &Path, cache: &Path, expected: &str) {
+    let output = index_nodes_verify(input, cache)
+        .arg("--full")
+        .output()
+        .unwrap();
+    let failed = failure(&output, 1);
+    assert_eq!(
+        (&failed["code"], &failed["class"]),
+        (&"node_cache_unusable".into(), &"environment".into()),
+        "{expected}"
+    );
+    let message = failed["message"].as_str().unwrap();
+    assert!(
+        message.contains("failed full verification") && message.contains(expected),
+        "expected {expected:?} in {message:?}"
+    );
+    assert!(!events(&output).iter().any(|e| e["event"] == "completed"));
+}
+
+#[test]
+fn full_verification_walks_the_file_and_reports_its_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = fixture();
+    let cache = dir.path().join("sparse.nodecache");
+    let built = index_nodes(&fixture, &cache).output().unwrap();
+    assert!(built.status.success(), "{:?}", events(&built));
+    let report = events(&built).last().unwrap()["node_cache"].clone();
+    let bytes = fs::read(&cache).unwrap();
+    assert_eq!(report["file_sha256"], sha256_hex(&bytes));
+
+    // Read-only, like the plain check: nothing is created anywhere.
+    let scratch = dir.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let full = index_nodes_verify(&fixture, &cache)
+        .arg("--full")
+        .env("TMPDIR", &scratch)
+        .current_dir(&scratch)
+        .output()
+        .unwrap();
+    assert!(full.status.success(), "{:?}", events(&full));
+    let run = events(&full);
+    assert!(phases(&run).is_empty() && counter_ids(&run).is_empty());
+    assert_eq!(run.last().unwrap()["event"], "completed");
+    assert_eq!(run.last().unwrap()["node_cache"], report);
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    assert_eq!(fs::read(&cache).unwrap(), bytes);
+
+    // Two neighbouring entries swapped in the middle of a sparse file: the
+    // right length, the right first and last entry, so the plain check passes.
+    let mut swapped = bytes.clone();
+    let (a, b) = (4096 + 1000 * 16, 4096 + 1001 * 16);
+    swapped.copy_within(b..b + 16, a);
+    swapped[b..b + 16].copy_from_slice(&bytes[a..a + 16]);
+    let swapped_cache = dir.path().join("swapped.nodecache");
+    fs::write(&swapped_cache, swapped).unwrap();
+    let plain = index_nodes_verify(&fixture, &swapped_cache)
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    assert!(events(&plain).last().unwrap()["node_cache"]["file_sha256"].is_null());
+    full_verify_fails(&fixture, &swapped_cache, "entry 1001:");
+
+    // A flipped coordinate bit is structurally valid: --full passes, and the
+    // digest it reports no longer matches the one stored at build time.
+    let mut flipped = bytes.clone();
+    flipped[4096 + 500 * 16 + 9] ^= 1;
+    let flipped_cache = dir.path().join("flipped.nodecache");
+    fs::write(&flipped_cache, &flipped).unwrap();
+    let full = index_nodes_verify(&fixture, &flipped_cache)
+        .arg("--full")
+        .output()
+        .unwrap();
+    assert!(full.status.success());
+    let digest = events(&full).last().unwrap()["node_cache"]["file_sha256"].clone();
+    assert_eq!(digest, sha256_hex(&flipped));
+    assert_ne!(digest, report["file_sha256"]);
+
+    // --full is a mode of --verify.
+    let usage = index_nodes(&fixture, &dir.path().join("x.nodecache"))
+        .arg("--full")
+        .output()
+        .unwrap();
+    assert_eq!(failure(&usage, 2)["code"], "invalid_arguments");
+}
+
+/// The `resources` object of a `completed` record: all four fields, numbers
+/// on Linux and null elsewhere.
+fn assert_resources(completed: &Value) {
+    let resources = completed["resources"]
+        .as_object()
+        .unwrap_or_else(|| panic!("no resources object: {completed}"));
+    let fields = [
+        "peak_rss_bytes",
+        "peak_rss_anon_bytes",
+        "peak_rss_file_bytes",
+        "peak_rss_shmem_bytes",
+    ];
+    assert_eq!(resources.len(), fields.len(), "{resources:?}");
+    for field in fields {
+        assert!(resources.contains_key(field), "{field}: {resources:?}");
+    }
+    if cfg!(target_os = "linux") {
+        let bytes = |field: &str| {
+            resources[field]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{field} is not an integer: {resources:?}"))
+        };
+        let peak = bytes("peak_rss_bytes");
+        let (anon, file) = (bytes("peak_rss_anon_bytes"), bytes("peak_rss_file_bytes"));
+        assert!(peak > 0 && anon > 0 && file > 0, "{resources:?}");
+        assert!(peak >= anon.max(file), "{resources:?}");
+        // Shared memory is normally not used at all: zero is a real value.
+        assert!(bytes("peak_rss_shmem_bytes") <= peak, "{resources:?}");
+    } else {
+        for field in fields {
+            assert!(resources[field].is_null(), "{field}: {resources:?}");
+        }
+    }
+}
+
+#[test]
+fn completed_and_manifest_report_peak_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), FILTERS);
+    let manifest = dir.path().join("manifest.json");
+    let output = convert(&filters, &dir.path().join("out.geojsonl"), &manifest)
+        .output()
+        .unwrap();
+    let records = events(&output);
+    assert!(output.status.success(), "{records:?}");
+    let completed = records.last().unwrap();
+    assert_eq!(completed["event"], "completed");
+    assert_resources(completed);
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(completed["resources"], manifest["resources"]);
+    assert_eq!(completed, &manifest);
+
+    // The manifest carries it without --json-events too.
+    let plain_manifest = dir.path().join("plain.json");
+    let plain = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+        .args(["convert", "--format", "geojsonl", "--input"])
+        .arg(fixture())
+        .arg("--filters")
+        .arg(&filters)
+        .arg("--output")
+        .arg(dir.path().join("plain.geojsonl"))
+        .arg("--manifest")
+        .arg(&plain_manifest)
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    let plain_manifest: Value =
+        serde_json::from_slice(&fs::read(&plain_manifest).unwrap()).unwrap();
+    assert_resources(&plain_manifest);
+
+    // index-nodes ends with the same object.
+    let built = index_nodes(&fixture(), &dir.path().join("fixture.nodecache"))
+        .output()
+        .unwrap();
+    let records = events(&built);
+    assert!(built.status.success(), "{records:?}");
+    let completed = records.last().unwrap();
+    assert_eq!(completed["event"], "completed");
+    assert_resources(completed);
+
+    // A failed run has no resources and is not held up by the sampler.
+    let started = std::time::Instant::now();
+    let failed = convert(
+        &filters,
+        &dir.path().join("missing-dir/out.geojsonl"),
+        &dir.path().join("never.json"),
+    )
+    .output()
+    .unwrap();
+    assert!(!failed.status.success());
+    let records = events(&failed);
+    let last = records.last().unwrap();
+    assert_eq!(last["event"], "failed");
+    assert!(last.get("resources").is_none());
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
 }

@@ -1,14 +1,20 @@
-use super::{ColumnSpec, ColumnType, ColumnValue, DataSink, FeatureRow};
-use anyhow::{Context, Result};
-use arrow_array::{BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray};
+use super::{
+    BatchEncoder, ColumnSpec, ColumnType, ColumnValue, DataSink, EncodedBatch, EncodedPayload,
+    FeatureRow,
+};
+use anyhow::{anyhow, Context, Result};
+use arrow_array::builder::{BinaryBuilder, StringBuilder};
+use arrow_array::{Array, Float64Array, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
-use geozero::{CoordDimensions, ToWkb};
+use arrow_select::concat::concat_batches;
+use geozero::wkb::{WkbDialect, WkbWriter};
+use geozero::{CoordDimensions, GeozeroGeometry};
 use parquet::arrow::{arrow_writer::ArrowWriterOptions, ArrowSchemaConverter, ArrowWriter};
-use parquet::basic::{LogicalType, Repetition, Type as PhysicalType};
+use parquet::basic::{Compression, LogicalType, Repetition, Type as PhysicalType, ZstdLevel};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::{SchemaDescriptor, Type};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -36,22 +42,215 @@ impl GeoParquetVersion {
     }
 }
 
-pub struct GeoParquetSink {
-    writer: Option<ArrowWriter<File>>,
-    schema: Arc<Schema>,
-    columns: Vec<ColumnSpec>,
-    column_buffers: Vec<ColumnBuffer>,
-    geometry_buf: Vec<Vec<u8>>,
-    properties_buf: Option<Vec<String>>,
-    batch_size: usize,
-    version: GeoParquetVersion,
-    geometry_types: BTreeSet<&'static str>,
+/// Page compression for GeoParquet output (`--parquet-compression`).
+/// The default writes uncompressed pages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ParquetCompression {
+    #[default]
+    None,
+    Snappy,
+    /// Zstandard at the given level (1-22).
+    Zstd(i32),
 }
 
-enum ColumnBuffer {
-    String(Vec<Option<String>>),
+impl ParquetCompression {
+    /// Level used for a bare `zstd`.
+    pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+
+    fn codec(self) -> Result<Compression> {
+        Ok(match self {
+            Self::None => Compression::UNCOMPRESSED,
+            Self::Snappy => Compression::SNAPPY,
+            Self::Zstd(level) => Compression::ZSTD(ZstdLevel::try_new(level)?),
+        })
+    }
+}
+
+/// Canonical spelling, as reported in the `completed` record: `none`,
+/// `snappy`, or `zstd:<level>`.
+impl std::fmt::Display for ParquetCompression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::Snappy => f.write_str("snappy"),
+            Self::Zstd(level) => write!(f, "zstd:{level}"),
+        }
+    }
+}
+
+impl std::str::FromStr for ParquetCompression {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        const EXPECTED: &str = "expected none, snappy, zstd or zstd:<level 1-22>";
+        match value.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "snappy" => Ok(Self::Snappy),
+            "zstd" => Ok(Self::Zstd(Self::DEFAULT_ZSTD_LEVEL)),
+            other => {
+                let level = other
+                    .strip_prefix("zstd:")
+                    .and_then(|level| level.parse::<i32>().ok())
+                    .filter(|level| ZstdLevel::try_new(*level).is_ok() && *level >= 1)
+                    .ok_or_else(|| format!("invalid compression '{value}': {EXPECTED}"))?;
+                Ok(Self::Zstd(level))
+            }
+        }
+    }
+}
+
+pub struct GeoParquetSink {
+    writer: Option<ArrowWriter<File>>,
+    encoder: Arc<GeoParquetEncoder>,
+    /// Rows from `add_feature`, encoded `batch_size` at a time.
+    rows_buf: Vec<FeatureRow>,
+    /// Encoded batches not yet handed to the Parquet writer.
+    pending: VecDeque<RecordBatch>,
+    pending_rows: usize,
+    /// Leading entries of `pending` that are already merged runs.
+    compacted: usize,
+    /// Every `ArrowWriter::write` call gets exactly this many rows (the last
+    /// one the remainder), whatever the size of the incoming batches, so the
+    /// page layout of the file depends only on the row order.
+    batch_size: usize,
+    version: GeoParquetVersion,
+    /// Bit `i` set: `GEOMETRY_TYPE_NAMES[i]` occurs in the output.
+    geometry_types: u8,
+}
+
+/// Pending batches merged at a time; see `compact_pending`.
+const COMPACT_PIECES: usize = 64;
+
+/// WKB geometry type names as they appear in the `geo` metadata.
+const GEOMETRY_TYPE_NAMES: [&str; 7] = [
+    "Point",
+    "LineString",
+    "Polygon",
+    "MultiPoint",
+    "MultiLineString",
+    "MultiPolygon",
+    "GeometryCollection",
+];
+
+/// Bit in the geometry type mask. The names describe the WKB representation,
+/// including geo-types' convenience types that geozero converts to
+/// linestrings or polygons.
+fn geometry_type_bit(geometry: &geo_types::Geometry<f64>) -> u8 {
+    use geo_types::Geometry;
+    let index = match geometry {
+        Geometry::Point(_) => 0,
+        Geometry::Line(_) | Geometry::LineString(_) => 1,
+        Geometry::Polygon(_) | Geometry::Rect(_) | Geometry::Triangle(_) => 2,
+        Geometry::MultiPoint(_) => 3,
+        Geometry::MultiLineString(_) => 4,
+        Geometry::MultiPolygon(_) => 5,
+        Geometry::GeometryCollection(_) => 6,
+    };
+    1 << index
+}
+
+/// Builds Arrow record batches from rows. Stateless, so worker threads share
+/// one per sink.
+struct GeoParquetEncoder {
+    schema: Arc<Schema>,
+    columns: Vec<ColumnSpec>,
+    include_properties: bool,
+}
+
+/// What a worker hands to the sink: one block's rows as a record batch.
+struct ArrowPayload {
+    batch: RecordBatch,
+    geometry_types: u8,
+}
+
+enum ColumnBuilder {
+    String(StringBuilder),
     Integer(Vec<Option<i64>>),
     Float(Vec<Option<f64>>),
+}
+
+impl GeoParquetEncoder {
+    fn encode_rows(&self, rows: &[FeatureRow]) -> Result<ArrowPayload> {
+        let count = rows.len();
+        let mut geometry_types = 0u8;
+
+        // WKB is written straight into the array's value buffer. Same bytes
+        // as `ToWkb::to_wkb(CoordDimensions::xy())`, without a Vec per row.
+        let mut geometry = BinaryBuilder::with_capacity(count, count * 128);
+        for row in rows {
+            let mut wkb = WkbWriter::with_opts(
+                &mut geometry,
+                WkbDialect::Wkb,
+                CoordDimensions::xy(),
+                None,
+                Vec::new(),
+            );
+            row.geometry
+                .process_geom(&mut wkb)
+                .context("Failed to convert geometry to WKB")?;
+            geometry.append_value(b"");
+            geometry_types |= geometry_type_bit(&row.geometry);
+        }
+
+        let mut arrays: Vec<Arc<dyn Array>> = Vec::with_capacity(self.columns.len() + 2);
+        arrays.push(Arc::new(geometry.finish()));
+
+        let mut builders: Vec<ColumnBuilder> = self
+            .columns
+            .iter()
+            .map(|col| match col.col_type {
+                ColumnType::String | ColumnType::Json => {
+                    ColumnBuilder::String(StringBuilder::with_capacity(count, count * 16))
+                }
+                ColumnType::Integer => ColumnBuilder::Integer(Vec::with_capacity(count)),
+                ColumnType::Float => ColumnBuilder::Float(Vec::with_capacity(count)),
+            })
+            .collect();
+        for row in rows {
+            for (col, builder) in self.columns.iter().zip(&mut builders) {
+                let value = row.columns.get(&col.name);
+                match builder {
+                    ColumnBuilder::String(values) => values.append_option(value_as_string(value)),
+                    ColumnBuilder::Integer(values) => values.push(value_as_i64(value)),
+                    ColumnBuilder::Float(values) => values.push(value_as_f64(value)),
+                }
+            }
+        }
+        for builder in builders {
+            arrays.push(match builder {
+                ColumnBuilder::String(mut values) => Arc::new(values.finish()),
+                ColumnBuilder::Integer(values) => Arc::new(Int64Array::from(values)),
+                ColumnBuilder::Float(values) => Arc::new(Float64Array::from(values)),
+            });
+        }
+
+        if self.include_properties {
+            let mut properties = StringBuilder::with_capacity(count, count * 64);
+            let mut json = Vec::new();
+            for row in rows {
+                json.clear();
+                serde_json::to_writer(&mut json, &row.extras)?;
+                properties.append_value(
+                    std::str::from_utf8(&json).context("Properties JSON is not UTF-8")?,
+                );
+            }
+            arrays.push(Arc::new(properties.finish()));
+        }
+
+        Ok(ArrowPayload {
+            batch: RecordBatch::try_new(self.schema.clone(), arrays)?,
+            geometry_types,
+        })
+    }
+}
+
+impl BatchEncoder for GeoParquetEncoder {
+    fn encode(&self, rows: Vec<FeatureRow>) -> Result<EncodedBatch> {
+        Ok(EncodedBatch {
+            rows: rows.len(),
+            payload: EncodedPayload::Other(Box::new(self.encode_rows(&rows)?)),
+        })
+    }
 }
 
 impl GeoParquetSink {
@@ -74,12 +273,31 @@ impl GeoParquetSink {
         )
     }
 
+    #[cfg(test)]
     pub fn new_with_version<P: AsRef<Path>>(
         path: P,
         columns: Vec<ColumnSpec>,
         include_properties: bool,
         version: GeoParquetVersion,
     ) -> Result<Self> {
+        Self::new_with_options(
+            path,
+            columns,
+            include_properties,
+            version,
+            ParquetCompression::default(),
+        )
+    }
+
+    pub fn new_with_options<P: AsRef<Path>>(
+        path: P,
+        columns: Vec<ColumnSpec>,
+        include_properties: bool,
+        version: GeoParquetVersion,
+        compression: ParquetCompression,
+    ) -> Result<Self> {
+        // Validated before the output file is created.
+        let codec = compression.codec()?;
         let mut names = BTreeSet::from(["geometry"]);
         if include_properties {
             names.insert("properties");
@@ -137,128 +355,164 @@ impl GeoParquetSink {
                 .with_fields(parquet_fields)
                 .build()?,
         ));
+        // Without `--parquet-compression` these are exactly the default
+        // properties, so default output is unchanged.
+        let properties = match compression {
+            ParquetCompression::None => WriterProperties::builder().build(),
+            _ => WriterProperties::builder().set_compression(codec).build(),
+        };
         let options = ArrowWriterOptions::new()
-            .with_properties(WriterProperties::builder().build())
+            .with_properties(properties)
             .with_parquet_schema(parquet_schema);
         let writer = ArrowWriter::try_new_with_options(file, schema.clone(), options)?;
 
-        let column_buffers = columns
-            .iter()
-            .map(|col| match col.col_type {
-                ColumnType::String => ColumnBuffer::String(Vec::new()),
-                ColumnType::Integer => ColumnBuffer::Integer(Vec::new()),
-                ColumnType::Float => ColumnBuffer::Float(Vec::new()),
-                ColumnType::Json => ColumnBuffer::String(Vec::new()),
-            })
-            .collect();
-
         Ok(Self {
             writer: Some(writer),
-            schema,
-            columns,
-            column_buffers,
-            geometry_buf: Vec::new(),
-            properties_buf: include_properties.then(Vec::new),
+            encoder: Arc::new(GeoParquetEncoder {
+                schema,
+                columns,
+                include_properties,
+            }),
+            rows_buf: Vec::new(),
+            pending: VecDeque::new(),
+            pending_rows: 0,
+            compacted: 0,
             batch_size: 10_000,
             version,
-            geometry_types: BTreeSet::new(),
+            geometry_types: 0,
         })
     }
 
-    fn flush(&mut self) -> Result<()> {
-        if self.geometry_buf.is_empty() {
+    #[cfg(test)]
+    pub(crate) fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = batch_size;
+        self
+    }
+
+    /// Encode the rows buffered by `add_feature`.
+    fn encode_buffered_rows(&mut self) -> Result<()> {
+        if self.rows_buf.is_empty() {
             return Ok(());
         }
+        let payload = self.encoder.encode_rows(&self.rows_buf)?;
+        self.rows_buf.clear();
+        self.enqueue(payload)
+    }
 
-        let geometry_array = BinaryArray::from_iter_values(self.geometry_buf.iter().cloned());
-        let mut arrays: Vec<Arc<dyn arrow_array::Array>> = Vec::new();
-        arrays.push(Arc::new(geometry_array));
+    fn enqueue(&mut self, payload: ArrowPayload) -> Result<()> {
+        self.geometry_types |= payload.geometry_types;
+        self.pending_rows += payload.batch.num_rows();
+        self.pending.push_back(payload.batch);
+        if self.pending_rows >= self.batch_size {
+            while self.pending_rows >= self.batch_size {
+                self.write_rows(self.batch_size)?;
+            }
+            self.compacted = 0;
+        } else {
+            self.compact_pending()?;
+        }
+        Ok(())
+    }
 
-        for buffer in &self.column_buffers {
-            match buffer {
-                ColumnBuffer::String(values) => {
-                    arrays.push(Arc::new(StringArray::from(values.clone())));
-                }
-                ColumnBuffer::Integer(values) => {
-                    arrays.push(Arc::new(Int64Array::from(values.clone())));
-                }
-                ColumnBuffer::Float(values) => {
-                    arrays.push(Arc::new(Float64Array::from(values.clone())));
-                }
+    /// A table that matches a few rows per block would otherwise hold
+    /// thousands of tiny batches, each with its own minimum-size buffers,
+    /// until 10,000 rows are pending. Merge them in runs: every row is copied
+    /// at most twice more, and the rows and their order do not change.
+    fn compact_pending(&mut self) -> Result<()> {
+        if self.pending.len() - self.compacted >= COMPACT_PIECES {
+            let tail: Vec<RecordBatch> = self.pending.drain(self.compacted..).collect();
+            self.pending
+                .push_back(concat_batches(&self.encoder.schema, &tail)?);
+            self.compacted += 1;
+        }
+        if self.compacted >= COMPACT_PIECES {
+            let all: Vec<RecordBatch> = self.pending.drain(..).collect();
+            self.pending
+                .push_back(concat_batches(&self.encoder.schema, &all)?);
+            self.compacted = 1;
+        }
+        Ok(())
+    }
+
+    /// Hand the first `rows` pending rows to the Parquet writer in one call.
+    fn write_rows(&mut self, rows: usize) -> Result<()> {
+        let mut pieces: Vec<RecordBatch> = Vec::new();
+        let mut needed = rows;
+        while needed > 0 {
+            let Some(batch) = self.pending.pop_front() else {
+                break;
+            };
+            if batch.num_rows() <= needed {
+                needed -= batch.num_rows();
+                pieces.push(batch);
+            } else {
+                pieces.push(batch.slice(0, needed));
+                self.pending
+                    .push_front(batch.slice(needed, batch.num_rows() - needed));
+                needed = 0;
             }
         }
+        self.pending_rows -= rows - needed;
 
-        if let Some(properties_buf) = &self.properties_buf {
-            let properties_array = StringArray::from_iter_values(properties_buf.iter().cloned());
-            arrays.push(Arc::new(properties_array));
+        let batch = match pieces.len() {
+            0 => return Ok(()),
+            1 => pieces.swap_remove(0),
+            _ => concat_batches(&self.encoder.schema, &pieces)?,
+        };
+        if batch.num_rows() == 0 {
+            return Ok(());
         }
-
-        let batch = RecordBatch::try_new(self.schema.clone(), arrays)?;
-
         if let Some(writer) = self.writer.as_mut() {
             writer.write(&batch)?;
         }
-        self.geometry_buf.clear();
-        if let Some(properties_buf) = &mut self.properties_buf {
-            properties_buf.clear();
-        }
-        for buffer in &mut self.column_buffers {
-            match buffer {
-                ColumnBuffer::String(values) => values.clear(),
-                ColumnBuffer::Integer(values) => values.clear(),
-                ColumnBuffer::Float(values) => values.clear(),
-            }
-        }
-
         Ok(())
     }
 }
 
 impl DataSink for GeoParquetSink {
     fn add_feature(&mut self, row: FeatureRow) -> Result<()> {
-        let wkb = row
-            .geometry
-            .to_wkb(CoordDimensions::xy())
-            .context("Failed to convert geometry to WKB")?;
-        if let Some(properties_buf) = &mut self.properties_buf {
-            let properties_json = serde_json::to_string(&row.extras)?;
-            properties_buf.push(properties_json);
+        self.rows_buf.push(row);
+        if self.rows_buf.len() >= self.batch_size {
+            self.encode_buffered_rows()?;
         }
-
-        // These names describe the WKB representation, including geo-types'
-        // convenience types that geozero converts to linestrings or polygons.
-        use geo_types::Geometry;
-        self.geometry_types.insert(match &row.geometry {
-            Geometry::Point(_) => "Point",
-            Geometry::Line(_) | Geometry::LineString(_) => "LineString",
-            Geometry::Polygon(_) | Geometry::Rect(_) | Geometry::Triangle(_) => "Polygon",
-            Geometry::MultiPoint(_) => "MultiPoint",
-            Geometry::MultiLineString(_) => "MultiLineString",
-            Geometry::MultiPolygon(_) => "MultiPolygon",
-            Geometry::GeometryCollection(_) => "GeometryCollection",
-        });
-        self.geometry_buf.push(wkb);
-        self.append_columns(&row);
-
-        if self.geometry_buf.len() >= self.batch_size {
-            self.flush()?;
-        }
-
         Ok(())
     }
 
+    fn batch_encoder(&self) -> Option<Arc<dyn BatchEncoder>> {
+        Some(self.encoder.clone())
+    }
+
+    fn write_encoded(&mut self, batch: EncodedBatch) -> Result<()> {
+        let EncodedPayload::Other(payload) = batch.payload else {
+            return Err(anyhow!("Sink: expected an Arrow record batch"));
+        };
+        let payload = payload
+            .downcast::<ArrowPayload>()
+            .map_err(|_| anyhow!("Sink: expected an Arrow record batch"))?;
+        // Keep rows in arrival order if both entry points are used.
+        self.encode_buffered_rows()?;
+        self.enqueue(*payload)
+    }
+
     fn finish(&mut self) -> Result<()> {
-        self.flush()?;
+        self.encode_buffered_rows()?;
+        self.write_rows(self.pending_rows)?;
         if let Some(mut writer) = self.writer.take() {
             let crs: serde_json::Value = serde_json::from_str(EPSG_4326_PROJJSON)
                 .context("Invalid embedded CRS definition")?;
+            let geometry_types: BTreeSet<&'static str> = GEOMETRY_TYPE_NAMES
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| self.geometry_types & (1 << index) != 0)
+                .map(|(_, name)| *name)
+                .collect();
             let metadata = serde_json::json!({
                 "version": self.version.as_str(),
                 "primary_column": "geometry",
                 "columns": {
                     "geometry": {
                         "encoding": "WKB",
-                        "geometry_types": self.geometry_types,
+                        "geometry_types": geometry_types,
                         "crs": crs
                     }
                 }
@@ -270,27 +524,9 @@ impl DataSink for GeoParquetSink {
     }
 }
 
-impl GeoParquetSink {
-    fn append_columns(&mut self, row: &FeatureRow) {
-        for (index, col) in self.columns.iter().enumerate() {
-            match &mut self.column_buffers[index] {
-                ColumnBuffer::String(values) => {
-                    values.push(value_as_string(row.columns.get(&col.name)));
-                }
-                ColumnBuffer::Integer(values) => {
-                    values.push(value_as_i64(row.columns.get(&col.name)));
-                }
-                ColumnBuffer::Float(values) => {
-                    values.push(value_as_f64(row.columns.get(&col.name)));
-                }
-            }
-        }
-    }
-}
-
-fn value_as_string(value: Option<&ColumnValue>) -> Option<String> {
+fn value_as_string(value: Option<&ColumnValue>) -> Option<&str> {
     match value {
-        Some(ColumnValue::String(s)) => Some(s.clone()),
+        Some(ColumnValue::String(s)) => Some(s),
         _ => None,
     }
 }
@@ -313,6 +549,7 @@ fn value_as_f64(value: Option<&ColumnValue>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::BinaryArray;
     use geo_types::{LineString, Point, Polygon};
     use serde_json::Map;
     use std::collections::HashMap;
@@ -474,7 +711,7 @@ mod tests {
     fn value_as_string_accepts_only_string_values() {
         assert_eq!(
             value_as_string(Some(&ColumnValue::String("hello".to_string()))),
-            Some("hello".to_string())
+            Some("hello")
         );
         assert_eq!(value_as_string(Some(&ColumnValue::Integer(42))), None);
         assert_eq!(value_as_string(None), None);

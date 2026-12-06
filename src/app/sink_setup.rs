@@ -7,7 +7,7 @@ use crate::config::{CompiledConfig, CompiledTable};
 use crate::failure;
 use crate::sinks::{
     ColumnSpec, CsvWktSink, DataSink, GeoJsonSink, GeoJsonlSink, GeoParquetSink, GeoParquetVersion,
-    MapRouletteSink, OutputFormat,
+    MapRouletteSink, OutputFormat, ParquetCompression,
 };
 
 use super::reporting::output_format_label;
@@ -20,6 +20,7 @@ pub fn init_sink(
     config: &CompiledConfig,
     include_properties: bool,
     geoparquet_version: GeoParquetVersion,
+    parquet_compression: ParquetCompression,
 ) -> Result<Box<dyn DataSink>> {
     match format {
         OutputFormat::GeoJson => {
@@ -54,11 +55,12 @@ pub fn init_sink(
                 columns.len()
             );
             let table = config.tables.keys().next().map_or("", String::as_str);
-            let sink = GeoParquetSink::new_with_version(
+            let sink = GeoParquetSink::new_with_options(
                 output,
                 columns,
                 include_properties,
                 geoparquet_version,
+                parquet_compression,
             )
             .map_err(|error| failure::in_table(error, table))?;
             Ok(Box::new(sink))
@@ -100,6 +102,7 @@ pub fn init_sinks(
     config: &CompiledConfig,
     include_properties: bool,
     geoparquet_version: GeoParquetVersion,
+    parquet_compression: ParquetCompression,
 ) -> Result<SinkMap> {
     if output_dir == Path::new("-") {
         return Err(failure::input(anyhow!(
@@ -129,11 +132,12 @@ pub fn init_sinks(
             OutputFormat::GeoParquet => {
                 let columns = collect_columns_for_table(table_config)?;
                 Box::new(
-                    GeoParquetSink::new_with_version(
+                    GeoParquetSink::new_with_options(
                         &file_path,
                         columns,
                         include_properties,
                         geoparquet_version,
+                        parquet_compression,
                     )
                     .map_err(|error| failure::in_table(error, table_name))?,
                 )

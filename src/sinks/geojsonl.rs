@@ -1,58 +1,64 @@
-use super::{ColumnValue, DataSink, FeatureRow};
+use super::{
+    expect_bytes, write_geojson_feature, BatchEncoder, DataSink, EncodedBatch, EncodedPayload,
+    FeatureRow, BYTE_SINK_BUFFER, STDOUT_SINK_BUFFER,
+};
 use anyhow::Result;
-use geojson::{Feature, GeoJson};
-use serde_json::Value;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 pub struct GeoJsonlSink {
     writer: BufWriter<Box<dyn Write + Send>>,
+    line: Vec<u8>,
 }
 
 impl GeoJsonlSink {
     pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
         let file = File::create(path)?;
         Ok(Self {
-            writer: BufWriter::new(Box::new(file)),
+            writer: BufWriter::with_capacity(BYTE_SINK_BUFFER, Box::new(file)),
+            line: Vec::new(),
         })
     }
 
     pub fn stdout() -> Result<Self> {
         Ok(Self {
-            writer: BufWriter::new(Box::new(std::io::stdout())),
+            writer: BufWriter::with_capacity(STDOUT_SINK_BUFFER, Box::new(std::io::stdout())),
+            line: Vec::new(),
+        })
+    }
+}
+
+/// One feature per line, each terminated by `\n`.
+fn write_line(out: &mut Vec<u8>, row: FeatureRow) -> Result<()> {
+    write_geojson_feature(out, row)?;
+    out.push(b'\n');
+    Ok(())
+}
+
+struct GeoJsonlEncoder;
+
+impl BatchEncoder for GeoJsonlEncoder {
+    fn encode(&self, rows: Vec<FeatureRow>) -> Result<EncodedBatch> {
+        let count = rows.len();
+        let mut out = Vec::new();
+        for row in rows {
+            write_line(&mut out, row)?;
+        }
+        Ok(EncodedBatch {
+            rows: count,
+            payload: EncodedPayload::Bytes(out),
         })
     }
 }
 
 impl DataSink for GeoJsonlSink {
     fn add_feature(&mut self, row: FeatureRow) -> Result<()> {
-        let mut properties = row.extras;
-        for (name, value) in row.columns {
-            if properties.contains_key(&name) {
-                continue;
-            }
-            let json_value = match value {
-                ColumnValue::String(val) => Value::String(val),
-                ColumnValue::Integer(val) => Value::from(val),
-                ColumnValue::Float(val) => Value::from(val),
-                ColumnValue::Json(val) => val,
-            };
-            properties.insert(name, json_value);
-        }
-
-        let geometry = geojson::Geometry::from(&row.geometry);
-        let feature = Feature {
-            bbox: None,
-            geometry: Some(geometry),
-            id: None,
-            properties: Some(properties),
-            foreign_members: None,
-        };
-
-        let geojson = GeoJson::Feature(feature);
-        serde_json::to_writer(&mut self.writer, &geojson)?;
-        writeln!(self.writer)?;
+        self.line.clear();
+        write_line(&mut self.line, row)?;
+        // Whole lines only: the buffer never splits a single `write_all`.
+        self.writer.write_all(&self.line)?;
         Ok(())
     }
 
@@ -60,11 +66,21 @@ impl DataSink for GeoJsonlSink {
         self.writer.flush()?;
         Ok(())
     }
+
+    fn batch_encoder(&self) -> Option<Arc<dyn BatchEncoder>> {
+        Some(Arc::new(GeoJsonlEncoder))
+    }
+
+    fn write_encoded(&mut self, batch: EncodedBatch) -> Result<()> {
+        self.writer.write_all(&expect_bytes(batch)?)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sinks::ColumnValue;
     use geo_types::{LineString, Point, Polygon};
     use serde_json::Map;
     use std::collections::HashMap;

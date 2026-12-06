@@ -1,13 +1,17 @@
-use super::{ColumnSpec, ColumnValue, DataSink, FeatureRow};
-use anyhow::{Context, Result};
+use super::{
+    expect_bytes, BatchEncoder, ColumnSpec, ColumnValue, DataSink, EncodedBatch, EncodedPayload,
+    FeatureRow, BYTE_SINK_BUFFER, STDOUT_SINK_BUFFER,
+};
+use anyhow::{anyhow, Context, Result};
 use geozero::ToWkt;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 pub struct CsvWktSink {
-    writer: csv::Writer<BufWriter<Box<dyn Write + Send>>>,
-    columns: Vec<ColumnSpec>,
+    writer: BufWriter<Box<dyn Write + Send>>,
+    columns: Arc<[ColumnSpec]>,
     header_written: bool,
 }
 
@@ -15,26 +19,23 @@ impl CsvWktSink {
     pub fn new<P: AsRef<Path>>(path: P, columns: Vec<ColumnSpec>) -> Result<Self> {
         let file = File::create(path.as_ref())
             .with_context(|| format!("Failed to create CSV file: {:?}", path.as_ref()))?;
-        let writer =
-            csv::Writer::from_writer(BufWriter::new(Box::new(file) as Box<dyn Write + Send>));
         Ok(Self {
-            writer,
-            columns,
+            writer: BufWriter::with_capacity(BYTE_SINK_BUFFER, Box::new(file)),
+            columns: columns.into(),
             header_written: false,
         })
     }
 
     pub fn stdout(columns: Vec<ColumnSpec>) -> Result<Self> {
-        let writer = csv::Writer::from_writer(BufWriter::new(
-            Box::new(std::io::stdout()) as Box<dyn Write + Send>
-        ));
         Ok(Self {
-            writer,
-            columns,
+            writer: BufWriter::with_capacity(STDOUT_SINK_BUFFER, Box::new(std::io::stdout())),
+            columns: columns.into(),
             header_written: false,
         })
     }
 
+    /// The header is written with the first feature: an output without
+    /// features is an empty file.
     fn write_header(&mut self) -> Result<()> {
         if self.header_written {
             return Ok(());
@@ -43,20 +44,26 @@ impl CsvWktSink {
         let mut headers: Vec<&str> = self.columns.iter().map(|c| c.name.as_str()).collect();
         headers.push("geometry");
 
-        self.writer.write_record(&headers)?;
+        let mut csv = csv::Writer::from_writer(Vec::new());
+        csv.write_record(&headers)?;
+        self.writer.write_all(&finish_csv(csv)?)?;
         self.header_written = true;
         Ok(())
     }
 }
 
-impl DataSink for CsvWktSink {
-    fn add_feature(&mut self, row: FeatureRow) -> Result<()> {
-        self.write_header()?;
+fn finish_csv(csv: csv::Writer<Vec<u8>>) -> Result<Vec<u8>> {
+    csv.into_inner()
+        .map_err(|error| anyhow!("Failed to finish CSV records: {error}"))
+}
 
-        let mut record: Vec<String> = Vec::with_capacity(self.columns.len() + 1);
-
-        // Write columns in schema order
-        for col in &self.columns {
+/// CSV records (no header) for `rows`, columns in schema order.
+fn encode_records(columns: &[ColumnSpec], rows: Vec<FeatureRow>) -> Result<Vec<u8>> {
+    let mut csv = csv::Writer::from_writer(Vec::new());
+    let mut record: Vec<String> = Vec::with_capacity(columns.len() + 1);
+    for row in rows {
+        record.clear();
+        for col in columns {
             let value = row.columns.get(&col.name);
             let cell = match value {
                 Some(ColumnValue::String(s)) => s.clone(),
@@ -88,12 +95,50 @@ impl DataSink for CsvWktSink {
             .context("Failed to convert geometry to WKT")?;
         record.push(wkt);
 
-        self.writer.write_record(&record)?;
+        csv.write_record(&record)?;
+    }
+    finish_csv(csv)
+}
+
+struct CsvWktEncoder {
+    columns: Arc<[ColumnSpec]>,
+}
+
+impl BatchEncoder for CsvWktEncoder {
+    fn encode(&self, rows: Vec<FeatureRow>) -> Result<EncodedBatch> {
+        let count = rows.len();
+        Ok(EncodedBatch {
+            rows: count,
+            payload: EncodedPayload::Bytes(encode_records(&self.columns, rows)?),
+        })
+    }
+}
+
+impl DataSink for CsvWktSink {
+    fn add_feature(&mut self, row: FeatureRow) -> Result<()> {
+        self.write_header()?;
+        let bytes = encode_records(&self.columns, vec![row])?;
+        self.writer.write_all(&bytes)?;
         Ok(())
     }
 
     fn finish(&mut self) -> Result<()> {
         self.writer.flush()?;
+        Ok(())
+    }
+
+    fn batch_encoder(&self) -> Option<Arc<dyn BatchEncoder>> {
+        Some(Arc::new(CsvWktEncoder {
+            columns: Arc::clone(&self.columns),
+        }))
+    }
+
+    fn write_encoded(&mut self, batch: EncodedBatch) -> Result<()> {
+        if batch.rows == 0 {
+            return Ok(());
+        }
+        self.write_header()?;
+        self.writer.write_all(&expect_bytes(batch)?)?;
         Ok(())
     }
 }

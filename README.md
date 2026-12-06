@@ -101,6 +101,7 @@ OSM ways reference nodes by ID, so Cosmo needs a way to look up node coordinates
 | `--node-cache <PATH>` | Custom cache file path (dense mode only) | Temp file in `$TMPDIR` if set, otherwise `/var/tmp` |
 | `--node-cache-file <PATH>` | Read-only node cache built by `cosmo index-nodes` from the same input; skips node pre-scan and indexing | none |
 | `--node-cache-max-nodes <N>` | Maximum node ID to allocate address space for (dense mode) | 16,000,000,000 |
+| `--selective-memory-mb <MiB>` | On sorted inputs, skip the node cache when the nodes the filters need fit this much RAM (see [service contract](docs/service-contract.md#needed-nodes-strategy)) | 256 |
 
 **Cache Modes:**
 - **auto** - Runs a node ID pre-scan, then selects `memory` for small inputs, `sparse` for sorted sparse ID distributions, or `dense` when direct indexing is smaller or sparse is unavailable. Large inputs whose header declares `Sort.Type_then_ID` (anything written by `osmium sort`, Geofabrik and planet files) are sampled instead of pre-scanned. For a large PBF that is unsorted or does not declare its order, Cosmo says so; sort it with `osmium sort`, or set `--node-cache-mode` explicitly to avoid the initial node pre-scan.
@@ -204,6 +205,8 @@ cosmo convert -i utah-latest.osm.pbf -f config.yaml -o pois.geojsonl \
 
 ## Output Formats
 
+The order of features within an output is not stable across runs when more than one thread is used; `--jobs 1` writes features in input file order.
+
 ### GeoJSON
 Complete FeatureCollection in a single file. Best for small extracts and web mapping.
 
@@ -215,6 +218,8 @@ cosmo convert -i data.osm.pbf -f config.yaml -o - | tippecanoe
 
 ### GeoParquet
 Columnar format with spatial metadata, written according to [GeoParquet 2.0.0](https://geoparquet.org/releases/v2.0.0/). Geometry uses WKB with the native Parquet `GEOMETRY` logical type, WGS 84 longitude/latitude coordinates, and planar edges. The file metadata records the geometry types actually written, including multipolygons and geometry collections. Readers must support GeoParquet 2.0 / Parquet geometry logical types. For older readers, pass `--geoparquet-version 1.1.0` (or set `COSMO_GEOPARQUET_VERSION=1.1.0`) to write legacy WKB without the native logical type. Both versions include accurate geometry-type metadata; the option applies to every table in multi-table exports.
+
+Pages are uncompressed by default. Pass `--parquet-compression snappy`, `zstd` or `zstd:LEVEL` (1-22; bare `zstd` is level 3), or set `COSMO_PARQUET_COMPRESSION`, to compress them; the option applies to every table.
 
 Optional bounding boxes, covering columns, and geospatial statistics are not currently emitted.
 
