@@ -27,12 +27,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::sinks::{encode_block, write_table_batch, EncoderMap, FeatureRow, TableBatch};
+use crate::sinks::{
+    encode_block, write_table_batch, EncoderMap, FeatureRow, TableBatch, TableName,
+};
 
 use super::sink_setup::SinkMap;
 
 /// Rows in output order, each with its table.
-pub(crate) type Rows = Vec<(String, FeatureRow)>;
+pub(crate) type Rows = Vec<(TableName, FeatureRow)>;
 
 /// Produces the rows of one part of a block; see [`BlockWork::Parts`].
 pub(crate) type PartFn = Arc<dyn Fn(usize) -> Result<Rows> + Send + Sync>;
@@ -446,7 +448,7 @@ mod tests {
 
     impl DataSink for Recorder {
         fn add_feature(&mut self, row: FeatureRow) -> Result<()> {
-            let Some(ColumnValue::Integer(id)) = row.columns.get("id") else {
+            let Some(Some(ColumnValue::Integer(id))) = row.columns.first() else {
                 return Err(anyhow!("row without an id"));
             };
             self.0.lock().unwrap().push(*id);
@@ -458,13 +460,13 @@ mod tests {
         }
     }
 
-    fn row(id: i64) -> (String, FeatureRow) {
+    fn row(id: i64) -> (TableName, FeatureRow) {
         let row = FeatureRow {
             geometry: Geometry::Point(Point::new(0.0, 0.0)),
-            columns: HashMap::from([("id".to_string(), ColumnValue::Integer(id))]),
+            columns: vec![Some(ColumnValue::Integer(id))],
             extras: serde_json::Map::new(),
         };
-        ("t".to_string(), row)
+        (TableName::from("t"), row)
     }
 
     /// A writer over one recording table, with a gate of the given limits.

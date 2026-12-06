@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use crate::config::RuntimeConfig;
 use crate::metadata::MetadataAvailability;
 use crate::pipeline::{process_block_collect, process_block_nodes_only_collect, BlockPrefilter};
-use crate::sinks::FeatureRow;
+use crate::sinks::{FeatureRow, TableName};
 
 use super::passes::{
     pass0_scan_relations, pass1_index_nodes, pass2_process, pass_nodes_only, ExtractionInput,
@@ -29,13 +29,8 @@ struct Extraction {
     availability: [bool; 4],
 }
 
-fn normalized(table: String, row: FeatureRow) -> String {
-    let mut columns: Vec<String> = row
-        .columns
-        .iter()
-        .map(|(name, value)| format!("{name}={value:?}"))
-        .collect();
-    columns.sort();
+fn normalized(table: TableName, row: FeatureRow) -> String {
+    let columns = &row.columns;
     format!(
         "{table}|{:?}|{columns:?}|{}",
         row.geometry,
@@ -219,7 +214,10 @@ struct Recorder(Arc<Mutex<Vec<String>>>);
 
 impl crate::sinks::DataSink for Recorder {
     fn add_feature(&mut self, row: FeatureRow) -> anyhow::Result<()> {
-        self.0.lock().unwrap().push(normalized(String::new(), row));
+        self.0
+            .lock()
+            .unwrap()
+            .push(normalized(TableName::from(""), row));
         Ok(())
     }
 

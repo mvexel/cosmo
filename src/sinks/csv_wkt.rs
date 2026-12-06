@@ -57,14 +57,15 @@ fn finish_csv(csv: csv::Writer<Vec<u8>>) -> Result<Vec<u8>> {
         .map_err(|error| anyhow!("Failed to finish CSV records: {error}"))
 }
 
-/// CSV records (no header) for `rows`, columns in schema order.
+/// CSV records (no header) for `rows`, columns in schema order: the order of
+/// a row's values.
 fn encode_records(columns: &[ColumnSpec], rows: Vec<FeatureRow>) -> Result<Vec<u8>> {
     let mut csv = csv::Writer::from_writer(Vec::new());
     let mut record: Vec<String> = Vec::with_capacity(columns.len() + 1);
     for row in rows {
         record.clear();
-        for col in columns {
-            let value = row.columns.get(&col.name);
+        for (index, col) in columns.iter().enumerate() {
+            let value = row.columns.get(index).and_then(Option::as_ref);
             let cell = match value {
                 Some(ColumnValue::String(s)) => s.clone(),
                 Some(ColumnValue::Integer(i)) => i.to_string(),
@@ -149,7 +150,7 @@ impl DataSink for CsvWktSink {
 mod tests {
     use super::*;
     use crate::config::ColumnType;
-    use crate::sinks::Cardinality;
+    use crate::sinks::{positional, Cardinality};
     use geo_types::{LineString, Point, Polygon};
     use serde_json::Map;
     use std::collections::HashMap;
@@ -177,7 +178,7 @@ mod tests {
         columns.insert("value".to_string(), ColumnValue::Integer(value));
         FeatureRow {
             geometry: geo_types::Geometry::Point(point),
-            columns,
+            columns: positional(&["name", "value"], columns),
             extras: Map::new(),
         }
     }
@@ -256,7 +257,7 @@ mod tests {
 
         let row = FeatureRow {
             geometry: geo_types::Geometry::LineString(line),
-            columns,
+            columns: positional(&["name", "value"], columns),
             extras: Map::new(),
         };
 
@@ -291,7 +292,7 @@ mod tests {
 
         let row = FeatureRow {
             geometry: geo_types::Geometry::Polygon(polygon),
-            columns,
+            columns: positional(&["name", "value"], columns),
             extras: Map::new(),
         };
 
@@ -326,7 +327,7 @@ mod tests {
 
         let row = FeatureRow {
             geometry: geo_types::Geometry::Point(point),
-            columns: cols,
+            columns: positional(&["name", "missing"], cols),
             extras: Map::new(),
         };
 

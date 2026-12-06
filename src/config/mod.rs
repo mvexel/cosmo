@@ -700,8 +700,9 @@ impl CompiledConfig {
 }
 
 pub struct CompiledTable {
-    #[allow(dead_code)]
-    pub name: String,
+    /// The table's key in [`CompiledConfig::tables`]. Rows carry it (or a
+    /// copy), and are routed to the table's sink by it.
+    pub name: Arc<str>,
     pub filter: FilterAst,
     /// `filter.uses_metadata()`, computed once: the extraction passes ask for
     /// every element.
@@ -711,22 +712,27 @@ pub struct CompiledTable {
     /// which is then true of every untagged element; the extraction passes
     /// skip those without evaluating anything.
     pub may_match_untagged: bool,
+    /// Sorted by name: the order of the columns in the output, and of the
+    /// values in a row (`FeatureRow::columns`). Rows carry no names, so the
+    /// sinks rely on this order; build tables with [`CompiledTable::new`].
     pub columns: Vec<CompiledColumn>,
     pub geometry: GeometryConfig,
 }
 
 impl CompiledTable {
-    /// Build a table, deriving the fields that are computed from the filter.
+    /// Build a table, deriving the fields that are computed from the filter
+    /// and putting the columns in output order (by name).
     pub fn new(
         name: String,
         filter: FilterAst,
-        columns: Vec<CompiledColumn>,
+        mut columns: Vec<CompiledColumn>,
         geometry: GeometryConfig,
     ) -> Self {
+        columns.sort_by(|a, b| a.name.cmp(&b.name));
         let filter_uses_metadata = filter.uses_metadata();
         let no_tags: &[(&str, &str)] = &[];
         Self {
-            name,
+            name: name.into(),
             filter_uses_metadata,
             may_match_untagged: filter_uses_metadata
                 || crate::dsl::evaluate_filter(&filter, no_tags),
@@ -1339,12 +1345,16 @@ table:
         let config = FiltersConfig::load(file.path()).unwrap().compile().unwrap();
         let table = config.tables.get("constants").unwrap();
 
+        // A compiled table has its columns in output order: by name.
+        let names: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["count", "payload", "ratio", "source"]);
+        assert_eq!(&*table.name, "constants");
         assert!(matches!(
-            table.columns[0].source,
+            table.columns[3].source,
             ColumnSource::ConstString(ref value) if value == "cosmo"
         ));
         assert!(matches!(
-            table.columns[1].source,
+            table.columns[0].source,
             ColumnSource::ConstInteger(42)
         ));
         assert!(matches!(
@@ -1352,7 +1362,7 @@ table:
             ColumnSource::ConstFloat(value) if value == 3.5
         ));
         assert!(matches!(
-            table.columns[3].source,
+            table.columns[1].source,
             ColumnSource::ConstJson(ref value) if value["kind"] == "fixed"
         ));
     }

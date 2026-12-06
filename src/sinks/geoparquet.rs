@@ -250,8 +250,9 @@ impl GeoParquetEncoder {
             .collect();
         let mut json = Vec::new();
         for row in rows {
-            for (col, builder) in self.columns.iter().zip(&mut builders) {
-                let value = row.columns.get(&col.name);
+            // A row's values are in the order of the sink's columns.
+            for (index, (col, builder)) in self.columns.iter().zip(&mut builders).enumerate() {
+                let value = row.columns.get(index).and_then(Option::as_ref);
                 match builder {
                     // A JSON value (`tags`, `meta`, `refs`, a JSON `const:`)
                     // is written as its compact text: what GeoJSON embeds.
@@ -1187,6 +1188,7 @@ fn value_as_f64(value: Option<&ColumnValue>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sinks::positional;
     use arrow_array::BinaryArray;
     use geo_types::{LineString, Point, Polygon};
     use serde_json::Map;
@@ -1261,7 +1263,7 @@ mod tests {
         for geometry in &geometries {
             sink.add_feature(FeatureRow {
                 geometry: geometry.clone(),
-                columns: HashMap::new(),
+                columns: Vec::new(),
                 extras: Map::new(),
             })
             .unwrap();
@@ -1426,12 +1428,16 @@ mod tests {
         });
         let nested = json!({"b": [1, 2.5, {"z": null, "a": [true, "x"]}], "a": {"k": {}}});
 
+        let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
         let row = |values: Vec<(&str, ColumnValue)>| FeatureRow {
             geometry: geo_types::Geometry::Point(Point::new(0.0, 0.0)),
-            columns: values
-                .into_iter()
-                .map(|(name, value)| (name.to_string(), value))
-                .collect(),
+            columns: positional(
+                &names,
+                values
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value))
+                    .collect(),
+            ),
             extras: Map::new(),
         };
         let rows = vec![
@@ -1578,7 +1584,7 @@ mod tests {
 
         let row = FeatureRow {
             geometry: geo_types::Geometry::Point(Point::new(0.0, 0.0)),
-            columns: HashMap::new(),
+            columns: Vec::new(),
             extras: Map::new(),
         };
 
@@ -1601,7 +1607,7 @@ mod tests {
         );
         let row = FeatureRow {
             geometry: geo_types::Geometry::Point(Point::new(0.0, 0.0)),
-            columns: HashMap::new(),
+            columns: Vec::new(),
             extras,
         };
 
@@ -1634,7 +1640,7 @@ mod tests {
 
         let row = FeatureRow {
             geometry: geo_types::Geometry::Point(point),
-            columns: col_map,
+            columns: positional(&["name"], col_map),
             extras: Map::new(),
         };
 
@@ -1666,7 +1672,7 @@ mod tests {
 
         let row = FeatureRow {
             geometry: geo_types::Geometry::LineString(line),
-            columns: col_map,
+            columns: positional(&["highway"], col_map),
             extras: Map::new(),
         };
 
@@ -1703,7 +1709,7 @@ mod tests {
 
         let row = FeatureRow {
             geometry: geo_types::Geometry::Polygon(polygon),
-            columns: col_map,
+            columns: positional(&["building"], col_map),
             extras: Map::new(),
         };
 
@@ -1742,7 +1748,7 @@ mod tests {
 
         let row = FeatureRow {
             geometry: geo_types::Geometry::Point(point),
-            columns: col_map,
+            columns: positional(&["name", "population", "area"], col_map),
             extras: Map::new(),
         };
 
@@ -1775,7 +1781,7 @@ mod tests {
 
         let row = FeatureRow {
             geometry: geo_types::Geometry::Point(point),
-            columns: col_map,
+            columns: positional(&["name", "population"], col_map),
             extras: Map::new(),
         };
 
@@ -1799,7 +1805,7 @@ mod tests {
 
         let row = FeatureRow {
             geometry: geo_types::Geometry::Point(point),
-            columns: HashMap::new(),
+            columns: Vec::new(),
             extras,
         };
 
@@ -1856,6 +1862,23 @@ mod tests {
     /// Rows whose geometry column fills several data pages within one test
     /// row group: unique names, a repeated kind, nulls.
     fn pipeline_row(index: usize) -> FeatureRow {
+        let (geometry, columns, extras) = pipeline_values(index);
+        FeatureRow {
+            geometry,
+            columns: positional(&["name", "kind", "id", "height"], columns),
+            extras,
+        }
+    }
+
+    /// The geometry, the values by column name and the extras of
+    /// [`pipeline_row`].
+    fn pipeline_values(
+        index: usize,
+    ) -> (
+        geo_types::Geometry<f64>,
+        HashMap<String, ColumnValue>,
+        Map<String, serde_json::Value>,
+    ) {
         let x = index as f64 * 1e-4;
         let points = 40 + (index * 37) % 160;
         let line: Vec<(f64, f64)> = (0..points)
@@ -1885,11 +1908,7 @@ mod tests {
         }
         let mut extras = Map::new();
         extras.insert("tags".to_string(), serde_json::json!({ "ref": index }));
-        FeatureRow {
-            geometry,
-            columns,
-            extras,
-        }
+        (geometry, columns, extras)
     }
 
     /// The same rows through a plain `ArrowWriter`, `batch` rows per call.
@@ -2037,8 +2056,7 @@ mod tests {
     }
 
     fn encoding_row(index: usize) -> FeatureRow {
-        let mut row = pipeline_row(index);
-        let columns = &mut row.columns;
+        let (geometry, mut columns, extras) = pipeline_values(index);
         // Some IDs are missing, one repeats, and they are not all ascending.
         columns.remove("id");
         if index % 11 != 0 {
@@ -2081,7 +2099,15 @@ mod tests {
                 ColumnValue::String(format!(r#"{{"building":"{building}"}}"#)),
             );
         }
-        row
+        let names: Vec<String> = encoding_columns()
+            .into_iter()
+            .map(|column| column.name)
+            .collect();
+        FeatureRow {
+            geometry,
+            columns: positional(&names, columns),
+            extras,
+        }
     }
 
     /// The rows as the writer's own default encodings store them, which is
@@ -2294,7 +2320,7 @@ mod tests {
             columns.insert("kind".to_string(), ColumnValue::String(kind));
             sink.add_feature(FeatureRow {
                 geometry: Point::new(index as f64 * 1e-5, 51.0).into(),
-                columns,
+                columns: positional(&["id", "kind"], columns),
                 extras: Map::new(),
             })
             .unwrap();
@@ -2395,7 +2421,7 @@ mod tests {
             columns.insert("id".to_string(), ColumnValue::Integer(index as i64));
             sink.add_feature(FeatureRow {
                 geometry: Point::new(index as f64 * 1e-5, 51.0).into(),
-                columns,
+                columns: positional(&["id"], columns),
                 extras: Map::new(),
             })
             .unwrap();

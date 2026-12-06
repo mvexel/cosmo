@@ -1399,12 +1399,10 @@ tables:
 
     impl crate::sinks::DataSink for Recorder {
         fn add_feature(&mut self, row: FeatureRow) -> Result<()> {
-            let mut columns: Vec<_> = row.columns.iter().collect();
-            columns.sort_by_key(|(name, _)| name.as_str());
             self.0
                 .lock()
                 .unwrap()
-                .push(format!("{:?} {:?}", row.geometry, columns));
+                .push(format!("{:?} {:?}", row.geometry, row.columns));
             Ok(())
         }
 

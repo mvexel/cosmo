@@ -7,7 +7,7 @@ This project uses a column-first sink contract so all formats share the same dat
 Sinks receive a `FeatureRow`:
 
 - `geometry`: `geo_types::Geometry<f64>`
-- `columns`: typed values from the filters YAML
+- `columns`: typed values from the filters YAML, one per column of the table in the order of the table's columns (by name), `None` where the element has none; a row carries no column names, so a sink is created with the names or `ColumnSpec`s in that order
 - `extras`: a JSON map for any fields not mapped to columns (e.g., `tags`)
 
 Types are defined in `src/sinks/mod.rs`:

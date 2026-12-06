@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use clap::{builder::PossibleValue, ValueEnum};
 use geo_types::Geometry;
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{Map, Value};
 use std::any::Any;
 use std::collections::HashMap;
@@ -157,10 +158,19 @@ pub struct ColumnSpec {
     pub cardinality: Cardinality,
 }
 
+/// The name of the table a row belongs to. Shared by the rows of a block,
+/// so that naming the table of a row allocates nothing.
+pub type TableName = Arc<str>;
+
 #[derive(Clone, Debug)]
 pub struct FeatureRow {
     pub geometry: Geometry<f64>,
-    pub columns: HashMap<String, ColumnValue>,
+    /// One value for each column of the row's table, in the order of the
+    /// table's columns (`CompiledTable::columns`, which is the order of the
+    /// [`ColumnSpec`]s or names its sink was created with); `None` where
+    /// the element has no value. The names are the sink's: a row carries
+    /// none.
+    pub columns: Vec<Option<ColumnValue>>,
     pub extras: Map<String, Value>,
 }
 
@@ -234,10 +244,10 @@ pub type EncoderMap = HashMap<String, Option<Arc<dyn BatchEncoder>>>;
 /// Split a block's rows by table (keeping their order within each table) and
 /// encode each group with its table's encoder. Runs on worker threads.
 pub fn encode_block(
-    rows: Vec<(String, FeatureRow)>,
+    rows: Vec<(TableName, FeatureRow)>,
     encoders: &EncoderMap,
 ) -> Result<Vec<(String, TableBatch)>> {
-    let mut groups: Vec<(String, Vec<FeatureRow>)> = Vec::new();
+    let mut groups: Vec<(TableName, Vec<FeatureRow>)> = Vec::new();
     let mut current = 0;
     for (table, row) in rows {
         if groups.get(current).is_none_or(|(name, _)| *name != table) {
@@ -255,6 +265,7 @@ pub fn encode_block(
     groups
         .into_iter()
         .map(|(table, rows)| {
+            let table = String::from(&*table);
             let batch = match encoders.get(&table) {
                 Some(Some(encoder)) => TableBatch::Encoded(
                     encoder
@@ -303,40 +314,129 @@ pub(crate) fn expect_bytes(batch: EncodedBatch) -> Result<Vec<u8>> {
     }
 }
 
-/// Merge typed columns into the extras map: the `properties` of a GeoJSON
-/// feature. Extras win over a column of the same name.
-pub(crate) fn merge_properties(
-    extras: Map<String, Value>,
-    columns: HashMap<String, ColumnValue>,
-) -> Map<String, Value> {
-    let mut properties = extras;
-    for (name, value) in columns {
-        if properties.contains_key(&name) {
-            continue;
-        }
-        let json_value = match value {
-            ColumnValue::String(val) => Value::String(val),
-            ColumnValue::Integer(val) => Value::from(val),
-            ColumnValue::Float(val) => Value::from(val),
-            ColumnValue::Json(val) => val,
-        };
-        properties.insert(name, json_value);
+/// The column names of a table, for the sinks that write a row's columns as
+/// the `properties` of a GeoJSON feature. Made once per sink.
+#[derive(Debug, Default)]
+pub struct PropertyNames {
+    /// In row order: `names[i]` is the name of `FeatureRow::columns[i]`.
+    names: Vec<String>,
+    /// Indices into `names`, sorted by name: the order of the keys of a JSON
+    /// object as `serde_json` writes one. Names are distinct (the
+    /// configuration rejects duplicates).
+    sorted: Vec<usize>,
+}
+
+impl PropertyNames {
+    pub fn new(names: Vec<String>) -> Self {
+        let mut sorted: Vec<usize> = (0..names.len()).collect();
+        sorted.sort_by(|&a, &b| names[a].cmp(&names[b]));
+        Self { names, sorted }
     }
-    properties
+}
+
+impl Serialize for ColumnValue {
+    /// As the JSON value of the same content: a float that is not finite is
+    /// `null`.
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            ColumnValue::String(value) => serializer.serialize_str(value),
+            ColumnValue::Integer(value) => serializer.serialize_i64(*value),
+            ColumnValue::Float(value) if value.is_finite() => serializer.serialize_f64(*value),
+            ColumnValue::Float(_) => serializer.serialize_unit(),
+            ColumnValue::Json(value) => value.serialize(serializer),
+        }
+    }
+}
+
+/// The `properties` of a GeoJSON feature: the extras and the typed columns
+/// that have a value, as one object with its keys in order. Extras win over
+/// a column of the same name. Written from the row as it is: no map of the
+/// merged properties is built.
+struct Properties<'a> {
+    names: &'a PropertyNames,
+    row: &'a FeatureRow,
+}
+
+impl Serialize for Properties<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        // Both sides are sorted by key: a merge keeps the object sorted.
+        let mut extras = self.row.extras.iter().peekable();
+        for &index in &self.names.sorted {
+            let Some(Some(value)) = self.row.columns.get(index) else {
+                continue;
+            };
+            let name = self.names.names[index].as_str();
+            while let Some((key, extra)) = extras.next_if(|(key, _)| key.as_str() < name) {
+                map.serialize_entry(key, extra)?;
+            }
+            if extras.peek().is_some_and(|(key, _)| key.as_str() == name) {
+                continue;
+            }
+            map.serialize_entry(name, value)?;
+        }
+        for (key, extra) in extras {
+            map.serialize_entry(key, extra)?;
+        }
+        map.end()
+    }
+}
+
+/// A GeoJSON `Feature` of one row: what `geojson::Feature` writes for the
+/// row's geometry and properties, and nothing else.
+pub(crate) struct RowFeature<'a> {
+    geometry: ::geojson::Geometry,
+    properties: Properties<'a>,
+}
+
+impl<'a> RowFeature<'a> {
+    pub(crate) fn new(names: &'a PropertyNames, row: &'a FeatureRow) -> Self {
+        Self {
+            geometry: ::geojson::Geometry::from(&row.geometry),
+            properties: Properties { names, row },
+        }
+    }
+}
+
+impl Serialize for RowFeature<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("type", "Feature")?;
+        map.serialize_entry("geometry", &self.geometry)?;
+        map.serialize_entry("properties", &self.properties)?;
+        map.end()
+    }
 }
 
 /// Serialize one row as a GeoJSON `Feature` object (no trailing newline).
-pub(crate) fn write_geojson_feature(out: &mut Vec<u8>, row: FeatureRow) -> Result<()> {
-    let geometry = ::geojson::Geometry::from(&row.geometry);
-    let feature = ::geojson::Feature {
-        bbox: None,
-        geometry: Some(geometry),
-        id: None,
-        properties: Some(merge_properties(row.extras, row.columns)),
-        foreign_members: None,
-    };
-    serde_json::to_writer(out, &::geojson::GeoJson::Feature(feature))?;
+pub(crate) fn write_geojson_feature(
+    out: &mut Vec<u8>,
+    names: &PropertyNames,
+    row: &FeatureRow,
+) -> Result<()> {
+    serde_json::to_writer(out, &RowFeature::new(names, row))?;
     Ok(())
+}
+
+/// For tests: the values of a row given by name, in the order of `names`
+/// (the order of the columns its sink was created with).
+#[cfg(test)]
+pub(crate) fn positional<S: AsRef<str>>(
+    names: &[S],
+    mut named: HashMap<String, ColumnValue>,
+) -> Vec<Option<ColumnValue>> {
+    let values = names
+        .iter()
+        .map(|name| named.remove(name.as_ref()))
+        .collect();
+    assert!(named.is_empty(), "values of unknown columns: {named:?}");
+    values
+}
+
+/// For tests: owned column names.
+#[cfg(test)]
+pub(crate) fn owned_names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
 }
 
 #[cfg(test)]
@@ -368,10 +468,13 @@ mod tests {
         extras.insert("tags".to_string(), serde_json::json!({ "k": index }));
         FeatureRow {
             geometry,
-            columns,
+            columns: positional(NAMES, columns),
             extras,
         }
     }
+
+    /// The columns of [`row`], in row order.
+    const NAMES: &[&str] = &["name", "value"];
 
     fn columns() -> Vec<ColumnSpec> {
         vec![
@@ -422,9 +525,15 @@ mod tests {
 
     #[test]
     fn encoded_batches_write_the_same_bytes_as_rows() {
-        assert_batches_match_rows(|path| Box::new(GeoJsonlSink::new(path).unwrap()));
-        assert_batches_match_rows(|path| Box::new(GeoJsonSink::new(path).unwrap()));
-        assert_batches_match_rows(|path| Box::new(MapRouletteSink::new(path).unwrap()));
+        assert_batches_match_rows(|path| {
+            Box::new(GeoJsonlSink::new(path, owned_names(NAMES)).unwrap())
+        });
+        assert_batches_match_rows(|path| {
+            Box::new(GeoJsonSink::new(path, owned_names(NAMES)).unwrap())
+        });
+        assert_batches_match_rows(|path| {
+            Box::new(MapRouletteSink::new(path, owned_names(NAMES)).unwrap())
+        });
         assert_batches_match_rows(|path| Box::new(CsvWktSink::new(path, columns()).unwrap()));
         for properties in [false, true] {
             assert_batches_match_rows(|path| {
@@ -446,11 +555,114 @@ mod tests {
         });
     }
 
+    /// What the sinks wrote before rows were positional: the columns merged
+    /// into the extras as a JSON map (extras win), inside a
+    /// `geojson::Feature`.
+    fn feature_by_map(names: &[&str], row: &FeatureRow) -> Vec<u8> {
+        let mut properties = row.extras.clone();
+        for (name, value) in names.iter().zip(&row.columns) {
+            let Some(value) = value else { continue };
+            if properties.contains_key(*name) {
+                continue;
+            }
+            let value = match value.clone() {
+                ColumnValue::String(value) => Value::String(value),
+                ColumnValue::Integer(value) => Value::from(value),
+                ColumnValue::Float(value) => Value::from(value),
+                ColumnValue::Json(value) => value,
+            };
+            properties.insert(name.to_string(), value);
+        }
+        let feature = ::geojson::Feature {
+            bbox: None,
+            geometry: Some(::geojson::Geometry::from(&row.geometry)),
+            id: None,
+            properties: Some(properties),
+            foreign_members: None,
+        };
+        serde_json::to_vec(&::geojson::GeoJson::Feature(feature)).unwrap()
+    }
+
+    #[test]
+    fn a_feature_written_from_the_row_is_the_feature_of_the_merged_map() {
+        // Not in name order; `tags` and `a` are also extras in some rows.
+        let names = [
+            "tags", "zeta", "a", "name", "Name", "é", "n", "ratio", "json",
+        ];
+        let property_names = PropertyNames::new(owned_names(&names));
+        let values = |seed: usize| -> Vec<Option<ColumnValue>> {
+            let all = [
+                ColumnValue::String("from column".to_string()),
+                ColumnValue::String(format!("z\"{seed}\"\n\u{1}")),
+                ColumnValue::Integer(-(seed as i64)),
+                ColumnValue::String("é, ü".to_string()),
+                ColumnValue::Integer(i64::MIN),
+                ColumnValue::Float(seed as f64 / 7.0),
+                ColumnValue::Float([f64::NAN, f64::INFINITY, -0.0, 1e300][seed % 4]),
+                ColumnValue::Float(-1.5e-9),
+                ColumnValue::Json(serde_json::json!({"b": [1, null, {"k": "v"}], "a": 2.5})),
+            ];
+            all.into_iter()
+                .enumerate()
+                // Every subset of the columns over the seeds.
+                .map(|(index, value)| (seed >> index & 1 == 1).then_some(value))
+                .collect()
+        };
+        for seed in 0..512 {
+            let mut extras = Map::new();
+            match seed % 5 {
+                0 => {}
+                1 => {
+                    extras.insert("tags".to_string(), serde_json::json!({ "k": seed }));
+                }
+                2 => {
+                    extras.insert("a".to_string(), Value::Null);
+                    extras.insert("zz".to_string(), Value::from(seed));
+                }
+                3 => {
+                    extras.insert("B".to_string(), Value::Bool(true));
+                    extras.insert("m".to_string(), Value::from("between"));
+                }
+                _ => {
+                    extras.insert("é".to_string(), Value::from(1.25));
+                    extras.insert("0".to_string(), Value::from("first"));
+                }
+            }
+            let row = FeatureRow {
+                geometry: row(seed).geometry,
+                columns: values(seed),
+                extras,
+            };
+            let mut written = Vec::new();
+            write_geojson_feature(&mut written, &property_names, &row).unwrap();
+            let expected = feature_by_map(&names, &row);
+            assert_eq!(
+                String::from_utf8(written).unwrap(),
+                String::from_utf8(expected).unwrap(),
+                "seed {seed}"
+            );
+        }
+
+        // A row with fewer values than names, or more, is written as far as
+        // both go.
+        let short = FeatureRow {
+            geometry: row(0).geometry,
+            columns: vec![None, Some(ColumnValue::Integer(1))],
+            extras: Map::new(),
+        };
+        let mut written = Vec::new();
+        write_geojson_feature(&mut written, &property_names, &short).unwrap();
+        assert_eq!(written, feature_by_map(&names, &short));
+        let mut written = Vec::new();
+        write_geojson_feature(&mut written, &PropertyNames::default(), &short).unwrap();
+        assert_eq!(written, feature_by_map(&[], &short));
+    }
+
     struct RowsOnly(Vec<i64>);
 
     impl DataSink for RowsOnly {
         fn add_feature(&mut self, row: FeatureRow) -> Result<()> {
-            if let Some(ColumnValue::Integer(value)) = row.columns.get("value") {
+            if let Some(Some(ColumnValue::Integer(value))) = row.columns.get(1) {
                 self.0.push(*value);
             }
             Ok(())
@@ -464,7 +676,7 @@ mod tests {
     #[test]
     fn encode_block_groups_rows_by_table_in_order() {
         let jsonl = NamedTempFile::new().unwrap();
-        let mut encoded_sink = GeoJsonlSink::new(jsonl.path()).unwrap();
+        let mut encoded_sink = GeoJsonlSink::new(jsonl.path(), owned_names(NAMES)).unwrap();
         let mut plain_sink = RowsOnly(Vec::new());
         assert!(plain_sink.batch_encoder().is_none());
         let encoders: EncoderMap = HashMap::from([
@@ -473,7 +685,7 @@ mod tests {
         ]);
 
         let rows = [("a", 0), ("b", 1), ("b", 2), ("a", 3), ("b", 4)]
-            .map(|(table, index)| (table.to_string(), row(index)))
+            .map(|(table, index)| (TableName::from(table), row(index)))
             .to_vec();
         let batches = encode_block(rows, &encoders).unwrap();
         assert_eq!(batches.len(), 2);

@@ -1022,7 +1022,7 @@ struct NodeRead<'a> {
 const HEARTBEAT_SKIPPED_BLOCKS: u64 = 256;
 
 type BlockRuns = Vec<(usize, NodeIdRun)>;
-type Rows = Vec<(String, crate::sinks::FeatureRow)>;
+type Rows = Vec<(crate::sinks::TableName, crate::sinks::FeatureRow)>;
 
 impl NodeRead<'_> {
     /// Read the node section and return its node ID statistics.
@@ -1437,12 +1437,10 @@ mod tests {
 
     impl DataSink for Collect {
         fn add_feature(&mut self, row: FeatureRow) -> Result<()> {
-            let mut columns: Vec<_> = row.columns.iter().collect();
-            columns.sort_by(|a, b| a.0.cmp(b.0));
             self.0
                 .lock()
                 .unwrap()
-                .push(format!("{:?} {:?}", row.geometry, columns));
+                .push(format!("{:?} {:?}", row.geometry, row.columns));
             Ok(())
         }
 
