@@ -658,4 +658,51 @@ mod tests {
         assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(!rows.contains(&62));
     }
+
+    #[test]
+    fn a_sink_failing_mid_run_ends_the_pass_without_leaving_threads_waiting() {
+        use crate::failure::{classify, FailureClass};
+        use crate::sinks::GeoParquetSink;
+
+        // A GeoParquet table whose second row group fails on its encoder
+        // thread, behind a backlog and a gate that make the writer thread
+        // and the workers wait at every step.
+        let file = tempfile::NamedTempFile::with_suffix(".parquet").unwrap();
+        let sink = GeoParquetSink::for_pipeline_test(file.path(), Vec::new(), 50, 2, 1)
+            .unwrap()
+            .with_batch_size(10)
+            .failing_at_row_group(1);
+        let sink: Box<dyn DataSink> = Box::new(sink);
+        let encoders = EncoderMap::from([("t".to_string(), sink.batch_encoder())]);
+        let sinks = SinkMap::from([("t".to_string(), Arc::new(Mutex::new(sink)))]);
+        let writer = SinkWriter::spawn_with(sinks, encoders, "test", 2, 1).unwrap();
+
+        // 2,000 rows: forty row groups if nothing failed.
+        let failures = AtomicUsize::new(0);
+        let next = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| loop {
+                    let seq = next.fetch_add(1, Ordering::Relaxed);
+                    if seq >= 400 {
+                        break;
+                    }
+                    let rows = (0..5).map(|k| row((seq * 5 + k) as i64)).collect();
+                    if writer.sender().commit_block(seq, || Ok(rows)).is_err() {
+                        failures.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                });
+            }
+        });
+        let error = writer
+            .finish(failures.load(Ordering::Relaxed) > 0)
+            .expect_err("the sink failed");
+        assert!(
+            format!("{error:#}").contains("injected row group failure"),
+            "{error:#}"
+        );
+        // As any other failure inside a sink that is not an I/O error.
+        assert_eq!(classify(&error), FailureClass::Internal);
+    }
 }
