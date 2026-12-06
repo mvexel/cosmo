@@ -8,13 +8,17 @@ Sinks receive a `FeatureRow`:
 
 - `geometry`: `geo_types::Geometry<f64>`
 - `columns`: typed values from the filters YAML, one per column of the table in the order of the table's columns (by name), `None` where the element has none; a row carries no column names, so a sink is created with the names or `ColumnSpec`s in that order
-- `extras`: a JSON map for any fields not mapped to columns (e.g., `tags`)
+- `extras`: a JSON map for any fields not mapped to columns; today that is the `tags` object of `--all-tags`, and it is empty otherwise
 
 Types are defined in `src/sinks/mod.rs`:
 
 - `ColumnValue` (`String`, `Integer`, `Float`, `Json`)
-- `FeatureRow`
+- `FeatureRow` (`geometry`, `columns: Vec<Option<ColumnValue>>`, `extras`)
+- `ColumnSpec` (`name`, `col_type`, `cardinality`): what a sink that writes a schema (GeoParquet, CSV) is created with, one per column in row order
+- `PropertyNames`: what the sinks that write GeoJSON properties are created with, built from the column names in row order
 - `DataSink` trait
+
+The order of a table's columns is by name (`CompiledTable::new` sorts them), not the order of the YAML. A sink reads `row.columns[i]` as the value of its `i`-th name or `ColumnSpec`; a test in `src/app/sink_setup.rs` pins that the two are built from the same list.
 
 ## DataSink trait
 
@@ -76,8 +80,13 @@ All built-in sinks do this:
 A byte batch is never split across buffer flushes, so every `write` to the
 output (including stdout) starts and ends on a record boundary.
 
-The channel between workers and the writer holds two batches per worker
-thread; workers block when the writer falls behind, which bounds memory.
+Blocks are written in input order whatever order the workers finish them in.
+A worker waits before it queues a block that is too far ahead of the block the
+writer needs next: more than 4 blocks per worker thread ahead
+(`WINDOW_BLOCKS_PER_THREAD`), or when the finished output waiting for its turn
+exceeds 2 MiB per worker thread, at least 8 MiB (`HELD_BYTES_PER_THREAD`,
+`HELD_BYTES_MIN`). The block that is next in line never waits. That bounds
+memory independently of the number of threads.
 
 ### GeoParquet: row groups on their own threads
 
@@ -126,22 +135,28 @@ queued for it is dropped and nothing waits for it.
 
 The writer thread and its queue live in `src/app/sink_writer.rs`. Any pass that
 produces rows on worker threads should use it rather than its own writer loop:
-`SinkWriter::spawn(sinks, label)`, `writer.sender().send_block(rows)` from the
-workers (it encodes on the calling thread), then `writer.finish(workers_failed)`
-for the per-table feature counts.
+`SinkWriter::spawn(sinks, label)`, then from the workers
+`writer.sender().commit_block(seq, || rows)` with the block's sequence number
+in output order (every number exactly once, also for a block without rows; it
+produces and encodes on the calling thread), or `commit_work` for a block
+that is committed in parts, then `writer.finish(workers_failed)` for the
+per-table feature counts.
 
 ## Behavior
 
 - The core builds `FeatureRow` from tags/columns and optional `meta:*` sources.
 - Sinks choose how to materialize `columns` and `extras`.
-  - GeoJSON merges both into `properties`.
-  - Parquet writes explicit columns and stores `extras` in a JSON `properties` column.
+  - GeoJSON, GeoJSONL and MapRoulette merge both into `properties`, keys in sorted order; an `extras` key wins over a column of the same name.
+  - GeoParquet writes explicit columns, and with `--all-tags` stores `extras` as JSON text in a `properties` column (the column is absent otherwise).
+  - CSV writes explicit columns and a WKT `geometry` column; `extras` get no column of their own (an entry only fills the cell of a declared column of the same name that has no value).
 
 ## Adding a new sink
 
 1) Create a new file in `src/sinks/` (e.g., `flatgeobuf.rs`).
 2) Implement `DataSink` for your type.
 3) Register the module + re-export in `src/sinks/mod.rs`.
-4) Update `OutputFormat` in `src/app/mod.rs` and add a constructor in `init_sink`.
+4) In the same file, add a variant to `OutputFormat`, an entry in `SINK_FORMATS` (canonical name, aliases, extensions) and the variant in `OUTPUT_FORMAT_VARIANTS`.
+5) Add a constructor case to both `init_sink` (single table) and `init_sinks` (one file per table) in `src/app/sink_setup.rs`.
+6) If the format must report something in the `completed` record, document it in `docs/service-contract.md`.
 
 Keep output deterministic and avoid side effects in `add_feature` beyond writing.

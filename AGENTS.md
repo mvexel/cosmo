@@ -1,72 +1,126 @@
 # AGENTS.md - Cosmo Project Overview
 
-> A high-performance Rust CLI tool for converting OSM PBF files to GeoJSON, GeoJSONL, and GeoParquet formats with declarative filtering and geometry transformation.
+> A Rust CLI that converts OSM PBF files to GeoJSON, GeoJSONL, GeoParquet, CSV and MapRoulette task formats, with declarative YAML filtering and CEL expressions.
+
+`CLAUDE.md` is a symlink to this file.
 
 ## Project Summary
 
-**Cosmo** is a command-line tool that processes OpenStreetMap PBF files and exports filtered, transformed geospatial data to multiple output formats. It uses a YAML-based configuration for declarative filtering and column mapping, supports parallel processing with Rayon, and implements multiple node caching strategies optimized for different input sizes.
+**Cosmo** reads one OpenStreetMap PBF file and writes filtered features to one or more tables. A YAML config says which elements to keep, what geometry each becomes and which columns to output. Processing is parallel (Rayon), output is in input order, and a supervising service can run it as a subprocess through a versioned contract.
+
+Commands: `convert`, `validate`, `index-nodes`.
 
 ## Directory Structure
 
 ```
 cosmo/
 ├── src/
-│   ├── main.rs              # CLI entrypoint
+│   ├── main.rs              # CLI entrypoint, global allocator wrapper
 │   ├── events.rs            # Subprocess contract: --json-events records, completion manifest
 │   ├── failure.rs           # Failure classification (input/environment/internal), config diagnostics
+│   ├── oom.rs               # Best-effort out_of_memory record before an allocation-failure abort
+│   ├── resources.rs         # Peak memory reporting
+│   ├── metadata.rs          # Element metadata fields
+│   ├── multipolygon.rs      # Ring assembly for multipolygon/boundary relations
+│   ├── utils.rs
 │   ├── app/
-│   │   └── mod.rs           # CLI argument parsing, application logic
+│   │   ├── cli.rs           # clap argument definitions
+│   │   ├── runner.rs        # process_pbf: orchestrates a convert run
+│   │   ├── cache.rs         # Node cache mode selection (auto rules)
+│   │   ├── sections.rs      # SectionIndex: where nodes/ways/relations sit in the file
+│   │   ├── section_walk.rs  # Parallel header walk that builds the index
+│   │   ├── passes.rs        # Indexing and extraction passes, ordered commit of blocks
+│   │   ├── nodeblock.rs     # Minimal node block decoder (no osmpbf parse)
+│   │   ├── wayblock.rs      # Way block walk and block reduction before parsing
+│   │   ├── waydecode.rs     # Index of a way block: ways read from the inflated bytes, no osmpbf parse
+│   │   ├── selective.rs     # Needed-nodes strategy and its auto decision rule
+│   │   ├── node_cache_file.rs # index-nodes and --node-cache-file
+│   │   ├── sink_setup.rs    # init_sink / init_sinks, column order and cardinality
+│   │   ├── sink_writer.rs   # Writer thread, order gate, SinkSender
+│   │   └── reporting.rs     # Run summaries and warnings
 │   ├── pipeline/
-│   │   └── mod.rs           # PBF processing pipeline logic
-│   ├── config/
-│   │   └── mod.rs           # YAML configuration parsing, filter/geometry/column types
+│   │   ├── mod.rs           # Per-block element processing, way geometry, missing-node policy
+│   │   ├── prefilter.rs     # Block prefilter from the string table
+│   │   ├── way_block.rs     # Borrowed view of an indexed way block for extraction
+│   │   └── way_store.rs     # Compact store of relation member ways
+│   ├── config/mod.rs        # YAML config types, NodeCacheMode, policies
+│   ├── dsl/                 # Filter language: lexer, parser, AST, evaluation
+│   ├── expr/                # CEL expressions for computed columns
+│   ├── mapping/             # Named tag-to-category mappings
 │   ├── sinks/
-│   │   ├── mod.rs           # DataSink trait and shared types
-│   │   ├── geojson.rs       # GeoJSON FeatureCollection output
-│   │   ├── geojsonl.rs      # Newline-delimited GeoJSON (streaming to stdout supported)
-│   │   └── geoparquet.rs    # GeoParquet with Arrow/Parquet integration
+│   │   ├── mod.rs           # OutputFormat, SINK_FORMATS, DataSink trait, FeatureRow, ColumnSpec, batch encoding
+│   │   ├── geojson.rs       # GeoJSON FeatureCollection
+│   │   ├── geojsonl.rs      # Newline-delimited GeoJSON (can stream to stdout)
+│   │   ├── geoparquet.rs    # GeoParquet; row groups encoded on their own threads, per-column encodings
+│   │   ├── csv_wkt.rs       # CSV with a WKT geometry column
+│   │   └── maproulette.rs   # MapRoulette task output
 │   └── storage/
-│       ├── mod.rs           # Node coordinate cache (sparse, dense, memory modes)
-│       └── persisted.rs     # Persisted read-only node cache file (index-nodes / --node-cache-file)
+│       ├── mod.rs           # NodeStoreWriter/Reader: sparse, dense, memory; coordinate packing
+│       ├── compact.rs       # Compact mode (about 6 bytes per node)
+│       ├── compressed.rs    # Block layouts shared by compact mode and persisted caches
+│       └── persisted.rs     # Read-only node cache files
 ├── tests/
-│   ├── pbf_integration.rs   # Integration tests using fixture PBF
+│   ├── pbf_integration.rs   # Integration tests using the fixture PBF
 │   └── service_contract.rs  # Subprocess contract tests (events, manifest, failure classes)
 ├── examples/                # Example filter YAML files
-├── fixture/                 # Test PBF file (library_square.osm.pbf)
+├── fixture/                 # Test PBF (library_square.osm.pbf)
+├── skills/cosmo-filters/    # Agent skill for writing filter configs; its examples are validated by a script
 ├── docs/
+│   ├── filter_yaml_guide.md # User guide to the config format
 │   ├── service-contract.md  # Versioned subprocess contract (--json-events, --manifest)
-│   └── sinks.md             # Documentation for implementing new sinks
-├── Cargo.toml               # Dependencies and project metadata
-└── README.md                # User-facing documentation
+│   ├── sinks.md             # How to implement a sink
+│   ├── releasing.md         # Release procedure
+│   ├── adr/                 # Architecture decision records
+│   └── benchmarks/          # Release benchmark inputs and results
+├── CHANGELOG.md
+├── Cargo.toml
+└── README.md
 ```
+
+Tests that are too large for their module live beside it as `*_tests.rs` (`nodeblock_tests.rs`, `wayblock_tests.rs`, `waydecode_tests.rs`, `prefilter_tests.rs`, `storage/*_tests.rs`).
 
 ## Core Architecture
 
-### Processing Pipeline
+### Processing a `convert` run
 
-1. **Configuration Loading**: Parse YAML filters into `FiltersConfig` struct
-2. **Sink Initialization**: Create output writer based on format
-3. **Relation Scan (Pass 0)**: If any table has `relation: true`, scan relations to collect member way IDs
-4. **Node/Way Indexing (Pass 1)**: Cache node coordinates; if relations enabled, also cache referenced way member refs
-5. **Feature Extraction (Pass 2)**: Parallel block processing with filter matching, relation geometry assembly
-6. **Output**: Stream `FeatureRow` to sink, flush and finalize
+1. **Configuration**: parse the YAML into `FiltersConfig`; compile filters, mappings and expressions.
+2. **Section index**: locate the node, way and relation sections of the input (sorted inputs).
+3. **Strategy**: with `auto`, decide between the normal path and the needed-nodes strategy (`src/app/selective.rs`), and pick a node cache mode (`src/app/cache.rs`).
+4. **Relation scan**: if any table has `relation: true`, collect the member way IDs.
+5. **Node indexing**: fill the node cache (skipped with `--node-cache-file`, and for node-only configs).
+6. **Extraction**: workers decode blocks, apply filters, build geometry and encode rows; blocks are committed in input order. Way blocks are indexed in place (`src/app/waydecode.rs`); a block the index declines is parsed by `osmpbf`, and both paths share `process_way`.
+7. **Output**: the writer thread appends encoded batches to each table's sink, then finishes them.
+
+Output bytes do not depend on `--jobs`. The contract test `output_bytes_do_not_depend_on_jobs` guards this; any change to concurrency must keep it passing.
 
 ### Key Abstractions
 
 | Abstraction | Location | Purpose |
 |-------------|----------|---------|
-| `DataSink` trait | `src/sinks/mod.rs` | Pluggable output format interface |
-| `NodeStoreWriter/Reader` | `src/storage/mod.rs` | Node coordinate caching strategies |
-| `FiltersConfig` | `src/config/mod.rs` | Declarative filter configuration |
-| `FeatureRow` | `src/sinks/mod.rs` | Intermediate representation for output |
-| `FilterExpr` | `src/config/mod.rs` | Recursive filter expression tree |
+| `DataSink` trait, `BatchEncoder` | `src/sinks/mod.rs` | Output format interface; encoding on workers, appending on the writer |
+| `OutputFormat` | `src/sinks/mod.rs` | Formats and their file extensions |
+| `FeatureRow` | `src/sinks/mod.rs` | One feature; column values by position, in the table's column order |
+| `ColumnSpec`, `Cardinality` | `src/sinks/mod.rs` | A table column as sinks see it; cardinality picks the GeoParquet encoding |
+| `NodeStoreWriter/Reader` | `src/storage/mod.rs` | Node coordinate caches |
+| `SectionIndex` | `src/app/sections.rs` | Byte ranges of each element type in the input |
+| `SinkSender`, order gate | `src/app/sink_writer.rs` | Ordered, memory-bounded hand-off to the writer |
+| `WayStore` | `src/pipeline/way_store.rs` | Refs of relation member ways |
+| `FiltersConfig` | `src/config/mod.rs` | Parsed configuration |
+| Filter AST | `src/dsl/` | Filter expression tree and evaluation |
 
 ### Node Cache Modes
 
-- **Auto**: Selects mode based on input file size (default)
-- **Sparse**: Sorted array with binary search - efficient for extracts (<5GB)
-- **Dense**: File indexed by node ID in blocks of 256 IDs, only touched blocks stored - best for planet/continent (≥5GB)
-- **Memory**: In-memory HashMap - no disk usage but high RAM
+- **auto** (default): chooses from the input's node statistics. Small inputs use memory; sorted inputs use sparse, or compact once the sparse cache would reach 512 MiB (`AUTO_COMPACT_MIN_SPARSE_BYTES`); unsorted inputs use dense.
+- **sparse**: sorted array, 16 bytes per node. Requires node IDs sorted in the input.
+- **compact**: block-compressed, about 6 bytes per node. Requires sorted input.
+- **dense**: file indexed by node ID in blocks of 256 IDs; only blocks that receive nodes are stored. Works for unsorted input.
+- **memory**: in-memory map. No disk use, high RAM.
+
+A cache built once with `index-nodes` can be reused across runs with `--node-cache-file`.
+
+Coordinates are stored as 1e-7 degree integers taken from the PBF integers without a floating-point round trip. A node has the same coordinates as a point feature and as a way vertex.
+
+A way that references a node the input does not contain is handled by `--missing-nodes`: `drop` (default), `drop-areas` or `shorten`.
 
 ## Dependencies
 
@@ -74,74 +128,93 @@ Key dependencies (see `Cargo.toml`):
 
 | Crate | Purpose |
 |-------|---------|
-| `osmpbf` | PBF parsing (using async-blob-reader fork) |
-| `rayon` | Parallel iteration for block processing |
-| `crossbeam-channel` | Bounded channels for producer/consumer |
-| `arrow-array`, `parquet` | GeoParquet output with Arrow integration |
-| `geo`, `geo-types`, `geozero` | Geometry types and WKB conversion |
+| `osmpbf` | PBF parsing |
+| `libdeflater`, `flate2` | Block inflate outside osmpbf |
+| `rayon` | Worker pool |
+| `crossbeam-channel` | Bounded channels between workers and writer |
+| `arrow-array`, `arrow-schema`, `arrow-select`, `parquet` | GeoParquet output |
+| `geo`, `geo-types`, `geozero`, `geojson` | Geometry types, WKB/WKT, GeoJSON |
+| `csv` | CSV output |
 | `clap` | CLI parsing with env var support |
-| `serde`, `config` | YAML configuration parsing |
-| `memmap2` | Memory-mapped file I/O for dense cache |
+| `serde`, `serde_yaml`, `serde_json` | Config and record serialization |
+| `memmap2` | Memory-mapped caches |
 | `cel` | Common Expression Language for computed columns |
-| `proj` | Coordinate projection support |
+| `sha2` | Input and cache file hashes |
+| `libc` (unix) | SIGABRT handler for the out-of-memory record |
+
+`libdeflater` and zstd build bundled C sources, so a C compiler is needed.
 
 ## Configuration Reference
 
-Filter YAML structure:
+`docs/filter_yaml_guide.md` is the authoritative guide. Shape:
 
 ```yaml
-tables:
-  <table_name>:
-    filter:
-      # FilterExpr: tag/value matching, any/all/not logic
-    geometry:
-      node: true/false
-      way: linestring/polygon/centroid/false
-      closed_way: polygon/centroid/linestring
-      relation: true/false
-    columns:
-      - name: "<output_column>"
-        source: "tag:<key>" | "meta:<field>" | "tags" | "meta" | "refs" | "expr:<cel expression>" | "const:<value>" | "mapping:<name>"
-        type: "string" | "integer" | "float" | "json"
+mappings:                # optional
+  <mapping_name>:
+    rules:
+      - match: '<filter expression>'
+        value: <category>
+    default: <category>
+
+table:                   # one table; or `tables:` keyed by name for several
+  name: <table_name>
+  filter: '<filter expression>'   # e.g. 'name & amenity=cafe|restaurant'
+  geometry:
+    node: true | false
+    way: linestring | centroid | false
+    closed_way: polygon | linestring | centroid | false
+    relation: true | false        # multipolygon and boundary relations only
+  columns:
+    - name: "<output_column>"
+      source: "tag:<key>" | "meta:<field>" | "tags" | "meta" | "refs" | "expr:<cel expression>" | "const:<value>" | "mapping:<name>"
+      type: "string" | "integer" | "float" | "json"
 ```
+
+Unknown YAML keys are ignored, so a misspelt key validates. `cosmo validate` checks syntax and references only.
 
 ## Coding Conventions
 
 ### Error Handling
-- Use `anyhow::Result` for propagation with `.context()` for error chains
-- Avoid `unwrap()` in production code; use `?` operator
+- Use `anyhow::Result` with `.context()` for error chains.
+- No `unwrap()` in production code; use `?`.
+- Failures are classified in `src/failure.rs`. A new failure path needs a class and, if a service should react to it, a stable code documented in `docs/service-contract.md`.
 
 ### Parallelism
-- Rayon for parallel iteration (`par_bridge()`)
-- Crossbeam channels for producer/consumer patterns
-- `Arc<Mutex<>>` for shared mutable state (sink handle)
+- Rayon for worker parallelism; crossbeam channels between workers and the writer.
+- Never call into Rayon while holding a lock. `HoldsScanState` in `src/app/selective.rs` is a debug guard for this.
+- Output order is input order. Work that is committed out of order must go through the order gate.
+
+### Output compatibility
+- A table's columns are sorted by name in `CompiledTable::new`; rows and sinks rely on that order. Do not build a table's column list any other way.
+- Changes that alter output bytes, a default, or a contract field need a CHANGELOG entry that says so plainly.
+- Contract changes within a schema version must be additive.
 
 ### Testing
-- Unit tests inline in each module (`#[cfg(test)] mod tests`)
-- Integration tests in `tests/` directory
-- Use `tempfile::NamedTempFile` for test file I/O
+- Unit tests inline in each module (`#[cfg(test)] mod tests`), or in a sibling `*_tests.rs` when large.
+- Integration tests in `tests/`.
+- Use `tempfile` for test file I/O.
+- Performance claims need interleaved before/after runs, judged on CPU-seconds and memory as well as wall time, in shuffled order with pauses on machines whose speed depends on the previous run; identity claims need a byte comparison of outputs.
+- A decoder that replaces an `osmpbf` parse needs a differential test against that parse and a test with truncated and corrupted input.
 
 ## Adding Features
 
 ### New Output Format (Sink)
 
-1. Create `src/sinks/<format>.rs`
-2. Implement `DataSink` trait:
-   ```rust
-   fn add_feature(&mut self, row: FeatureRow) -> Result<()>;
-   fn finish(&mut self) -> Result<()>;
-   ```
-3. Add to `src/sinks/mod.rs` (module + re-export)
-4. Add variant to `OutputFormat` enum in `main.rs`
-5. Add constructor case in `init_sink()` function
+See `docs/sinks.md`.
+
+1. Create `src/sinks/<format>.rs` and implement `DataSink` (`add_feature`, `finish`; optionally `batch_encoder` and `write_encoded` so rows are encoded on worker threads).
+2. Add the module and re-export in `src/sinks/mod.rs`.
+3. Add a variant to `OutputFormat` in `src/sinks/mod.rs`, with its extension metadata.
+4. Add the constructor case in `init_sink()` and `init_sinks()` in `src/app/sink_setup.rs`.
 
 ### New Node Cache Mode
 
-1. Add variant to `NodeCacheMode` enum in `src/config/mod.rs`
-2. Implement `NodeStoreWriterImpl` and `NodeStoreReaderImpl` variants
-3. Add constructor in `NodeStoreWriter`
-4. Update `resolve_node_cache_mode()` if auto-selection needed
-5. Add case in `process_pbf()` for mode initialization
+1. Add a variant to `NodeCacheMode` in `src/config/mod.rs` (and its `FromStr`).
+2. Implement the `NodeStoreWriterImpl` and `NodeStoreReaderImpl` variants in `src/storage/mod.rs`.
+3. Add a constructor in `NodeStoreWriter`.
+4. Update `resolve_node_cache_mode()` in `src/app/cache.rs` if `auto` should select it.
+5. Add the mode's initialization in `process_pbf()` in `src/app/runner.rs`.
+6. Cover it in the contract tests that run every node store.
 
 ## Testing
 
@@ -149,33 +222,52 @@ tables:
 # Run all tests
 cargo test
 
-# Run with verbose output
+# Run with output
 cargo test -- --nocapture
 
-# Run specific test
+# Run one test
 cargo test extracts_tree_nodes
 
-# Run integration tests only
+# Integration or contract tests only
 cargo test --test pbf_integration
+cargo test --test service_contract
+
+# Exhaustive coordinate check (slow in debug; about 8 s in release)
+cargo test --release every_fixed_point_value -- --ignored
+
+# Before committing
+cargo fmt --check && cargo clippy --all-targets
 ```
 
 ## CLI Usage
 
 ```bash
-cosmo --input <file.osm.pbf> \
-      --output <output> \
-      --format <geojson|geojsonl|parquet> \
+cosmo convert --input <file.osm.pbf> \
+      --output <file or directory | -> \
       --filters <filters.yaml> \
-      [--node-cache-mode <auto|sparse|dense|memory>] \
-      [--all-tags] \
-      [--verbose]
+      [--format <geojson|geojsonl|geoparquet|csv|maproulette>] \
+      [--jobs <n>] \
+      [--bbox <min_lon,min_lat,max_lon,max_lat>] \
+      [--node-cache-mode <auto|sparse|compact|dense|memory>] \
+      [--node-cache-file <file>] \
+      [--missing-nodes <drop|drop-areas|shorten>] \
+      [--selective-memory-mb <n>] \
+      [--parquet-compression <codec>] [--parquet-row-group-rows <n>] \
+      [--geoparquet-version <version>] \
+      [--all-tags] [--manifest <file>]
+
+cosmo validate [--verbose] <filters.yaml>
+cosmo index-nodes --input <file.osm.pbf> --output <cache file> [--layout <sparse|compressed>]
+cosmo index-nodes --input <file.osm.pbf> --verify <cache file> [--full]
 ```
 
-Environment variables: `COSMO_INPUT`, `COSMO_OUTPUT`, `COSMO_FORMAT`, etc.
+Global options: `--verbose`, `--json-events`. The format is taken from the output extension when `--format` is omitted. Most options have a `COSMO_*` environment variable (`--manifest` and `--json-events` do not); run `cosmo convert --help` for the full list.
 
 ## Performance Notes
 
-- GeoJSONL with `--output -` streams to stdout, enabling `cosmo | tippecanoe` pipelines
-- Sparse mode requires sorted PBF input (`osmium sort`)
-- Dense mode writes 2 KiB per touched block of 256 node IDs (8 bytes/node on a planet, more on extracts whose IDs are scattered)
-- Batch size of 10,000 features for Parquet row groups
+- GeoJSONL with `--output -` streams to stdout, enabling `cosmo | tippecanoe` pipelines.
+- Sparse and compact caches, the section index and the needed-nodes strategy require sorted input (`osmium sort`).
+- GeoParquet: rows are handed to the writer in batches of 10,000; row groups hold 131,072 rows by default (`--parquet-row-group-rows`), encoded and compressed on their own threads. Default compression is zstd level 1. The geometry column and columns distinct by construction (`meta:id`, `meta`, `refs`) are written without a dictionary. JSON columns are written as JSON text.
+- Dense mode writes 2 KiB per touched block of 256 node IDs: about 8 bytes per node on a planet, more on extracts whose IDs are scattered.
+- When profiling, check per-thread CPU before optimizing worker code: large jobs have been limited by a single serial thread more than once (the GeoParquet writer, the compact cache encoder).
+- On the current code about half of CPU is zlib inflate, zstd and kernel I/O. Node cache lookups are the largest remaining part, and their cost is one memory miss per scattered node: search structures, prefetching and batching were measured and do not help; a denser cache does.

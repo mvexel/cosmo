@@ -41,7 +41,7 @@ cosmo is not a straight up conversion tool. You will have to define a **filter d
 
 ### Toilets v1
 
-Let's say we want to extract all toilets from an OSM file. In OSM, toilets [can be](https://wiki.openstreetmap.org/wiki/Tag:amenity%3Dtoilets#How_to_map) either a node with `amenity=toilet` or a closed way with `building=toilet` or `amenity=toilet` tags. Toilets can have a variety of useful attributes, like `toilets:paper_supplied=yes/no`, `toilets:handwashing=yes/no` and `toilets:menstrual_products=yes/limited/no`. You can find a full list of (100+) attributes that mappers have used in combination with `amenity=toilets` on [TagInfo](https://taginfo.openstreetmap.org/tags/amenity=toilets#combinations).
+Let's say we want to extract all toilets from an OSM file. In OSM, toilets [can be](https://wiki.openstreetmap.org/wiki/Tag:amenity%3Dtoilets#How_to_map) either a node with `amenity=toilets` or a closed way with `building=toilets` or `amenity=toilets` tags. Toilets can have a variety of useful attributes, like `toilets:paper_supplied=yes/no`, `toilets:handwashing=yes/no` and `toilets:menstrual_products=yes/limited/no`. You can find a full list of (100+) attributes that mappers have used in combination with `amenity=toilets` on [TagInfo](https://taginfo.openstreetmap.org/tags/amenity=toilets#combinations).
 
 This is a bit overwhelming, so let's start simple and extract just the features `amenity=toilets`:
 
@@ -52,9 +52,9 @@ table:
   columns: []
 ```
 
-This is pretty much the minimally viable declaration. It contains one table with one filter, and one column.
+This is pretty much the minimally viable declaration. It contains one table with one filter, and no columns yet.
 
-- **table**: A `table` is the top level element, and defines one data table. You can have more than one `table` in a declaration. Each `table` becomes a separate output file. A `table` has a name. This becomes the file name.
+- **table**: A `table` is the top level element, and defines one data table. A `table` has a name. With a single table, the output is the file you name with `--output`. To define more than one table in a declaration, use a `tables:` map keyed by table name instead (see [`examples/pois_multiple_tables.yaml`](../examples/pois_multiple_tables.yaml)); `--output` is then a directory, and each table becomes a separate file in it, named after the table.
 - **filter**: A `table` has exactly one `filter`. The `filter` defines which OSM features will be in the output. A filter can be as simple as `amenity=toilets`, which would match any OSM feature that has exactly this tag key and value.
 - **columns**: This is the declaration of the properties, or fields, of the output object. It is always a list, or [sequence](https://yaml.org/spec/1.2.2/#sequence) in YAML lingo. In our simple example, it is an empty sequence! That means that we will not get any properties in the output, just the geometry.
 
@@ -64,8 +64,7 @@ Let's make sure this is a valid filter declaration:
 cosmo validate examples/guide/toilets_v1.yaml
 ```
 
-This will output `cosmo validate examples/guide/toilets_v1.yaml
-✓ Configuration is valid`: the filter declaration is good to go! (If you want more detail, you can add `--verbose`)
+This will output `✓ Configuration is valid`: the filter declaration is good to go! (If you want more detail, you can add `--verbose`)
 
 now we run this on a Salt Lake City OSM PBF file I just extracted using [OSM Slice](https://slice.openstreetmap.us/slice/?uuid=693aafc7-a660-4de9-8c88-3652b2937f82#10.39/40.6535/-111.9335):
 
@@ -80,13 +79,13 @@ This will take just a fraction of a second to run on your computer. And look! We
 
 ### Toilets v2: buildings to nodes
 
-Scroll and clicking around on this map, you will notice that the features indeed have no properties. You will also notice that there both points (nodes) and polygons (closed ways). This is because the simple filter will match **any**[1] OSM feature with the `amenity=toilets` tag.
+Scroll and clicking around on this map, you will notice that the features indeed have no properties. You will also notice that there both points (nodes) and polygons (closed ways). This is because the simple filter will match **any** OSM feature with the `amenity=toilets` tag.
 
 If you are like me, you probably prefer to have cosmo just output nodes, even if the tag was used on a building. cosmo has you covered! You can add a `geometry` section in the table declaration to tell cosmo exactly what to do with individual geometry types. If you omit the `geometry` section, it will include nodes as points, ways as linestrings, closed ways as polygons, and omit relations.
 
 If you want to include closed ways as points, you can declare the geometry section like this:
 
-```
+```yaml
 table:
   name: toilets
   filter: amenity=toilets
@@ -104,7 +103,7 @@ Now we have an output file with just points.
 
 We still have no properties on our output features. OSM potentially has many, as we have seen, so let's try adding a few as columns:
 
-```
+```yaml
 table:
   name: toilets
   filter: amenity=toilets
@@ -239,6 +238,7 @@ Compare tag values numerically:
 | `key<=value` | Less than or equal    | `maxspeed<=50`     |
 | `key>value`  | Greater than          | `population>10000` |
 | `key>=value` | Greater than or equal | `height>=100`      |
+| `key!=value` | Not equal (numbers only) | `lanes!=2`      |
 
 **Note:** Numeric comparisons automatically extract leading numeric values from strings. For example, `maxspeed>=50` will match tags like `maxspeed=50`, `maxspeed=60`, and even `maxspeed=50 mph` or `maxspeed=60 km/h` (the numeric part is extracted automatically). Non-numeric values or tags without leading numbers are treated as non-matching.
 
@@ -284,8 +284,8 @@ filter: 'building & !building=residential'
 # Complex nested logic
 filter: '(highway=primary | highway=secondary) & (lanes>=2 | name)'
 
-# Features with international name but no English name
-filter: 'name:en & !name:en'
+# Features with a name but no English name
+filter: 'name & !name:en'
 ```
 
 ### Empty Filters
@@ -345,6 +345,8 @@ filter: 'meta:type=way|relation'
 ## Column Sources
 
 Columns define what data is extracted from OSM features and how it's formatted in the output. The `source` field specifies where the data comes from.
+
+Column names must be unique within a table. Columns are written in the order of their names, not in the order of the YAML: GeoParquet has `geometry` first and then the columns by name, CSV the columns by name and then `geometry`, and the `properties` of a GeoJSON feature have their keys in sorted order.
 
 ### Tag Sources
 
@@ -459,15 +461,17 @@ columns:
     type: json
 ```
 
-Example output:
+Example output, the `properties` of a GeoJSON feature for a way (shown on several lines; Cosmo writes compact JSON):
 
 ```json
 {
-  "tags": { "name": "Main Street", "highway": "primary", "lanes": "2" },
-  "meta": { "id": 12345, "version": 3, "timestamp": "2024-01-15T10:30:00Z" },
-  "refs": [101, 102, 103, 104]
+  "meta": { "changeset": 146500000, "id": 12345, "timestamp": "2024-01-15T10:30:00Z", "type": "way", "uid": 1001, "user": "mapper", "version": 3, "visible": true },
+  "refs": [101, 102, 103, 104],
+  "tags": { "highway": "primary", "lanes": "2", "name": "Main Street" }
 }
 ```
+
+Keys are in sorted order at every level. `meta` always has these eight keys; one the input does not carry (user names in an extract without them, for example) is `null`.
 
 For GeoParquet output, these declared columns are written as first-class Parquet columns. The sink omits the extra `properties` JSON column unless `--all-tags` is enabled.
 
@@ -712,7 +716,7 @@ CEL expressions have access to two variables:
   source: 'expr:has(tags.ref) ? "Route " + tags.ref : "No ref"'
 ```
 
-**Note:** Cosmo uses the `cel-rust` crate (v0.11) which has limited standard library support. String methods like `.upperAscii()`, `.toLowerCase()`, etc. may not be available. For string manipulation beyond concatenation, consider using mappings or post-processing the output data.
+**Note:** Cosmo uses the `cel` crate (the cel-rust project, v0.11) which has limited standard library support. String methods like `.upperAscii()`, `.toLowerCase()`, etc. may not be available. For string manipulation beyond concatenation, consider using mappings or post-processing the output data.
 
 #### Ternary Expressions
 
@@ -1113,6 +1117,7 @@ table:
 - Check that your filter matches features in your input data
 - Verify geometry settings allow the feature types you want (nodes/ways/relations)
 - Test with an empty filter `""` to see if data flows through
+- In an extract that was cut without complete ways, ways that reference nodes outside the cut are not written by default; see [Ways with missing nodes](../README.md#ways-with-missing-nodes) and `--missing-nodes`
 
 ### Unexpected filtering results
 
@@ -1152,7 +1157,7 @@ Only `id`, `type`, `version`, and `timestamp` are available in the CEL `meta` va
 
 ### Limited String Functions
 
-Cosmo uses `cel-rust` v0.11, which has limited standard library support compared to the full CEL specification. String methods like `.upperAscii()`, `.toLowerCase()`, `.contains()`, `.startsWith()`, etc. may not be available. I have not tested this much.
+Cosmo uses the `cel` crate (cel-rust) v0.11, which has limited standard library support compared to the full CEL specification. String methods like `.upperAscii()`, `.toLowerCase()`, `.contains()`, `.startsWith()`, etc. may not be available. I have not tested this much.
 
 ### Relation Limitations
 

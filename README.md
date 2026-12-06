@@ -18,9 +18,11 @@ Why not use...
 
 There are many tools that fill the niche "I have OSM data but I want it in another format and transformed". Compare them and use what best fits your needs.
 
+For a sense of speed: on an 8-core laptop, extracting all roads or all buildings of the United States to GeoParquet takes about half a minute (measurements are in the [changelog](CHANGELOG.md)).
+
 ## Quick Start
 
-> `just` commands are available for some common operations, see [justfile](justfile) for details.
+> `just` commands are available for some common operations, see the [Justfile](Justfile) for details.
 
 ### Installation
 
@@ -73,47 +75,58 @@ cosmo convert [OPTIONS]
 
 #### Required Options
 
-| Option | Short | Description |
-|--------|-------|-------------|
-| `--input <PATH>` | `-i` | Input OSM PBF file |
-| `--filters <PATH>` | `-f` | Filter configuration (YAML) |
-| `--output <PATH>` | `-o` | Output file (`.geojson`, `.geojsonl`, `.parquet`, `.csv`) or `-` for stdout in streaming formats (`geojsonl`, `csv`, `maproulette`) |
+| Option | Short | Description | Environment variable |
+|--------|-------|-------------|----------------------|
+| `--input <PATH>` | `-i` | Input OSM PBF file | `COSMO_INPUT` |
+| `--filters <PATH>` | `-f` | Filter configuration (YAML) | `COSMO_FILTERS` |
+| `--output <PATH>` | `-o` | Output file (`.geojson`, `.geojsonl`, `.parquet`, `.csv`), or `-` for stdout in streaming formats (`geojsonl`, `csv`, `maproulette`) | `COSMO_OUTPUT` |
+
+A configuration with several tables writes one file per table, `<table>.<extension>`, into the directory given as `--output`. Pass `--format` then, since a directory name usually has no extension to detect the format from; stdout is not available.
 
 #### Common Options
 
-| Option | Short | Description | Default |
-|--------|-------|-------------|---------|
-| `--format <FORMAT>` | | Override format detection: `geojson`, `geojsonl`, `geoparquet`/`parquet`, `csv`, `maproulette` | Auto-detect from extension |
-| `--bbox <BBOX>` | | Filter by bounding box: `min_lon,min_lat,max_lon,max_lat` | None |
-| `--all-tags` | | Include all OSM tags as JSON in addition to configured columns | false |
-| `--verbose` | `-v` | Enable detailed logging | false |
-| `--jobs <N>` | `-j` | Parallel processing threads | All CPUs |
-| `--missing-nodes <POLICY>` | | What to do with a way that references nodes the input does not contain: `drop`, `shorten` or `drop-areas` (see [Ways with missing nodes](#ways-with-missing-nodes)) | `drop` |
+| Option | Short | Description | Default | Environment variable |
+|--------|-------|-------------|---------|----------------------|
+| `--format <FORMAT>` | | Override format detection: `geojson`, `geojsonl`, `geoparquet`/`parquet`, `csv`, `maproulette` (`maproulette` is never detected and must be named) | Auto-detect from extension | `COSMO_FORMAT` |
+| `--bbox <BBOX>` | | Filter by bounding box: `min_lon,min_lat,max_lon,max_lat` | None | `COSMO_BBOX` |
+| `--all-tags` | | Include all OSM tags as JSON in addition to configured columns: a `tags` object in the properties of GeoJSON, GeoJSONL and MapRoulette features, a `properties` column in GeoParquet; CSV does not write them | false | `COSMO_ALL_TAGS` |
+| `--missing-nodes <POLICY>` | | What to do with a way that references nodes the input does not contain: `drop`, `shorten` or `drop-areas` (see [Ways with missing nodes](#ways-with-missing-nodes)) | `drop` | `COSMO_MISSING_NODES` |
+| `--jobs <N>` | `-j` | Parallel processing threads | All CPUs | `COSMO_JOBS` |
+| `--verbose` | `-v` | Enable detailed logging | false | `COSMO_VERBOSE` |
+| `--geoparquet-version <VERSION>` | | GeoParquet version to write: `2.0.0` or `1.1.0` (see [GeoParquet](#geoparquet)) | `2.0.0` | `COSMO_GEOPARQUET_VERSION` |
+| `--parquet-compression <CODEC>` | | GeoParquet page compression: `none`, `snappy`, `zstd` or `zstd:LEVEL` (1-22; bare `zstd` is level 3) | `zstd:1` | `COSMO_PARQUET_COMPRESSION` |
+| `--parquet-row-group-rows <ROWS>` | | Most rows in a GeoParquet row group (at least 1000) | 131072 | `COSMO_PARQUET_ROW_GROUP_ROWS` |
+| `--manifest <PATH>` | | Write a completion manifest (JSON) after all outputs are finalized; the file must not exist (see [Service integrations](#service-integrations)) | None | none |
+| `--json-events` | | Write progress and results as JSON lines on stderr (see [Service integrations](#service-integrations)) | false | none |
+
+The three GeoParquet options are rejected for any other output format.
 
 `--bbox` filters completed output geometries by intersection. It does not clip geometries, produce smaller PBF extracts, or preserve topology outside the input; use `osmium extract` before Cosmo when you need those guarantees.
 
 #### Node Cache Options
 
-OSM ways reference nodes by ID, so Cosmo needs a way to look up node coordinates when building way geometries. The node cache is built during the first pass through the PBF file and used during the second pass.
+OSM ways reference nodes by ID, so Cosmo needs a way to look up node coordinates when building way geometries. The node cache is built during the first pass through the PBF file, used during the second pass, and deleted when the run ends.
 
-| Option | Description | Default |
-|--------|-------------|---------|
-| `--node-cache-mode <MODE>` | Cache strategy: `auto`, `sparse`, `compact`, `dense`, `memory` | `auto` |
-| `--node-cache <PATH>` | Custom cache file path (dense mode only) | Temp file in `$TMPDIR` if set, otherwise `/var/tmp` |
-| `--node-cache-file <PATH>` | Read-only node cache built by `cosmo index-nodes` from the same input; skips node pre-scan and indexing | none |
-| `--node-cache-max-nodes <N>` | Maximum node ID to allocate address space for (dense mode) | 16,000,000,000 |
-| `--selective-memory-mb <MiB>` | On sorted inputs, skip the node cache when the nodes the filters need fit this much RAM (see [service contract](docs/service-contract.md#needed-nodes-strategy)) | 256 |
+| Option | Description | Default | Environment variable |
+|--------|-------------|---------|----------------------|
+| `--node-cache-mode <MODE>` | Cache strategy: `auto`, `sparse`, `compact`, `dense`, `memory` | `auto` | `COSMO_NODE_CACHE_MODE` |
+| `--node-cache <PATH>` | Custom cache file path (dense mode only; the file is rewritten by every run and kept afterwards) | Temp file in `$TMPDIR` if set, otherwise `/var/tmp` | `COSMO_NODE_CACHE` |
+| `--node-cache-file <PATH>` | Read-only node cache built by `cosmo index-nodes` from the same input; no cache is built and the other node cache options are ignored | None | `COSMO_NODE_CACHE_FILE` |
+| `--node-cache-max-nodes <N>` | Node IDs must be below this in a dense cache (explicit dense mode) | 16,000,000,000 | `COSMO_NODE_CACHE_MAX_NODES` |
+| `--selective-memory-mb <MiB>` | On sorted inputs, memory budget for skipping the node cache when the filters need few nodes (see below) | 256 | `COSMO_SELECTIVE_MEMORY_MB` |
 
 **Cache Modes:**
-- **auto** - Runs a node ID pre-scan, then selects `memory` for small inputs, `sparse` for sorted sparse ID distributions (`compact` instead once the sparse cache would reach 512 MiB, about 33.5 million nodes), or `dense` when direct indexing is smaller or sparse is unavailable. Large inputs whose header declares `Sort.Type_then_ID` (anything written by `osmium sort`, Geofabrik and planet files) are sampled instead of pre-scanned. For a large PBF that is unsorted or does not declare its order, Cosmo says so; sort it with `osmium sort`, or set `--node-cache-mode` explicitly to avoid the initial node pre-scan.
-- **sparse** - Sorted array with binary search (O(log n)). Low memory, best for regional extracts with sparse node ID coverage. **Requires sorted input** - PBF files from OSM/GeoFabrik are sorted; use `osmium sort` if unsure
-- **compact** - The same sorted nodes as `sparse`, bit-packed in blocks of 64 behind a block index: a temporary file roughly a third of the size (about 5.5 bytes per node instead of 16, depending on the data), so less scratch space and less page cache for the same lookups. Same output as `sparse`. **Requires sorted input**, like `sparse`. Selected by `auto` for large sorted inputs (sparse cache of 4 GiB or more); slightly slower than `sparse` when everything fits in memory, faster and far smaller when it does not
+- **auto** - Runs a node ID pre-scan, then selects `memory` for inputs with at most 1,000,000 nodes, `sparse` for sorted sparse ID distributions (`compact` instead once the sparse cache would reach 512 MiB, about 33.5 million nodes), or `dense` when direct indexing is smaller or the node IDs are not sorted. Large inputs whose header declares `Sort.Type_then_ID` (anything written by `osmium sort`, Geofabrik and planet files) are sampled instead of pre-scanned. For a PBF that is unsorted or does not declare its order, Cosmo says so; sort it with `osmium sort`, or set `--node-cache-mode` explicitly to avoid the initial node pre-scan.
+- **sparse** - Sorted array with binary search (O(log n)), a temporary file of 16 bytes per node. Best for regional extracts with sparse node ID coverage. **Requires sorted input** - PBF files from OSM/Geofabrik are sorted; use `osmium sort` if unsure
+- **compact** - The same sorted nodes as `sparse`, bit-packed in blocks of 64 behind a block index: a temporary file roughly a third of the size (about 6 bytes per node instead of 16, depending on the data), so less scratch space and less memory for the same lookups. Same output as `sparse`. **Requires sorted input**, like `sparse`. Selected by `auto` from a sparse cache size of 512 MiB; below that the two perform alike, above it `compact` is faster as well as smaller
 - **dense** - Direct array indexing by node ID (O(1)). File of 8 bytes per node ID, stored in blocks of 256 IDs; blocks without any node take no space. Best for dense node ID coverage or unsorted inputs that do not fit memory. Auto mode sizes dense caches from the pre-scanned maximum node ID; explicit dense mode uses `--node-cache-max-nodes`. Use `--node-cache` to place it on a large disk
-- **memory** - In-memory HashMap (O(1)). No disk I/O but high RAM usage (~24+ bytes per node). Auto mode only selects it for inputs with at most 1,000,000 nodes; for planet processing you'd need 384GB+ RAM
+- **memory** - In-memory HashMap (O(1)). No disk I/O but high RAM usage (~24+ bytes per node), so it is not an option for country or planet files. Auto mode only selects it for inputs with at most 1,000,000 nodes
 
-**Why these options?** OSM node IDs are globally assigned, so even a small city extract can have IDs scattered across the global range. Auto mode uses real node count, max node ID, and sortedness instead of compressed file size: small inputs avoid disk with memory mode, sorted sparse extracts use compact sparse lookup, and dense ID ranges use O(1) mmap lookup.
+**Why these options?** OSM node IDs are globally assigned, so even a small city extract can have IDs scattered across the global range. Auto mode uses real node count, max node ID, and sortedness instead of compressed file size: small inputs avoid disk with memory mode, sorted extracts use a sorted lookup file, and dense ID ranges use O(1) lookup.
 
-**Reusing a node cache across runs.** When the same (unchanged, sorted) PBF is converted many times, build its node cache once and let every run open it read-only:
+**Skipping the cache.** On an input that declares `Sort.Type_then_ID`, when the filters select few enough ways (motorways, say, rather than all roads), Cosmo holds only the coordinates of the nodes those ways use in memory and builds no cache at all. This needed-nodes strategy is tried automatically where it is expected to be faster, stays within `--selective-memory-mb`, falls back to a node cache when it does not fit, and gives the same output. The rules are in the [service contract](docs/service-contract.md#needed-nodes-strategy).
+
+**Reusing a node cache across runs.** When the same (unchanged, sorted) PBF is converted many times, build its node cache once with `cosmo index-nodes` and let every run open it read-only:
 
 ```bash
 cosmo index-nodes --input utah-latest.osm.pbf --output utah-latest.nodecache
@@ -121,7 +134,7 @@ cosmo convert --input utah-latest.osm.pbf --node-cache-file utah-latest.nodecach
   --filters examples/buildings.yaml --output buildings.parquet
 ```
 
-The file is 16 bytes per node. It records the length and a sampled digest of the input it was built from, and `convert` refuses a cache that is truncated, corrupt, or built from a different input instead of rebuilding one. Output is the same as with `--node-cache-mode sparse`. See [docs/service-contract.md](docs/service-contract.md#persisted-node-cache) for the format guarantees.
+The file is 16 bytes per node, or about a third of that with `index-nodes --layout compressed`. It records the length and a sampled digest of the input it was built from, and `convert` refuses a cache that is truncated, corrupt, or built from a different input instead of rebuilding one; `cosmo index-nodes --input FILE --verify CACHE` runs the same check on its own. Output is the same as with `--node-cache-mode sparse`. See [docs/service-contract.md](docs/service-contract.md#persisted-node-cache) for the other options and the format guarantees.
 
 #### Example: Extract POIs from a Region
 
@@ -148,16 +161,12 @@ cosmo validate <config.yaml> [--verbose]
 An extract that was cut without complete ways (for example `osmium extract --strategy simple`, or a rectangle cut from a larger file) contains ways that reference nodes outside the cut, which are not in the file. `--missing-nodes` (or `COSMO_MISSING_NODES`) chooses what Cosmo does with a way that some table selects and that has at least one such node:
 
 - `drop` (default): the way is not written, in any table and whatever the geometry setting (including centroids). Every geometry Cosmo writes is then built from all the nodes of its way; the price is that ways crossing the edge of a clipped extract are absent from the output.
-- `shorten`: the way is built from the nodes that were found, in their order, as if the others had never been part of it. It is not written when fewer than two nodes remain. What remains is treated like any other way: if its first and last remaining coordinates are equal it is a closed way (`closed_way` applies), otherwise an open way (`way` applies). So a road is written with a straight jump across the gap; a building that loses a corner is written as a polygon with that corner cut off; and a building that loses the node it starts and ends at is no longer closed, and becomes a line (or nothing, in a table with `way: false`). Use it when a road that stops at the edge of the extract is better than no road. This was the only behaviour before the option existed.
-- `drop-areas`: lines are shortened, areas are not written. A shortened road is a shorter road, but a building without a corner is a wrong shape. The decision is made per table, since tables can set `closed_way` differently. A way with a missing node is not written to a table when both hold:
-  1. the way is closed, judged by its node references as they are in the input (the first equals the last, and there are at least four), or what remains of it is closed (the first remaining coordinate equals the last);
-  2. the table's `closed_way` is `polygon`, `centroid` or `false`, that is, anything but `linestring`.
+- `shorten`: the way is built from the nodes that were found, in their order, and is not written when fewer than two remain. Whether it is open or closed is judged from what remains. So a road is written with a straight jump across the gap, a building that loses a corner is written as a polygon with that corner cut off, and a building that loses the node it starts and ends at becomes a line (or nothing, in a table with `way: false`). Use it when a road that stops at the edge of the extract is better than no road. This was the only behaviour up to 0.3.0.
+- `drop-areas`: lines are shortened, areas are not written. A shortened road is a shorter road, but a building without a corner is a wrong shape. A way with a missing node is left out of a table when the way is closed (in the input, or in what remains of it) and the table's `closed_way` is anything but `linestring`; in every other case it is written as under `shorten`. No polygon and no closed-way centroid is then built from an incomplete ring.
 
-  In every other case the way is written as under `shorten`: an open way in any table, and a closed way in a table with `closed_way: linestring`. So under `drop-areas` no polygon and no closed-way centroid is built from a way with a missing node; a building that lost the node it starts and ends at is not written as a line by the table's `way:` rule; and a table with `closed_way: false`, which asked for no closed ways, does not get the rest of one as a line either. The centroid of an open way (`way: centroid`) is still computed from the nodes that remain.
+Multipolygon relations do not depend on the option: a relation is skipped whole when one of its `outer`/`inner` member ways is not in the input or has a node that is not in the input.
 
-Multipolygon relations do not depend on the option: a relation is skipped whole under either choice when one of its `outer`/`inner` member ways is not in the input or has a node that is not in the input.
-
-Cosmo warns about the first few affected ways and prints one summary at the end. With `--manifest` (or `--json-events`) the completion record has the numbers: `ways_with_missing_nodes`, `missing_node_refs`, the policy used (`missing_nodes`), and `ways_dropped_missing_nodes`, the number of ways that `drop` or `drop-areas` left out of at least one table that `shorten` would have written them to. See [docs/service-contract.md](docs/service-contract.md#missing-way-nodes).
+Cosmo warns about the first few affected ways and prints one summary at the end. With `--manifest` (or `--json-events`) the completion record has the numbers: `ways_with_missing_nodes`, `missing_node_refs`, the policy used (`missing_nodes`), and `ways_dropped_missing_nodes`, the number of ways that `drop` or `drop-areas` left out of at least one table that `shorten` would have written them to. The exact rules are in [docs/service-contract.md](docs/service-contract.md#missing-way-nodes).
 
 ```bash
 cosmo convert -i clipped.osm.pbf -f examples/roads.yaml -o roads.parquet \
@@ -166,7 +175,7 @@ cosmo convert -i clipped.osm.pbf -f examples/roads.yaml -o roads.parquet \
 
 ### Environment Variables
 
-All options support environment variables with the `COSMO_` prefix:
+Most options can also be set through an environment variable with the `COSMO_` prefix, listed in the option tables above (`--manifest` and `--json-events` have none); an option on the command line wins:
 
 ```bash
 export COSMO_INPUT=city.osm.pbf
@@ -206,9 +215,9 @@ Extract data from OSM features:
 |--------|-------------|---------|
 | `tag:key` | OSM tag value | `source: tag:name` |
 | `meta:field` | Metadata field (id, type, version, timestamp, uid, user, changeset, visible) | `source: meta:id` |
-| `tags` | All tags as JSON | `source: tags` (requires `type: json`) |
-| `meta` | All metadata as JSON | `source: meta` (requires `type: json`) |
-| `refs` | Way node IDs as JSON array | `source: refs` (requires `type: json`) |
+| `tags` | All tags as JSON | `source: tags` (with `type: json`) |
+| `meta` | All metadata as JSON | `source: meta` (with `type: json`) |
+| `refs` | Way node IDs as JSON array | `source: refs` (with `type: json`) |
 | `mapping:name` | Apply categorization mapping | `source: mapping:poi_class` |
 | `const:value` | Literal value typed by the column's `type` | `source: const:buildings-v1` |
 | `expr:CEL` | Compute with CEL expression | `source: 'expr:has(tags.name_en) ? tags.name_en : tags.name'` |
@@ -246,9 +255,11 @@ Columnar format with spatial metadata, written according to [GeoParquet 2.0.0](h
 
 Pages are compressed with Zstandard level 1 by default: about a third smaller than uncompressed at no measurable cost in conversion time. Pass `--parquet-compression none`, `snappy`, `zstd` or `zstd:LEVEL` (1-22; bare `zstd` is level 3), or set `COSMO_PARQUET_COMPRESSION`, to choose another; the option applies to every table.
 
-Row groups hold 131,072 rows by default, about what DuckDB and GDAL write. Pass `--parquet-row-group-rows N` (at least 1000), or set `COSMO_PARQUET_ROW_GROUP_ROWS`, for another size; the option applies to every table. Smaller row groups need less memory while writing and while reading, and a reader that gives each row group a thread scans the file in parallel; the file gets slightly larger (0.1 to 0.3% at 16,384 rows on regional roads and buildings extracts, compared with 1,048,576 rows). Before this version every row group held 1,048,576 rows: `--parquet-row-group-rows 1048576` gives that layout. The rows, their order and their values are the same for every size, only the bytes of the file differ, and for a given size they do not depend on `--jobs`.
+Row groups hold 131,072 rows by default, about what DuckDB and GDAL write. Pass `--parquet-row-group-rows N` (at least 1000), or set `COSMO_PARQUET_ROW_GROUP_ROWS`, for another size; the option applies to every table. Smaller row groups need less memory while writing and while reading, and a reader that gives each row group a thread scans the file in parallel, for a slightly larger file. The rows, their order and their values are the same for every size.
 
-How a column is encoded follows from what it holds, as the configuration says it, never from the data. The `geometry` column and the columns that are different in every row by construction (`meta:id`, `meta`, `refs`) are stored as plain values. Every other column (tags, mappings, constants, expressions, the other metadata fields, and `properties`) starts each row group with a dictionary, which suits values that repeat, such as a `highway` or `building` tag; where a column's dictionary would grow past 1 MiB within a row group (names in a large table, for instance) the Parquet writer continues with plain values. All data pages are version 1 pages in the `PLAIN` or `RLE_DICTIONARY` encoding, which every Parquet reader reads. Before this version every column was written with a dictionary first, the geometry and the IDs too, so the bytes of every GeoParquet file differ from those of earlier versions (files are 0.1 to 2% smaller); the rows, their order and their values are the same.
+The `geometry` column and the columns that are different in every row by construction (`meta:id`, `meta`, `refs`) are stored as plain values; every other column is dictionary-encoded per row group, falling back to plain values where a dictionary would grow past 1 MiB. All data pages are version 1 pages in the `PLAIN` or `RLE_DICTIONARY` encoding, which every Parquet reader reads.
+
+Up to 0.3.0, files were uncompressed, had row groups of 1,048,576 rows and wrote every column with a dictionary first, so GeoParquet files differ byte for byte from those of earlier versions while holding the same rows; the [changelog](CHANGELOG.md) has the details.
 
 Optional bounding boxes, covering columns, and geospatial statistics are not currently emitted.
 
@@ -265,7 +276,7 @@ MapRoulette is a platform for creating and managing OSM mapping tasks. Cosmo's `
 
 ## Service integrations
 
-For asynchronous workers and other automation, see the [versioned subprocess contract](docs/service-contract.md). Use `--json-events` for JSONL progress on stderr and `convert --manifest PATH` for an atomic completion manifest.
+For asynchronous workers and other automation, see the [versioned subprocess contract](docs/service-contract.md). Use `--json-events` for JSON Lines on stderr (phases, progress counters, diagnostics, and one terminal record) and `convert --manifest PATH` for an atomic completion manifest with per-table feature counts, file sizes and peak memory. A failure record carries a stable code and a class (`input`, `environment`, `internal`) for retry decisions. The contract also covers building and verifying reusable node caches with `cosmo index-nodes`.
 
 ## Documentation
 
@@ -273,6 +284,7 @@ For asynchronous workers and other automation, see the [versioned subprocess con
 - **[Sink Development Guide](docs/sinks.md)** - How to implement new output formats
 - **[Subprocess Contract](docs/service-contract.md)** - Machine-readable events, failure classes, and completion manifests
 - **[Examples Directory](examples/)** - Sample filter configurations for common use cases
+- **[Changelog](CHANGELOG.md)** - What changed in each release, including output and compatibility changes
 
 ## License
 
