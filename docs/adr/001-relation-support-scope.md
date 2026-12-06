@@ -4,6 +4,8 @@
 **Date:** 2026-05-31
 **Deciders:** TBD
 
+> Note (2026-12-05): the scope decided here still holds. The pass descriptions and memory estimates below are those of 0.2.0: on inputs that declare `Sort.Type_then_ID` each pass now reads only the sections it needs, member way refs are stored delta-encoded, and relation blocks are assembled by all threads; see `CHANGELOG.md`.
+
 ## Context
 
 Before 0.2.0, Cosmo processed OSM nodes and ways but ignored relations entirely (`Element::Relation(_) => { /* no-op */ }`). This meant:

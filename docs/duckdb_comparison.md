@@ -13,7 +13,7 @@ Extract named points of interest from OSM data into 30 separate tables/layers:
 
 ## Approach 1: Cosmo (Declarative YAML)
 
-**File:** `examples/pois_multiple_tables.yaml`
+**File:** `examples/pois_multiple_tables.yaml` (excerpt; the checked-in file defines 27 of the categories in 663 lines)
 
 ```yaml
 tables:
@@ -42,26 +42,27 @@ tables:
 
   cafes_bakeries:
     filter: 'name & (amenity=cafe|coffee_shop|tea)'
-    # ... same structure repeated for 28 more categories
+    columns: []
+    # ... same geometry and columns as above, repeated for every further category
 ```
 
 **Command:**
 ```bash
-cosmo --input extract.osm.pbf \
-      --output pois.parquet \
+cosmo convert --input extract.osm.pbf \
+      --output pois/ \
       --format parquet \
       --filters examples/pois_multiple_tables.yaml
 ```
 
 **What happens:**
 - Single command execution
-- Automatic two-pass processing (nodes cached, ways/relations resolved)
+- Automatic multi-pass processing (node coordinates looked up for ways and relations)
 - Parallel block processing with Rayon
 - Centroid calculation automatic for buildings
 - CEL expressions evaluated during extraction
-- 30 separate tables in output Parquet file
+- One GeoParquet file per table in the output directory (`pois/restaurants.parquet`, ...)
 
-**Lines of configuration:** ~745 lines (but highly repetitive, could be templated)
+**Lines of configuration:** about 25 lines per table, 663 lines for the 27 tables of the checked-in example (highly repetitive, could be templated)
 
 **Complexity:** Low - declarative, version-controlled, reusable
 
@@ -317,7 +318,7 @@ WHERE other_tags->>'name' IS NOT NULL
 
 | Aspect | Cosmo (YAML) | DuckDB ST_ReadOSM | DuckDB ST_Read (GDAL) |
 |--------|--------------|-------------------|----------------------|
-| **Configuration Lines** | ~745 (declarative YAML) | ~1,500-2,000 (SQL) | ~800-1,000 (SQL) |
+| **Configuration Lines** | ~25 per table (declarative YAML) | ~1,500-2,000 (SQL) | ~800-1,000 (SQL) |
 | **Geometry Construction** | ✅ Automatic | ❌ Manual joins required | ✅ Automatic (GDAL) |
 | **Memory Efficiency** | ✅ Optimized node cache | ❌ Way joins = OOM risk | ⚠️ GDAL internal caching |
 | **Performance (large files)** | ✅ Fast (parallel Rust) | ⚠️ Fast IF you solve joins | ❌ Very slow (GDAL warning) |

@@ -1,5 +1,7 @@
 # 0.2.0 — Work Log
 
+> Note (2026-12-05): this is the record of the 0.2.0 work and is not kept current. Since then the dense cache was changed to store only touched blocks and the free-space check of D11 was removed, and the node cache modes, passes and sinks were reworked; see `CHANGELOG.md`.
+
 ## Branches
 
 | Branch | Base | Purpose |

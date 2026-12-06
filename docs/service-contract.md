@@ -231,14 +231,15 @@ Not to be confused with `failed.diagnostics` below.
 
 Terminal record of a successful `convert`; nothing is emitted after it.
 
-- `format`: the canonical format name (`geojson`, `geojsonl`, `geoparquet`,
-  `csv`, `maproulette`), which is not always the `--format` spelling: `--format
-  parquet` reports `geoparquet`.
-- `elapsed_seconds`: processing and finalization time.
-- `artifacts`: one entry per table, sorted by table name, including empty
-  tables. Each has `table`, `path`, `features`, and `bytes` (size on disk after
-  the writer closed). Paths retain the supplied path's relative/absolute
-  convention. Streamed artifacts have null `path` and `bytes`.
+- `format`: string, the canonical format name (`geojson`, `geojsonl`,
+  `geoparquet`, `csv`, `maproulette`), which is not always the `--format`
+  spelling: `--format parquet` reports `geoparquet`.
+- `elapsed_seconds`: number (fractional), processing and finalization time.
+- `artifacts`: array with one entry per table, sorted by table name, including
+  empty tables. Each has `table` (string), `path` (string or null), `features`
+  (integer), and `bytes` (integer or null: size on disk after the writer
+  closed). Paths retain the supplied path's relative/absolute convention.
+  Streamed artifacts (`--output -`) have null `path` and `bytes`.
 - `missing_node_refs`, `ways_with_missing_nodes`: integers, always present, both
   `0` for a run in which every way node was found. See
   [Missing way nodes](#missing-way-nodes).
@@ -261,20 +262,17 @@ Terminal record of a successful `convert`; nothing is emitted after it.
   `131072`. Set with `convert --parquet-row-group-rows N` or
   `COSMO_PARQUET_ROW_GROUP_ROWS`; `N` is at least 1000. The value changes how
   the rows are divided into row groups, and with that the bytes of the file;
-  the rows, their order and their values do not depend on it. Added after
-  `parquet_compression`: a record without the field was written by a version
-  that always used `1048576`. The default was `1048576` before this version
-  too: with the default, the output bytes of a table with more than 131,072
-  rows differ from that version's, while its rows, their order and their
-  values are identical. `--parquet-row-group-rows 1048576` restores the
-  earlier layout. It does not restore that version's bytes: in the version
-  that added this field the column encodings changed as well (the geometry
-  and ID columns are stored without a dictionary), so every GeoParquet file
-  differs in its bytes from earlier versions' for any row group size, with
-  identical rows.
+  the rows, their order and their values do not depend on it. A `completed`
+  record of a GeoParquet run without this field was written by a development
+  build from before the option, which always used `1048576`, as Cosmo 0.3.0
+  did. `--parquet-row-group-rows 1048576` gives that row group layout, not
+  those bytes: the default compression and the column encodings changed as
+  well (the geometry and ID columns are stored without a dictionary), so
+  every GeoParquet file differs in its bytes from those of 0.3.0 for any
+  options, with identical rows.
 
 ```json
-{"event":"completed","schema_version":1,"cosmo_version":"0.3.0","format":"geoparquet","elapsed_seconds":12.8,"artifacts":[{"table":"roads","path":"out/roads.parquet","features":39850,"bytes":4521984}],"missing_node_refs":0,"ways_with_missing_nodes":0,"missing_nodes":"drop","ways_dropped_missing_nodes":0,"parquet_compression":"none","parquet_row_group_rows":131072,"resources":{"peak_rss_bytes":63438848,"peak_rss_anon_bytes":41943040,"peak_rss_file_bytes":20971520,"peak_rss_shmem_bytes":0}}
+{"event":"completed","schema_version":1,"cosmo_version":"0.3.0","format":"geoparquet","elapsed_seconds":12.8,"artifacts":[{"table":"roads","path":"out/roads.parquet","features":39850,"bytes":4521984}],"missing_node_refs":0,"ways_with_missing_nodes":0,"missing_nodes":"drop","ways_dropped_missing_nodes":0,"parquet_compression":"zstd:1","parquet_row_group_rows":131072,"resources":{"peak_rss_bytes":63438848,"peak_rss_anon_bytes":41943040,"peak_rss_file_bytes":20971520,"peak_rss_shmem_bytes":0}}
 ```
 
 A successful `index-nodes` also ends with `completed`, carrying
@@ -468,7 +466,8 @@ bug, but `input` and `environment` are deliberate.
   `properties` together with `--all-tags`.
 - A missing input file, a missing or unreadable filters file, a missing or
   unwritable output or manifest directory, an output path that exists but is not
-  a directory, and insufficient space for the dense node cache are `environment`.
+  a directory, and running out of disk space while a node cache or an output
+  is written are `environment`.
 - A `--node-cache-file` that is missing, unreadable, truncated, corrupt, of an
   unsupported version, or built from a different input is not
   `conversion_failed` but `node_cache_unusable`, class `environment`: the file
@@ -594,7 +593,11 @@ rather than fail the job on them. One case is known and deliberate: an
 ## Manifest
 
 `--manifest PATH` publishes the same `completed` object as a JSON file after all
-sinks finalize and close. It is validated before any work starts:
+sinks finalize and close. The file holds the same fields and values as the
+record (including `event`, `schema_version` and `cosmo_version`), but
+pretty-printed over several lines and ending in a newline: parse the whole
+file as one JSON document. `--manifest` does not need `--json-events`. The
+path is validated before any work starts:
 
 - it must not be `-` and must not already exist;
 - its parent directory must exist and be writable;
@@ -739,8 +742,12 @@ second, unnamed temporary file holds its block index in the same directory
 {"event":"completed","elapsed_seconds":41.2,"node_cache":{"path":"region.nodecache","bytes":49908096,"format_version":1,"layout":"sparse","codec":null,"block_size":null,"file_sha256":"<64 hex>","node_count":3119000,"max_node_id":12345678901,"input_bytes":123456789,"input_sample_digest":"<64 hex>","input_sha256":null},"resources":{"peak_rss_bytes":212860928,"peak_rss_anon_bytes":158334976,"peak_rss_file_bytes":52428800,"peak_rss_shmem_bytes":0},"schema_version":1,"cosmo_version":"0.3.0"}
 ```
 
-`layout` is `sparse` or `compressed`; `codec` (`for` or `delta`) and
-`block_size` describe a compressed file and are `null` for a sparse one.
+`path` is the `--output` path as given, `bytes` the size of the cache file,
+`format_version` the version of the file format (integer, currently `1`),
+`node_count` the number of nodes stored and `max_node_id` the largest node ID
+(integers). `layout` is `sparse` or `compressed`; `codec` (`for` or `delta`)
+and `block_size` (integer) describe a compressed file and are `null` for a
+sparse one.
 `file_sha256` is the SHA-256 of the published cache file, as `sha256sum`
 prints it: store it at ingest and compare it later with any tool. (The build
 reads the finished file back once to compute it, before the rename.)
@@ -898,7 +905,7 @@ sorted input that is a temporary file under `TMPDIR`, in one of two forms:
 
 - `sparse`: 16 bytes per node.
 - `compact`: the compressed layout of the persisted cache file (frame of
-  reference, blocks of 64 nodes; about 5.5 bytes per node, depending on the
+  reference, blocks of 64 nodes; about 6 bytes per node, depending on the
   data), without a header or input identity. While it is written, a second,
   unnamed temporary file under `TMPDIR` holds its block index (16 bytes per
   64 nodes).
@@ -940,9 +947,11 @@ no `completed`, no manifest. Retry with a fresh scratch directory.
   is not deleted when the run ends. It holds 8 bytes per node ID in blocks
   of 256 consecutive IDs, and only the blocks that contain a node are stored
   (the table locating them is kept in memory, so the file cannot be read back
-  on its own). Free space is still checked up front against 8 bytes per node
-  ID up to the dense limit (`--node-cache-max-nodes`, or the pre-scanned
-  maximum node ID in auto mode).
+  on its own). Free space is not checked up front, because the size of the
+  file depends on which blocks receive nodes; running out of space is a
+  write error during `indexing_nodes`, class `environment`. A node ID above
+  the dense limit (`--node-cache-max-nodes`, or the pre-scanned maximum node
+  ID in auto mode) is class `input`.
 - Without `--node-cache`, per-run caches are temporary files that are removed
   on exit.
 
