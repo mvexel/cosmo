@@ -354,6 +354,14 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
         )));
     }
     let parquet_compression = args.parquet_compression.unwrap_or_default();
+    if args.parquet_row_group_rows.is_some() && format != OutputFormat::GeoParquet {
+        return Err(failure::input(anyhow::anyhow!(
+            "CLI: --parquet-row-group-rows requires GeoParquet output"
+        )));
+    }
+    let parquet_row_group_rows = args
+        .parquet_row_group_rows
+        .unwrap_or(sinks::DEFAULT_ROW_GROUP_ROWS);
 
     // A supplied node cache file is verified before any output is created
     // and before anything reads the input.
@@ -395,6 +403,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             runtime.all_tags,
             geoparquet_version,
             parquet_compression,
+            parquet_row_group_rows,
         )?;
         let mut map = HashMap::new();
         map.insert(table_name.clone(), Arc::new(Mutex::new(sink)));
@@ -408,6 +417,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
             runtime.all_tags,
             geoparquet_version,
             parquet_compression,
+            parquet_row_group_rows,
         )?
     };
 
@@ -475,6 +485,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
         // Format-level detail, present only for GeoParquet output.
         if format == OutputFormat::GeoParquet {
             completion["parquet_compression"] = parquet_compression.to_string().into();
+            completion["parquet_row_group_rows"] = parquet_row_group_rows.into();
         }
         if let Some(manifest) = manifest {
             manifest.finish(&completion)?;

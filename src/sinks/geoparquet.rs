@@ -112,6 +112,28 @@ impl std::str::FromStr for ParquetCompression {
     }
 }
 
+/// Rows per row group unless `--parquet-row-group-rows` says otherwise: the
+/// Parquet writer's own default, set explicitly so that it stays what it is.
+pub const DEFAULT_ROW_GROUP_ROWS: usize = 1024 * 1024;
+
+/// Smallest `--parquet-row-group-rows`. Every row group costs a thread
+/// start, a set of column writers and footer metadata for each column; below
+/// about a thousand rows that is most of the work and of the file.
+pub const MIN_ROW_GROUP_ROWS: usize = 1_000;
+
+/// Parser of `--parquet-row-group-rows`.
+pub fn parse_row_group_rows(value: &str) -> std::result::Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|rows| *rows >= MIN_ROW_GROUP_ROWS)
+        .ok_or_else(|| {
+            format!(
+                "invalid row group size '{value}': expected a whole number of rows, at least {MIN_ROW_GROUP_ROWS}"
+            )
+        })
+}
+
 pub struct GeoParquetSink {
     writer: Option<RowGroupPipeline>,
     encoder: Arc<GeoParquetEncoder>,
@@ -268,14 +290,14 @@ impl BatchEncoder for GeoParquetEncoder {
     }
 }
 
-/// Arrow schema and Parquet writer options of an output file.
-/// `row_group_rows` overrides the writer's default row group size (tests).
+/// Arrow schema and Parquet writer options of an output file with at most
+/// `row_group_rows` rows per row group.
 fn writer_options(
     columns: &[ColumnSpec],
     include_properties: bool,
     version: GeoParquetVersion,
     compression: ParquetCompression,
-    row_group_rows: Option<usize>,
+    row_group_rows: usize,
 ) -> Result<(Arc<Schema>, ArrowWriterOptions)> {
     let mut fields = vec![Field::new("geometry", DataType::Binary, false)];
     for col in columns {
@@ -312,14 +334,16 @@ fn writer_options(
             .with_fields(parquet_fields)
             .build()?,
     ));
+    // The builder panics on a row group size of zero.
+    if row_group_rows == 0 {
+        return Err(anyhow!("Parquet: a row group holds at least one row"));
+    }
     // `none` uses exactly the writer's default properties.
-    let mut properties = match compression {
+    let properties = match compression {
         ParquetCompression::None => WriterProperties::builder(),
         _ => WriterProperties::builder().set_compression(compression.codec()?),
-    };
-    if let Some(rows) = row_group_rows {
-        properties = properties.set_max_row_group_size(rows);
     }
+    .set_max_row_group_size(row_group_rows);
     let options = ArrowWriterOptions::new()
         .with_properties(properties.build())
         .with_parquet_schema(parquet_schema);
@@ -432,6 +456,9 @@ struct Progress {
     /// reported.
     error: Option<anyhow::Error>,
     failed: bool,
+    /// Most row groups that were in flight at the same time.
+    #[cfg(test)]
+    peak_in_flight: usize,
 }
 
 impl Progress {
@@ -545,6 +572,14 @@ impl Drop for EncoderExit<'_> {
 /// batches waiting to be encoded are bounded by the [`Backlog`], and the
 /// encoded pages by [`IN_FLIGHT_BACKLOGS`] (beyond the one row group any
 /// writer buffers).
+///
+/// None of these bounds depends on the row group size. A row group has an
+/// encoder thread from its first row until it is in the file, so there are
+/// never more than `encoders` such threads, however small the groups: a
+/// file of small groups starts many threads, one after the other. A batch
+/// that straddles row groups is sent in slices that share its buffers; each
+/// slice is counted with the size of the whole batch, which errs on the side
+/// of waiting (the buffers are freed with the last slice).
 struct RowGroupPipeline {
     shared: Arc<SharedFile>,
     factory: ArrowRowGroupWriterFactory,
@@ -628,6 +663,10 @@ impl RowGroupPipeline {
             }
             progress.check()?;
             progress.in_flight.insert(index, 0);
+            #[cfg(test)]
+            {
+                progress.peak_in_flight = progress.peak_in_flight.max(progress.in_flight.len());
+            }
         }
 
         let schema = self.schema.clone();
@@ -778,34 +817,43 @@ impl GeoParquetSink {
             include_properties,
             version,
             ParquetCompression::default(),
+            DEFAULT_ROW_GROUP_ROWS,
         )
     }
 
+    /// `row_group_rows`: the most rows of a row group, at least
+    /// [`MIN_ROW_GROUP_ROWS`].
     pub fn new_with_options<P: AsRef<Path>>(
         path: P,
         columns: Vec<ColumnSpec>,
         include_properties: bool,
         version: GeoParquetVersion,
         compression: ParquetCompression,
+        row_group_rows: usize,
     ) -> Result<Self> {
+        if row_group_rows < MIN_ROW_GROUP_ROWS {
+            return Err(anyhow!(
+                "Parquet: {row_group_rows} rows per row group is below the minimum of {MIN_ROW_GROUP_ROWS}"
+            ));
+        }
         Self::create(
             path,
             columns,
             include_properties,
             version,
             compression,
-            None,
+            row_group_rows,
         )
     }
 
-    /// `row_group_rows`: `None` for the Parquet writer's default.
+    /// [`Self::new_with_options`] without the minimum row group size (tests).
     fn create<P: AsRef<Path>>(
         path: P,
         columns: Vec<ColumnSpec>,
         include_properties: bool,
         version: GeoParquetVersion,
         compression: ParquetCompression,
-        row_group_rows: Option<usize>,
+        row_group_rows: usize,
     ) -> Result<Self> {
         // Validated before the output file is created.
         compression.codec()?;
@@ -878,7 +926,7 @@ impl GeoParquetSink {
             true,
             GeoParquetVersion::default(),
             ParquetCompression::default(),
-            Some(row_group_rows),
+            row_group_rows,
         )?;
         if let Some(writer) = sink.writer.as_mut() {
             writer.encoders = encoders;
@@ -1599,7 +1647,7 @@ mod tests {
         let file = NamedTempFile::with_suffix(".parquet").unwrap();
         let columns = pipeline_columns();
         let (schema, options) =
-            writer_options(&columns, true, version, compression, Some(row_group_rows)).unwrap();
+            writer_options(&columns, true, version, compression, row_group_rows).unwrap();
         let mut writer =
             ArrowWriter::try_new_with_options(file.reopen().unwrap(), schema.clone(), options)
                 .unwrap();
@@ -1625,19 +1673,23 @@ mod tests {
             metadata.num_row_groups(),
             rows.len().div_ceil(row_group_rows)
         );
-        let geometry = metadata.row_group(0).column(0);
-        assert!(geometry.dictionary_page_offset().is_some());
-        assert!(geometry.uncompressed_size() > 1 << 20);
+        if row_group_rows == 1_000 {
+            let geometry = metadata.row_group(0).column(0);
+            assert!(geometry.dictionary_page_offset().is_some());
+            assert!(geometry.uncompressed_size() > 1 << 20);
+        }
         std::fs::read(file.path()).unwrap()
     }
 
     #[test]
     fn row_groups_encoded_side_by_side_match_a_serial_arrow_writer() {
-        // 1,000 rows per row group, written 300 at a time: every row group
-        // boundary splits a batch, and the last row group is partial.
+        // Written 300 rows at a time. 1,000 rows per row group: every row
+        // group boundary splits a batch, and the last row group is partial.
+        // 100 and 250: several row groups per batch. 700 and 2,100: a
+        // boundary within a batch and at its end. 6,300: one full row
+        // group. The default: one partial row group.
         const ROWS: usize = 6_300;
         const BATCH: usize = 300;
-        const GROUP: usize = 1_000;
         let rows: Vec<FeatureRow> = (0..ROWS).map(pipeline_row).collect();
 
         for (version, compression) in [
@@ -1645,43 +1697,89 @@ mod tests {
             (GeoParquetVersion::V1_1, ParquetCompression::Snappy),
             (GeoParquetVersion::V2_0, ParquetCompression::None),
         ] {
-            let expected = arrow_writer_reference(&rows, BATCH, GROUP, version, compression);
-            // Encoder threads, and a backlog that makes the feeding thread
-            // wait for every batch, for some, or never.
-            for (encoders, backlog_bytes) in [(1, 1), (2, 1), (3, 400 << 10), (4, 64 << 20)] {
-                let file = NamedTempFile::with_suffix(".parquet").unwrap();
-                let mut sink = GeoParquetSink::create(
-                    file.path(),
-                    pipeline_columns(),
-                    true,
-                    version,
-                    compression,
-                    Some(GROUP),
-                )
-                .unwrap()
-                .with_batch_size(BATCH);
-                let writer = sink.writer.as_mut().unwrap();
-                writer.encoders = encoders;
-                writer.backlog = Backlog::new(backlog_bytes);
-                // Worker batches of uneven sizes, as the pipeline sends them.
-                let encoder = sink.batch_encoder().unwrap();
-                let mut start = 0;
-                let mut size = 1;
-                while start < ROWS {
-                    let end = (start + size).min(ROWS);
-                    let batch = encoder.encode(rows[start..end].to_vec()).unwrap();
-                    sink.write_encoded(batch).unwrap();
-                    start = end;
-                    size = size * 3 % 1_117 + 1;
+            for group in [1_000, 100, 250, 700, 2_100, ROWS, DEFAULT_ROW_GROUP_ROWS] {
+                let expected = arrow_writer_reference(&rows, BATCH, group, version, compression);
+                // Encoder threads, and a backlog that makes the feeding
+                // thread wait for every batch, for some, or never.
+                for (encoders, backlog_bytes) in [(1, 1), (2, 1), (3, 400 << 10), (4, 64 << 20)] {
+                    let file = NamedTempFile::with_suffix(".parquet").unwrap();
+                    let mut sink = GeoParquetSink::create(
+                        file.path(),
+                        pipeline_columns(),
+                        true,
+                        version,
+                        compression,
+                        group,
+                    )
+                    .unwrap()
+                    .with_batch_size(BATCH);
+                    let writer = sink.writer.as_mut().unwrap();
+                    writer.encoders = encoders;
+                    writer.backlog = Backlog::new(backlog_bytes);
+                    let shared = Arc::clone(&writer.shared);
+                    // Worker batches of uneven sizes, as the pipeline sends
+                    // them.
+                    let encoder = sink.batch_encoder().unwrap();
+                    let mut start = 0;
+                    let mut size = 1;
+                    while start < ROWS {
+                        let end = (start + size).min(ROWS);
+                        let batch = encoder.encode(rows[start..end].to_vec()).unwrap();
+                        sink.write_encoded(batch).unwrap();
+                        start = end;
+                        size = size * 3 % 1_117 + 1;
+                    }
+                    sink.finish().unwrap();
+                    let written = std::fs::read(file.path()).unwrap();
+                    let case = format!(
+                        "{version:?} {compression}, {group} rows per row group, {encoders} encoders, backlog {backlog_bytes}"
+                    );
+                    assert!(written == expected, "{case}");
+                    // However many row groups there are, no more than
+                    // `encoders` of them (and their threads) exist at once.
+                    let peak = shared.progress().peak_in_flight;
+                    assert!((1..=encoders).contains(&peak), "{case}: {peak} in flight");
                 }
-                sink.finish().unwrap();
-                let written = std::fs::read(file.path()).unwrap();
-                assert!(
-                    written == expected,
-                    "{version:?} {compression} with {encoders} encoders, backlog {backlog_bytes}"
-                );
             }
         }
+    }
+
+    #[test]
+    fn row_group_rows_are_validated() {
+        assert_eq!(parse_row_group_rows("1000"), Ok(1_000));
+        assert_eq!(parse_row_group_rows("1048576"), Ok(DEFAULT_ROW_GROUP_ROWS));
+        assert_eq!(
+            DEFAULT_ROW_GROUP_ROWS,
+            parquet::file::properties::DEFAULT_MAX_ROW_GROUP_SIZE
+        );
+        for bad in ["0", "999", "-1", "1e6", "65536 ", "", "many"] {
+            assert!(parse_row_group_rows(bad).is_err(), "{bad:?}");
+        }
+        // The sink does not create a file for a size it rejects.
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"existing data").unwrap();
+        for bad in [0, MIN_ROW_GROUP_ROWS - 1] {
+            assert!(GeoParquetSink::new_with_options(
+                file.path(),
+                Vec::new(),
+                false,
+                GeoParquetVersion::default(),
+                ParquetCompression::default(),
+                bad,
+            )
+            .is_err());
+            assert_eq!(std::fs::read(file.path()).unwrap(), b"existing data");
+        }
+        // Zero is an error, not the builder's panic, for the tests' entry
+        // point too.
+        assert!(writer_options(
+            &[],
+            false,
+            GeoParquetVersion::default(),
+            ParquetCompression::default(),
+            0
+        )
+        .is_err());
     }
 
     #[test]

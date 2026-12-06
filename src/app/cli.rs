@@ -2,7 +2,7 @@ use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 use crate::config::{MissingNodePolicy, NodeCacheMode};
-use crate::sinks::{GeoParquetVersion, OutputFormat, ParquetCompression};
+use crate::sinks::{parse_row_group_rows, GeoParquetVersion, OutputFormat, ParquetCompression};
 use crate::storage::compressed::{Codec, DEFAULT_BLOCK_SIZE};
 use crate::storage::persisted::NodeCacheLayout;
 
@@ -169,6 +169,15 @@ pub struct ConvertArgs {
     /// [default: zstd:1]
     #[arg(long, value_name = "CODEC", env = "COSMO_PARQUET_COMPRESSION")]
     pub parquet_compression: Option<ParquetCompression>,
+
+    /// Most rows in a GeoParquet row group (at least 1000) [default: 1048576]
+    #[arg(
+        long,
+        value_name = "ROWS",
+        value_parser = parse_row_group_rows,
+        env = "COSMO_PARQUET_ROW_GROUP_ROWS"
+    )]
+    pub parquet_row_group_rows: Option<usize>,
 
     /// Include all tags in a 'tags' JSON column
     #[arg(long, env = "COSMO_ALL_TAGS")]
