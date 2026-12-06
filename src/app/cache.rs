@@ -11,12 +11,17 @@ pub(crate) const AUTO_MEMORY_MAX_NODES: u64 = 1_000_000;
 
 /// From this sparse cache size on, `auto` writes the compact layout instead.
 ///
-/// Measured on an 8-core Linux host: with a 2.6 GiB sparse cache (California)
-/// compact made a job about 2 s slower, since both fit in memory and compact
-/// costs more to write; with a 24.7 GiB one (United States) compact was 15 to
-/// 20% faster uncapped and the only one of the two to finish under a 16 GiB
-/// memory limit, because its 9.1 GiB file stays in the page cache.
-pub(crate) const AUTO_COMPACT_MIN_SPARSE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// A lookup costs about one memory miss per scattered node, so what counts is
+/// how many nodes share a cache line and a page: compact packs about three
+/// times as many. Since workers encode its blocks, writing it no longer costs
+/// wall time. Measured with the cache well inside memory: at 2.6 GiB sparse
+/// (California) compact used 22 to 31% less CPU on ways-only tables and the
+/// same on a relation-heavy one, on an 8-core x86 Linux host; at 0.7 GiB
+/// (Alberta) 1 to 10% less and at 0.4 GiB (Utah) between 6% less and 2% more,
+/// on a 10-core arm64 Mac. Below this floor the two are equal within noise
+/// and sparse is the simpler file. At 24.7 GiB (United States) compact is the
+/// only one of the two to finish under a 16 GiB memory limit.
+pub(crate) const AUTO_COMPACT_MIN_SPARSE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NodeCacheStats {
@@ -578,9 +583,10 @@ mod tests {
         let at_floor = mode_for(floor_nodes);
         assert_eq!(at_floor.mode, NodeCacheMode::Compact);
         assert!(at_floor.description.contains("write it compact"));
-        // California (about 160 M nodes) stays sparse; the United States
-        // (about 1.54 G nodes) is written compact.
-        assert_eq!(mode_for(160_000_000).mode, NodeCacheMode::Sparse);
+        // Utah (about 25 M nodes) stays sparse; California (about 160 M) and
+        // the United States (about 1.54 G) are written compact.
+        assert_eq!(mode_for(25_000_000).mode, NodeCacheMode::Sparse);
+        assert_eq!(mode_for(160_000_000).mode, NodeCacheMode::Compact);
         assert_eq!(mode_for(1_540_000_000).mode, NodeCacheMode::Compact);
     }
 
