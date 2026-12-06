@@ -60,7 +60,7 @@ pub struct IndexNodesArgs {
     pub input_sha256: bool,
 
     /// File layout: `sparse` is 16 bytes per node; `compressed` packs nodes in blocks
-    /// (about a third of the size, same lookups results)
+    /// (about a third of the size, same lookup results)
     #[arg(long, value_enum, default_value = "sparse", conflicts_with = "verify")]
     pub layout: NodeCacheLayoutArg,
 
@@ -128,7 +128,8 @@ pub struct ConvertArgs {
     #[arg(short, long, env = "COSMO_INPUT")]
     pub input: PathBuf,
 
-    /// Output file or directory (.geojson, .geojsonl, .parquet, .csv)
+    /// Output file or directory; the extension selects the format unless
+    /// --format is given (.geojson, .geojsonl, .jsonl, .json, .parquet, .csv)
     #[arg(short, long, env = "COSMO_OUTPUT")]
     pub output: PathBuf,
 
@@ -149,7 +150,7 @@ pub struct ConvertArgs {
     #[arg(long, env = "COSMO_NODE_CACHE_FILE")]
     pub node_cache_file: Option<PathBuf>,
 
-    /// Maximum nodes for dense cache (default: 16B)
+    /// Exclusive upper bound on node IDs for the dense cache (default: 16B)
     #[arg(long, env = "COSMO_NODE_CACHE_MAX_NODES")]
     pub node_cache_max_nodes: Option<u64>,
 
@@ -179,7 +180,9 @@ pub struct ConvertArgs {
     )]
     pub parquet_row_group_rows: Option<usize>,
 
-    /// Include all tags in a 'tags' JSON column
+    /// Include every tag of each feature: a 'tags' property in GeoJSON,
+    /// GeoJSONL and MapRoulette output, a 'properties' JSON column in
+    /// GeoParquet; CSV output ignores it
     #[arg(long, env = "COSMO_ALL_TAGS")]
     pub all_tags: bool,
 
