@@ -316,6 +316,8 @@ pub enum NodeCacheMode {
     Auto,
     /// Sorted array - memory-efficient for sorted sparse extracts
     Sparse,
+    /// Sorted, bit-packed blocks - about a third of the sparse file, same input rules
+    Compact,
     /// Direct ID indexing - best for dense node ID ranges or unsorted input
     Dense,
     /// In-memory HashMap (no disk usage)
@@ -329,6 +331,7 @@ impl FromStr for NodeCacheMode {
         match value.to_ascii_lowercase().as_str() {
             "auto" => Ok(NodeCacheMode::Auto),
             "sparse" => Ok(NodeCacheMode::Sparse),
+            "compact" => Ok(NodeCacheMode::Compact),
             "dense" | "mmap" => Ok(NodeCacheMode::Dense), // mmap kept for backwards compatibility
             "memory" => Ok(NodeCacheMode::Memory),
             _ => Err(format!("invalid node_cache_mode: {value}")),
@@ -341,6 +344,7 @@ impl NodeCacheMode {
         match self {
             NodeCacheMode::Auto => "auto",
             NodeCacheMode::Sparse => "sparse",
+            NodeCacheMode::Compact => "compact",
             NodeCacheMode::Dense => "dense",
             NodeCacheMode::Memory => "memory",
         }

@@ -43,3 +43,7 @@ sha2 = "0.10"
 # One-shot inflate of node blocks (src/app/nodeblock.rs): bundled C source
 # built with `cc`, so it needs a C compiler, as zstd-sys already does.
 libdeflater = "1.27"
+
+# SIGABRT handler for the best-effort `out_of_memory` record (src/oom.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

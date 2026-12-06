@@ -242,7 +242,7 @@ emitted at the end of `extracting_features`; its message contains the two
 totals and no path. (The first few affected ways are also reported one by one,
 with their IDs, as before.) Prefer the fields to parsing the message.
 
-The totals do not depend on the node cache: sparse, dense, memory, and a
+The totals do not depend on the node cache: sparse, compact, dense, memory, and a
 persisted cache (`--node-cache-file`) all report a node that is not in the
 input as missing, so the same input and filters give the same two numbers in
 every mode. A nodes-only run looks up no way nodes and reports `0` for both.
@@ -260,7 +260,14 @@ Terminal record of an unsuccessful run.
 
 - `code`: which stage reported the failure (table below).
 - `class`: why it failed, for retry decisions.
-- `retryable`: `true` exactly when `class` is `environment`.
+- `retryable`: `true` exactly when `class` is `environment`. It says the cause
+  is a condition of the machine, not that an unchanged retry will succeed.
+  **Codes that must not be retried unchanged**, although `retryable` is
+  `true`: `node_cache_unusable` (rebuild or drop the cache file first) and
+  `out_of_memory` (raise the memory limit, lower `--jobs`, or change the node
+  cache mode first). This list is complete for schema version 1; a code added
+  to it later is announced in the changelog. Key retry policy for these on
+  `code`, not on `retryable`.
 - `message`: human-readable. Not an API; may contain local paths. Do not relay
   it to end users of a hosted service.
 - `diagnostics`: present only when the filter configuration is invalid; see
@@ -268,7 +275,7 @@ Terminal record of an unsuccessful run.
 
 | `class` | Meaning | Retry guidance |
 |---|---|---|
-| `input` | Deterministic for the same arguments, configuration, and input file: rejected arguments, invalid configuration, malformed/truncated/unsupported PBF content, input that the chosen options cannot process (e.g. unsorted node IDs with `--node-cache-mode sparse`). | Never retry unchanged. Report to whoever supplied the request. |
+| `input` | Deterministic for the same arguments, configuration, and input file: rejected arguments, invalid configuration, malformed/truncated/unsupported PBF content, input that the chosen options cannot process (e.g. unsorted node IDs with `--node-cache-mode sparse` or `compact`). | Never retry unchanged. Report to whoever supplied the request. |
 | `environment` | A condition of the machine: I/O errors, disk full, permissions, missing files or directories, temp/cache directory problems, manifest publication. | Retry may succeed once the condition is fixed. Use a fresh attempt directory, back off, and bound the number of attempts: a path that never appears stays `environment` forever. |
 | `internal` | Unclassified, including panics. Treat as a Cosmo bug. | Do not retry automatically. Capture the message and the pinned executable version. |
 
@@ -284,6 +291,7 @@ bug, but `input` and `environment` are deliberate.
 | `indexing_failed` | 1 | `index-nodes` failed at any point after argument parsing. | any |
 | `node_cache_unusable` | 1 | The persisted node cache file given to `convert --node-cache-file` or `index-nodes --verify` cannot be used: missing, unreadable, truncated, corrupt, unsupported version or layout, or built from a different input. Takes precedence over the two codes above. | always `environment` |
 | `internal_error` | 101 | A panic. | always `internal` |
+| `out_of_memory` | killed by `SIGABRT` | An allocation failed and the process aborted. Best effort; see [Out of memory](#out-of-memory). | always `environment` |
 
 `conversion_failed` covers several things that `class` distinguishes:
 
@@ -339,7 +347,7 @@ makes no such promise.
 ## Exit status and terminal records
 
 Exit codes: 0 = success, 1 = validation/conversion failure, 2 = CLI usage error,
-101 = panic. A successful run ends with `validated` or `completed`; a failed run
+101 = panic; death by `SIGABRT` after a failed allocation (below). A successful run ends with `validated` or `completed`; a failed run
 ends with exactly one `failed`, and nothing is emitted after a terminal record.
 
 With `--json-events` a panic on any thread is reported as `failed`/
@@ -351,6 +359,67 @@ file next to the `index-nodes` output) and partial outputs. The
 caller owns scratch cleanup: give each attempt its own output directory and
 `TMPDIR`, and remove both after a failed attempt.
 
+### Out of memory
+
+When an allocation fails (typically under a memory limit that refuses the
+request, such as `RLIMIT_DATA`/`RLIMIT_AS`), the Rust runtime aborts the
+process. With `--json-events` Cosmo then writes, on a best-effort basis, this
+record immediately before it dies:
+
+```json
+{"event":"failed","code":"out_of_memory","class":"environment","retryable":true,"message":"memory allocation failed; the process aborted","schema_version":1,"cosmo_version":"0.3.0"}
+```
+
+What a consumer can rely on, and what it cannot:
+
+- **The exit status is unchanged: the process is killed by `SIGABRT`** (a shell
+  reports 134), not exit 1. There is no `completed` record and no manifest;
+  partial outputs and scratch files may remain, as after a panic.
+- The record is fixed text prepared at build time and written from a signal
+  handler with one `write(2)`; it carries no size or location. `message` is
+  always the text above.
+- **It is preceded by a newline**, so a line another thread had only partly
+  written does not run into it. Expect an empty line, or one truncated line,
+  directly before the record. The Rust runtime's own plain-text line
+  (`memory allocation of N bytes failed`, followed on some platforms by a
+  `note: run with RUST_BACKTRACE=1 ...` line) and, on some platforms, lines
+  from the C allocator are written before it as well. Skip lines that do not
+  parse, as for any other stray output.
+- It is normally the last line of stderr. A record that another thread was
+  already writing at that instant can land after it; when the process died by
+  `SIGABRT`, treat an `out_of_memory` record among the last lines as the
+  terminal record.
+- `retryable` is `true` because the class is `environment` and `retryable` is
+  derived from the class. **A retry under the same memory limit will fail
+  again**: raise the limit, lower `--jobs`, or change the node cache mode
+  first. Treat this code like `node_cache_unusable`: do not back off and
+  retry unchanged.
+- Absence of the record proves nothing. It is **not** emitted when
+  - the kernel kills the process (`SIGKILL` from a cgroup or system OOM
+    killer): nothing can be written then, and this is the usual outcome under
+    a container memory limit, where allocations succeed and touching the
+    memory is what fails;
+  - the failure is not a failed heap allocation of Rust code: a memory map
+    that cannot be created or grown, or an I/O error on one (these are ordinary
+    `failed` records or a bus error), a stack overflow (`SIGSEGV`), a thread
+    that cannot be started, or an allocation inside a C library (zlib, zstd,
+    libdeflate), which reports an error to its caller instead;
+  - Rust code handles the failed allocation itself instead of aborting;
+  - stderr is closed, or the platform is not Unix.
+- A `SIGABRT` with any other cause is not reported as `out_of_memory`, with
+  one imprecision: Cosmo remembers the thread whose allocation last failed
+  and reports when that same thread aborts. If that thread survived a failed
+  allocation (a fallible request) and aborts later for another reason, or an
+  external `kill -ABRT` happens to be delivered to it, the record is written
+  although memory was not the cause. Nothing in Cosmo's own code allocates
+  fallibly today, so this needs a dependency to do so first.
+
+Without `--json-events` nothing is installed and the behaviour is the Rust
+default: the plain-text line and `SIGABRT`.
+
+This code was added within schema version 1; a consumer that predates it sees
+an unknown `code` with a known `class` and the same signal exit as before.
+
 Process termination by signal, aborts, or a closed
 stderr pipe may prevent a terminal record. Always inspect the exit status; event
 delivery alone is not proof of success. The worker should map signals, timeouts,
@@ -359,7 +428,9 @@ and missing manifests to its own job errors.
 Known limitation: Cosmo routes its own output through the event stream, but does
 not audit third-party libraries. A dependency that writes directly to stderr
 would produce a non-JSON line. Consumers should skip lines that do not parse
-rather than fail the job on them.
+rather than fail the job on them. One case is known and deliberate: an
+`out_of_memory` abort is always preceded by the Rust runtime's plain-text line
+`memory allocation of N bytes failed` (see [Out of memory](#out-of-memory)).
 
 ## Manifest
 
@@ -631,12 +702,45 @@ header field. A Cosmo that predates the compressed layout rejects such a file
 misreading it, so build compressed files only once every Cosmo that will read
 them supports the layout. Sparse files are unchanged and readable by both.
 
+### Per-run cache modes: `--node-cache-mode sparse|compact`
+
+Without `--node-cache-file`, a run that extracts ways or relations builds its
+own node cache during `indexing_nodes` and deletes it when it ends. For a
+sorted input that is a temporary file under `TMPDIR`, in one of two forms:
+
+- `sparse`: 16 bytes per node.
+- `compact`: the compressed layout of the persisted cache file (frame of
+  reference, blocks of 64 nodes; about 5.5 bytes per node, depending on the
+  data), without a header or input identity. While it is written, a second,
+  unnamed temporary file under `TMPDIR` holds its block index (16 bytes per
+  64 nodes).
+
+Both give the same output, phases, and counters (`indexed_nodes` counts every
+node read, in either mode). The file's pages are charged to the job that wrote
+it, so the smaller file is also the smaller working set under a memory limit.
+`auto` does not select `compact`; ask for it with `--node-cache-mode compact`.
+
+Both need node IDs that do not decrease in file order; the first node that does
+fails the run with `conversion_failed`, class `input` ("Node IDs are out of
+order for compact cache; run `osmium sort` ..."). A node ID that repeats is
+accepted by both. `compact` then keeps the coordinates of its last occurrence;
+`sparse` keeps all occurrences and answers with one of them, not predictably
+the first or the last, so for such an input (not a valid OSM extract) the two
+modes may place that node differently.
+
+A lookup in the compact cache checks the block it reads against the block
+index, as for a compressed cache file. A contradiction there means the
+temporary file changed after this process wrote it: the run ends after
+`extracting_features` with `conversion_failed`, class `environment` (not
+`node_cache_unusable`: there is no file to rebuild), no `finalizing_outputs`,
+no `completed`, no manifest. Retry with a fresh scratch directory.
+
 ### `--node-cache PATH` is not this
 
 `--node-cache PATH` only chooses where a per-run *dense* cache is placed:
 
-- It is ignored by the sparse and memory modes (including when `auto` selects
-  them).
+- It is ignored by the sparse, compact and memory modes (including when `auto`
+  selects them).
 - The file at that path is created or truncated at the start of every run and
   fully rewritten during `indexing_nodes`. An existing file is never read.
 - The file has no header, version, or record of which input produced it, and it

@@ -73,6 +73,7 @@ impl BatchEncoder for MapRouletteEncoder {
         }
         Ok(EncodedBatch {
             rows: count,
+            bytes: out.len(),
             payload: EncodedPayload::Bytes(out),
         })
     }

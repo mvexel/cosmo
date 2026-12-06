@@ -255,8 +255,18 @@ impl Needed {
             .saturating_add((self.way_store.len() as u64).saturating_mul(BYTES_PER_WAY))
     }
 
-    fn dedup(&mut self) {
-        self.node_ids.par_sort_unstable();
+    /// Sort and deduplicate the ID list.
+    ///
+    /// `parallel` must be false on a rayon worker that holds a lock other
+    /// workers wait for: a parallel sort lets this thread pick up another
+    /// task of the same scan while it waits for its sub-sorts, and that task
+    /// would block on the lock this thread already holds, forever.
+    fn dedup(&mut self, parallel: bool) {
+        if parallel {
+            self.node_ids.par_sort_unstable();
+        } else {
+            self.node_ids.sort_unstable();
+        }
         self.node_ids.dedup();
         self.distinct = self.node_ids.len();
     }
@@ -380,7 +390,7 @@ fn scan_ways(
                 }
                 let growth = state.node_ids.len() - state.distinct;
                 if growth >= state.distinct.max(MIN_DEDUP_GROWTH) {
-                    state.dedup();
+                    state.dedup(false);
                 }
                 if state.budgeted_bytes() > budget_bytes {
                     exceeded.store(true, Ordering::Relaxed);
@@ -396,7 +406,7 @@ fn scan_ways(
     let mut needed = state
         .into_inner()
         .map_err(|e| anyhow!("Needed-nodes scan: state lock poisoned: {e}"))?;
-    needed.dedup();
+    needed.dedup(true);
     needed.node_ids.shrink_to_fit();
     if needed.budgeted_bytes() > budget_bytes {
         return Ok(None);
@@ -509,6 +519,9 @@ fn cache_would_accept(cache: &ResolvedNodeCacheMode, stats: &NodeCacheStats) -> 
         NodeCacheMode::Sparse if !stats.node_ids_sorted => Err(crate::failure::input(anyhow!(
             "NodeStore: Node IDs are out of order for sparse cache; run `osmium sort` to sort by type then id"
         ))),
+        NodeCacheMode::Compact if !stats.node_ids_sorted => Err(crate::failure::input(anyhow!(
+            "NodeStore: Node IDs are out of order for compact cache; run `osmium sort` to sort by type then id"
+        ))),
         _ => Ok(()),
     }
 }
@@ -542,6 +555,8 @@ fn extract(
         progress.inc(1);
         #[cfg(debug_assertions)]
         crate::events::debug_panic_trigger();
+        #[cfg(debug_assertions)]
+        crate::oom::debug_trigger();
         match block {
             Some(block) => output.send_block(processor.process_block(block)?),
             None => Ok(()),

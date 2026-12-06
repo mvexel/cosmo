@@ -21,7 +21,7 @@ use crate::storage::NodeStoreReader;
 use crate::utils::{CounterKind, ProgressCounter};
 
 use super::cli::ConvertArgs;
-use super::nodeblock::{DecodedBlob, NodeBlob, NodeBlobs};
+use super::nodeblock::{collect_member_ways, DecodedBlob, NodeBlob, NodeBlobs};
 use super::passes::{needs_way_store, pass0_scan_relations, pass2_process, ExtractionInput};
 use super::reporting::log_sorted_header;
 use super::sections::SectionIndex;
@@ -304,25 +304,24 @@ fn collect_relation_ways(
     sections: Option<&SectionIndex>,
     way_ids: &HashSet<i64>,
 ) -> Result<(WayStore, u64)> {
-    let (blobs, total) = match sections {
-        Some(index) => {
-            let ways = index.ways();
-            let total = ways.len() as u64;
-            (
-                NodeBlobs::from_section(index, ways)
-                    .context("Relation ways: failed to open the way section")?,
-                Some(total),
-            )
-        }
-        None => (NodeBlobs::from_path(path)?, None),
-    };
     let progress = ProgressCounter::new(
         "Pass 0: relation member ways, blocks",
         CounterKind::SCANNED_WAY_BLOCKS,
-        total,
+        sections.map(|index| index.ways().len() as u64),
         100,
     );
     let blocks_read = AtomicU64::new(0);
+    if let Some(index) = sections {
+        // The same collection node indexing uses on a sorted input.
+        let ways = collect_member_ways(index, way_ids, || {
+            blocks_read.fetch_add(1, Ordering::Relaxed);
+            progress.inc(1);
+        })
+        .context("Relation ways: failed to read the way section")?;
+        progress.finish();
+        return Ok((ways, blocks_read.into_inner()));
+    }
+    let blobs = NodeBlobs::from_path(path)?;
 
     let found = blobs
         .par_bridge()

@@ -16,6 +16,7 @@ const SPARSE_ENTRY_SIZE: usize = 16;
 const SCALE_FACTOR: f64 = 10_000_000.0;
 const DENSE_TEMP_PREFIX: &str = "cosmo-dense-node-cache-";
 
+mod compact;
 pub mod compressed;
 #[cfg(test)]
 mod compressed_realdata;
@@ -75,12 +76,14 @@ pub struct NodeStoreReader {
 
 enum NodeStoreWriterImpl {
     Sparse(SparseNodeStoreWriter),
+    Compact(Box<compact::CompactNodeStoreWriter>),
     Dense(DenseNodeStoreWriter),
     Memory(MemoryNodeStore),
 }
 
 enum NodeStoreReaderImpl {
     Sparse(SparseNodeStoreReader),
+    Compact(compact::CompactNodeStoreReader),
     Dense(DenseNodeStoreReader),
     Memory(MemoryNodeStore),
     Persisted(persisted::PersistedNodeStore),
@@ -254,6 +257,15 @@ impl NodeStoreWriter {
         })
     }
 
+    /// Create a compact node store: the same input rules as sparse (sorted
+    /// node IDs), stored as the compressed block layout of the persisted
+    /// cache file in a temporary file about a third of the size.
+    pub fn new_compact() -> Result<Self> {
+        Ok(Self {
+            inner: NodeStoreWriterImpl::Compact(Box::new(compact::CompactNodeStoreWriter::new()?)),
+        })
+    }
+
     /// Create a dense node store backed by a file at the given path.
     /// The file is NOT automatically deleted - caller is responsible for cleanup.
     pub fn new_dense<P: AsRef<Path>>(path: P, max_nodes: u64) -> Result<Self> {
@@ -332,6 +344,9 @@ impl NodeStoreWriter {
             NodeStoreWriterImpl::Sparse(store) => store
                 .put_batch(&[(id, lat, lon)])
                 .map_err(|failed| failed.error),
+            NodeStoreWriterImpl::Compact(store) => store
+                .put_batch(&[(id, lat, lon)])
+                .map_err(|failed| failed.error),
             NodeStoreWriterImpl::Dense(store) => store.put(id, lat, lon),
             NodeStoreWriterImpl::Memory(store) => store.put(id, lat, lon),
         }
@@ -343,6 +358,7 @@ impl NodeStoreWriter {
     pub fn put_batch(&mut self, nodes: &[(u64, f64, f64)]) -> Result<(), NodePutError> {
         match &mut self.inner {
             NodeStoreWriterImpl::Sparse(store) => store.put_batch(nodes),
+            NodeStoreWriterImpl::Compact(store) => store.put_batch(nodes),
             NodeStoreWriterImpl::Dense(store) => {
                 each_put(nodes, |id, lat, lon| store.put(id, lat, lon))
             }
@@ -356,6 +372,9 @@ impl NodeStoreWriter {
     pub fn finalize(self) -> Result<NodeStoreReader> {
         match self.inner {
             NodeStoreWriterImpl::Sparse(store) => store.finalize(),
+            NodeStoreWriterImpl::Compact(store) => Ok(NodeStoreReader {
+                inner: NodeStoreReaderImpl::Compact(store.finalize()?),
+            }),
             NodeStoreWriterImpl::Dense(store) => store.finalize(),
             NodeStoreWriterImpl::Memory(store) => Ok(NodeStoreReader {
                 inner: NodeStoreReaderImpl::Memory(store),
@@ -441,11 +460,14 @@ impl NodeStoreReader {
         }
     }
 
-    /// An error (`node_cache_unusable`) if any lookup so far found the
-    /// persisted cache file corrupt. Other stores have nothing to report.
+    /// An error if any lookup so far found the cache corrupt:
+    /// `node_cache_unusable` for a persisted cache file, a plain environment
+    /// failure for the per-run compact cache. Other stores have nothing to
+    /// report.
     pub fn check_integrity(&self) -> Result<()> {
         match &self.inner {
             NodeStoreReaderImpl::Persisted(store) => store.check_integrity(),
+            NodeStoreReaderImpl::Compact(store) => store.check_integrity(),
             _ => Ok(()),
         }
     }
@@ -453,6 +475,7 @@ impl NodeStoreReader {
     pub fn get(&self, id: u64) -> Option<(f64, f64)> {
         match &self.inner {
             NodeStoreReaderImpl::Sparse(store) => store.get(id),
+            NodeStoreReaderImpl::Compact(store) => store.get(id),
             NodeStoreReaderImpl::Dense(store) => store.get(id),
             NodeStoreReaderImpl::Memory(store) => store.get(id),
             NodeStoreReaderImpl::Persisted(store) => store.get(id),

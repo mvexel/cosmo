@@ -169,7 +169,7 @@ pub(super) fn pack_fixed(lon: i32, lat: i32) -> i64 {
 }
 
 #[inline]
-fn unpack_fixed(packed: i64) -> (i32, i32) {
+pub(super) fn unpack_fixed(packed: i64) -> (i32, i32) {
     ((packed >> 32) as i32, packed as i32)
 }
 
@@ -221,7 +221,7 @@ impl Geometry {
         })
     }
 
-    fn payload_len(&self) -> u64 {
+    pub(super) fn payload_len(&self) -> u64 {
         self.top_offset + self.top_len - HEADER_LEN as u64
     }
 
@@ -343,6 +343,7 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Append the low `width` (at most 64) bits of `value`.
+    #[inline]
     fn put(&mut self, value: u64, width: u32) {
         if width > 32 {
             self.put_short(value & 0xFFFF_FFFF, 32);
@@ -352,21 +353,25 @@ impl<'a> BitWriter<'a> {
         }
     }
 
-    /// `width` at most 32, `value` already masked.
+    /// `width` at most 32, `value` already masked. Fewer than 32 bits are
+    /// pending between calls, so the accumulator never overflows.
+    #[inline]
     fn put_short(&mut self, value: u64, width: u32) {
         self.acc |= value << self.filled;
         self.filled += width;
-        while self.filled >= 8 {
-            self.out.push(self.acc as u8);
-            self.acc >>= 8;
-            self.filled -= 8;
+        if self.filled >= 32 {
+            self.out.extend_from_slice(&(self.acc as u32).to_le_bytes());
+            self.acc >>= 32;
+            self.filled -= 32;
         }
     }
 
     /// Pad with zero bits to a byte boundary.
-    fn finish(self) {
-        if self.filled > 0 {
+    fn finish(mut self) {
+        while self.filled > 0 {
             self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.filled = self.filled.saturating_sub(8);
         }
     }
 }
@@ -506,16 +511,16 @@ fn encode_delta(ids: &[u64], lons: &[i32], lats: &[i32], out: &mut Vec<u8>) {
 // ---------------------------------------------------------------------------
 // Writer
 
-/// Writes a compressed cache file next to its destination and publishes it
-/// atomically, like [`PersistedNodeCacheWriter`]. Memory use is one block plus
-/// 8 bytes per `256 * block_size` nodes; the block index is spooled to a
-/// second, unnamed temporary file in the same directory and appended at the
-/// end.
-pub struct CompressedNodeCacheWriter {
+/// Writes the DATA, INDEX and TOP sections of a compressed file behind a
+/// 4096-byte header slot. Memory use is one block plus 8 bytes per
+/// `256 * block_size` nodes; the block index is spooled to a second file and
+/// appended at the end. Shared by the persisted cache file and the per-run
+/// `compact` node cache; neither the header nor the ordering policy is its
+/// business.
+pub(super) struct BlockWriter {
     data: BufWriter<NamedTempFile>,
     index: BufWriter<File>,
     top: Vec<u64>,
-    destination: PathBuf,
     codec: Codec,
     block_size: usize,
     ids: Vec<u64>,
@@ -526,36 +531,34 @@ pub struct CompressedNodeCacheWriter {
     count: u64,
     block_count: u64,
     min_id: u64,
-    last_id: Option<u64>,
+}
+
+/// The finished sections of a compressed file; the header slot is untouched.
+pub(super) struct WrittenBlocks {
+    pub(super) file: BufWriter<NamedTempFile>,
+    pub(super) geometry: Geometry,
+    pub(super) node_count: u64,
+    pub(super) max_node_id: u64,
 }
 
 fn write_failed(error: std::io::Error) -> anyhow::Error {
     failure::environment(anyhow::Error::new(error).context("Cannot write node cache file"))
 }
 
-impl CompressedNodeCacheWriter {
-    pub fn create(destination: &Path, codec: Codec, block_size: u32) -> Result<Self> {
-        if !(1..=MAX_BLOCK_SIZE).contains(&block_size) {
-            return Err(failure::input(anyhow!(
-                "Node cache block size must be between 1 and {MAX_BLOCK_SIZE}, got {block_size}"
-            )));
-        }
-        let data = create_temp_sibling(destination)?;
-        let parent = sibling_dir(destination);
-        let index = tempfile::tempfile_in(parent)
-            .with_context(|| {
-                format!(
-                    "Cannot create node cache temporary file in {} (the directory must exist and be writable)",
-                    parent.display()
-                )
-            })
-            .map_err(failure::environment)?;
+impl BlockWriter {
+    /// `data` must be positioned right after its header slot; `index` is an
+    /// empty scratch file.
+    pub(super) fn new(
+        data: BufWriter<NamedTempFile>,
+        index: File,
+        codec: Codec,
+        block_size: u32,
+    ) -> Self {
         let block_size = block_size as usize;
-        Ok(Self {
+        Self {
             data,
             index: BufWriter::with_capacity(1 << 16, index),
             top: Vec::new(),
-            destination: destination.to_path_buf(),
             codec,
             block_size,
             ids: Vec::with_capacity(block_size),
@@ -566,37 +569,39 @@ impl CompressedNodeCacheWriter {
             count: 0,
             block_count: 0,
             min_id: 0,
-            last_id: None,
-        })
+        }
     }
 
-    /// Append one node. IDs must strictly increase.
+    /// The node appended last. It is still buffered: a full block is written
+    /// only when the next node arrives, so [`Self::replace_last`] can reach it.
     #[inline]
-    pub fn put_packed(&mut self, id: u64, packed: i64) -> Result<()> {
-        match self.last_id {
-            Some(last) if id < last => {
-                return Err(failure::input(anyhow!(
-                    "Node IDs are out of order; a node cache file needs an input sorted by type then id (run `osmium sort`)"
-                )));
-            }
-            Some(last) if id == last => {
-                return Err(failure::input(anyhow!(
-                    "Node ID {id} occurs more than once; the compressed node cache layout needs strictly increasing node IDs"
-                )));
-            }
-            Some(_) => {}
-            None => self.min_id = id,
-        }
-        self.last_id = Some(id);
-        self.count += 1;
-        let (lon, lat) = unpack_fixed(packed);
-        self.ids.push(id);
-        self.lons.push(lon);
-        self.lats.push(lat);
+    pub(super) fn last_id(&self) -> Option<u64> {
+        self.ids.last().copied()
+    }
+
+    /// Append one node. The caller guarantees `id` is above [`Self::last_id`].
+    #[inline]
+    pub(super) fn push(&mut self, id: u64, lon: i32, lat: i32) -> Result<()> {
         if self.ids.len() == self.block_size {
             self.flush_block()?;
         }
+        if self.count == 0 {
+            self.min_id = id;
+        }
+        self.count += 1;
+        self.ids.push(id);
+        self.lons.push(lon);
+        self.lats.push(lat);
         Ok(())
+    }
+
+    /// Overwrite the coordinates of the node appended last, if there is one.
+    #[inline]
+    pub(super) fn replace_last(&mut self, lon: i32, lat: i32) {
+        if let (Some(last_lon), Some(last_lat)) = (self.lons.last_mut(), self.lats.last_mut()) {
+            *last_lon = lon;
+            *last_lat = lat;
+        }
     }
 
     fn flush_block(&mut self) -> Result<()> {
@@ -621,13 +626,9 @@ impl CompressedNodeCacheWriter {
         Ok(())
     }
 
-    /// Append the index, write the header, sync, and publish under the
-    /// destination name.
-    pub fn finish(
-        mut self,
-        input: InputIdentity,
-        input_sha256: Option<[u8; 32]>,
-    ) -> Result<NodeCacheInfo> {
+    /// Write the last block, the padding, INDEX and TOP.
+    pub(super) fn finish(mut self) -> Result<WrittenBlocks> {
+        let max_node_id = self.last_id().unwrap_or(0);
         if !self.ids.is_empty() {
             self.flush_block()?;
         }
@@ -665,16 +666,86 @@ impl CompressedNodeCacheWriter {
             data.write_all(&first_id.to_le_bytes())
                 .map_err(write_failed)?;
         }
-
-        let header = Header {
+        Ok(WrittenBlocks {
+            file: data,
+            geometry,
             node_count: self.count,
-            max_node_id: self.last_id.unwrap_or(0),
-            payload_len: geometry.payload_len(),
+            max_node_id,
+        })
+    }
+}
+
+/// Writes a compressed cache file next to its destination and publishes it
+/// atomically, like [`PersistedNodeCacheWriter`]. The block index is spooled
+/// to a second, unnamed temporary file in the same directory.
+pub struct CompressedNodeCacheWriter {
+    blocks: BlockWriter,
+    destination: PathBuf,
+    last_id: Option<u64>,
+}
+
+impl CompressedNodeCacheWriter {
+    pub fn create(destination: &Path, codec: Codec, block_size: u32) -> Result<Self> {
+        if !(1..=MAX_BLOCK_SIZE).contains(&block_size) {
+            return Err(failure::input(anyhow!(
+                "Node cache block size must be between 1 and {MAX_BLOCK_SIZE}, got {block_size}"
+            )));
+        }
+        let data = create_temp_sibling(destination)?;
+        let parent = sibling_dir(destination);
+        let index = tempfile::tempfile_in(parent)
+            .with_context(|| {
+                format!(
+                    "Cannot create node cache temporary file in {} (the directory must exist and be writable)",
+                    parent.display()
+                )
+            })
+            .map_err(failure::environment)?;
+        Ok(Self {
+            blocks: BlockWriter::new(data, index, codec, block_size),
+            destination: destination.to_path_buf(),
+            last_id: None,
+        })
+    }
+
+    /// Append one node. IDs must strictly increase.
+    #[inline]
+    pub fn put_packed(&mut self, id: u64, packed: i64) -> Result<()> {
+        match self.last_id {
+            Some(last) if id < last => {
+                return Err(failure::input(anyhow!(
+                    "Node IDs are out of order; a node cache file needs an input sorted by type then id (run `osmium sort`)"
+                )));
+            }
+            Some(last) if id == last => {
+                return Err(failure::input(anyhow!(
+                    "Node ID {id} occurs more than once; the compressed node cache layout needs strictly increasing node IDs"
+                )));
+            }
+            _ => {}
+        }
+        self.last_id = Some(id);
+        let (lon, lat) = unpack_fixed(packed);
+        self.blocks.push(id, lon, lat)
+    }
+
+    /// Append the index, write the header, sync, and publish under the
+    /// destination name.
+    pub fn finish(
+        self,
+        input: InputIdentity,
+        input_sha256: Option<[u8; 32]>,
+    ) -> Result<NodeCacheInfo> {
+        let written = self.blocks.finish()?;
+        let header = Header {
+            node_count: written.node_count,
+            max_node_id: written.max_node_id,
+            payload_len: written.geometry.payload_len(),
             input,
             input_sha256,
-            compressed: Some(geometry),
+            compressed: Some(written.geometry),
         };
-        publish(data, &header, &self.destination)
+        publish(written.file, &header, &self.destination)
     }
 }
 

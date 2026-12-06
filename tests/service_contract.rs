@@ -797,6 +797,85 @@ fn panic_is_the_terminal_record_and_stops_the_run() {
     assert!(counts.contains(&100) && counts.contains(&300), "{counts:?}");
 }
 
+/// An allocation failure aborts the process; with `--json-events` the last
+/// thing on stderr is then the preformatted `out_of_memory` record, and the
+/// process still dies by SIGABRT. The trigger asks the system allocator for
+/// more than any address space holds, so the real failure path runs.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn allocation_failure_abort_is_reported_as_out_of_memory() {
+    use std::os::unix::process::ExitStatusExt;
+    const SIGABRT: i32 = 6;
+
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), WAYS);
+    let input = dir.path().join("repeated.osm.pbf");
+    fs::write(&input, fs::read(fixture()).unwrap().repeat(100)).unwrap();
+    let out = dir.path().join("out.geojsonl");
+    let manifest = dir.path().join("manifest.json");
+
+    let output = convert_plain(&input, &filters, &out)
+        .args(["--node-cache-mode", "memory", "--manifest"])
+        .arg(&manifest)
+        .env("COSMO_DEBUG_OOM_AT_BLOCK", "2")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(SIGABRT), "{output:?}");
+    assert_eq!(output.status.code(), None);
+    assert!(!manifest.exists());
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    // The runtime's own report (and, on macOS, the C allocator's) is plain
+    // text; consumers skip lines that are not JSON.
+    assert!(stderr.contains("memory allocation of"), "{stderr}");
+    let records: Vec<Value> = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert!(records.iter().any(|e| e["phase"] == "extracting_features"));
+    assert!(!records.iter().any(|e| e["event"] == "completed"));
+    assert!(!records.iter().any(|e| e["phase"] == "finalizing_outputs"));
+    assert_eq!(
+        records.iter().filter(|e| e["event"] == "failed").count(),
+        1,
+        "exactly one terminal record"
+    );
+    assert_eq!(
+        records.last().unwrap(),
+        &serde_json::json!({
+            "event": "failed", "code": "out_of_memory", "class": "environment",
+            "retryable": true,
+            "message": "memory allocation failed; the process aborted",
+            "schema_version": 1, "cosmo_version": env!("CARGO_PKG_VERSION")
+        })
+    );
+    // The record is the last line, and starts on a line of its own: the
+    // newline written in front of it leaves an empty line after complete output.
+    let lines: Vec<&str> = stderr.lines().collect();
+    let [.., before, last] = lines.as_slice() else {
+        panic!("{stderr}")
+    };
+    assert_eq!(*before, "");
+    assert!(last.starts_with(r#"{"event":"failed","code":"out_of_memory""#));
+    assert!(stderr.ends_with("}\n"));
+
+    // Without --json-events nothing changes: the same abort, no record.
+    let human = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+        .args(["convert", "--node-cache-mode", "memory", "--input"])
+        .arg(&input)
+        .arg("--filters")
+        .arg(&filters)
+        .arg("--output")
+        .arg(dir.path().join("human.geojsonl"))
+        .env("COSMO_DEBUG_OOM_AT_BLOCK", "2")
+        .output()
+        .unwrap();
+    assert_eq!(human.status.signal(), Some(SIGABRT));
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    assert!(stderr.contains("memory allocation of"), "{stderr}");
+    assert!(!stderr.contains("out_of_memory"), "{stderr}");
+}
+
 const RELATIONS: &str = "tables:\n  buildings:\n    filter: 'building'\n    geometry:\n      way: false\n      closed_way: polygon\n      relation: true\n    columns: []\n";
 
 fn index_nodes(input: &Path, cache: &Path) -> Command {
@@ -1899,4 +1978,91 @@ fn completed_and_manifest_report_peak_memory() {
     assert_eq!(last["event"], "failed");
     assert!(last.get("resources").is_none());
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}
+
+#[test]
+fn compact_node_cache_mode_matches_sparse_and_rejects_unsorted_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = fixture();
+    for (name, yaml) in [("ways", WAYS), ("relations", RELATIONS)] {
+        let work = dir.path().join(name);
+        fs::create_dir(&work).unwrap();
+        let filters = filters_in(&work, yaml);
+        // `--selective off`: build the node cache instead of reading only the
+        // needed nodes, which would bypass the mode under test.
+        let run = |mode: &str| {
+            let scratch = work.join(format!("scratch-{mode}"));
+            fs::create_dir(&scratch).unwrap();
+            let out = work.join(format!("{mode}.geojsonl"));
+            let output = convert_plain(&fixture, &filters, &out)
+                .args(["--node-cache-mode", mode, "--selective", "off"])
+                .env("TMPDIR", &scratch)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{mode}: {:?}", events(&output));
+            // The temporary cache file is gone when the run ends.
+            assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0, "{mode}");
+            (events(&output), sorted_lines(&out))
+        };
+        let (sparse_events, sparse_lines) = run("sparse");
+        let (compact_events, compact_lines) = run("compact");
+        assert!(!sparse_lines.is_empty(), "{name}");
+        assert_eq!(compact_lines, sparse_lines, "{name}");
+        // Same phases and counters as any other mode.
+        assert!(
+            phases(&compact_events).contains(&"indexing_nodes"),
+            "{name}"
+        );
+        assert_eq!(phases(&compact_events), phases(&sparse_events), "{name}");
+        assert_eq!(
+            counter_ids(&compact_events),
+            counter_ids(&sparse_events),
+            "{name}"
+        );
+        assert!(counter_ids(&compact_events).contains("indexed_nodes"));
+        let indexed = |events: &[Value]| {
+            events
+                .iter()
+                .rfind(|e| e["counter_id"] == "indexed_nodes")
+                .unwrap()["count"]
+                .clone()
+        };
+        assert_eq!(indexed(&compact_events), indexed(&sparse_events), "{name}");
+        assert_eq!(compact_events.last().unwrap()["event"], "completed");
+    }
+
+    // Unsorted node IDs fail exactly as they do for sparse: class `input`,
+    // the same message shape, with and without the needed-nodes strategy.
+    let filters = filters_in(dir.path(), WAYS);
+    let unsorted = dir.path().join("unsorted.osm.pbf");
+    fs::write(&unsorted, node_pbf(false, &[&[1, 2], &[5, 3]])).unwrap();
+    for selective in ["off", "auto"] {
+        let mut messages = Vec::new();
+        for mode in ["sparse", "compact"] {
+            let output = convert_plain(&unsorted, &filters, &dir.path().join("u.geojsonl"))
+                .args(["--node-cache-mode", mode, "--selective", selective])
+                .output()
+                .unwrap();
+            let failed = failure(&output, 1);
+            assert_eq!(
+                (&failed["code"], &failed["class"]),
+                (&"conversion_failed".into(), &"input".into()),
+                "{mode} {selective}"
+            );
+            let message = failed["message"].as_str().unwrap().to_owned();
+            assert!(
+                message.contains(&format!("out of order for {mode} cache")),
+                "{mode} {selective}: {message}"
+            );
+            messages.push(message.replace(mode, "MODE"));
+        }
+        assert_eq!(messages[0], messages[1], "{selective}");
+    }
+
+    // The mode is an ordinary value of --node-cache-mode.
+    let output = convert_plain(&fixture, &filters, &dir.path().join("x.geojsonl"))
+        .args(["--node-cache-mode", "compacted"])
+        .output()
+        .unwrap();
+    assert_eq!(failure(&output, 2)["code"], "invalid_arguments");
 }

@@ -4,8 +4,9 @@ use osmpbf::{BlobDecode, BlobType, Element, PrimitiveBlock, RelMemberType};
 use rayon::iter::Either;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::app::cache::{NodeCacheStats, NodeIdRun, NodeSample};
@@ -19,7 +20,9 @@ use crate::pipeline::{
 use crate::storage::{NodeStoreReader, NodeStoreWriter};
 use crate::utils::{CounterKind, ProgressCounter};
 
-use super::nodeblock::{par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable};
+use super::nodeblock::{
+    collect_member_ways, par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable,
+};
 use super::reporting::log_sorted_header;
 use super::sections::{Kinds, SectionIndex};
 use super::sink_setup::SinkMap;
@@ -480,8 +483,10 @@ impl Drop for WriterGuard {
     }
 }
 
-/// With a section index only the node blocks are read, plus the way blocks
-/// when `way_filter` is set.
+/// With a section index only the node blocks are read here; when
+/// `way_filter` is set the way section is then read on its own, by
+/// [`collect_member_ways`], for the refs of those ways. Without an index the
+/// one read of the whole file serves both.
 ///
 /// Blocks are always decoded in parallel. With `use_parallel` the node store
 /// receives them in whatever order they finish. Without it (the sparse cache,
@@ -496,16 +501,13 @@ pub(crate) fn pass1_index_nodes(
     way_filter: Option<Arc<HashSet<i64>>>,
     expected_nodes: Option<u64>,
 ) -> Result<IndexedInput> {
-    let section = sections.map(|index| {
-        let nodes = index.nodes();
-        let blocks = if way_filter.is_some() {
-            // Nodes precede ways, so the two sections form one run of blocks.
-            nodes.start..index.ways().end.max(nodes.end)
-        } else {
-            nodes
-        };
-        (index, blocks)
-    });
+    // A block on the boundary of the two sections is read by both: for its
+    // nodes here, for its ways by the member-way collection.
+    let section = sections.map(|index| (index, index.nodes()));
+    let (way_filter, indexed_member_ways) = match (sections, way_filter) {
+        (Some(index), Some(wanted)) => (None, Some((index, wanted))),
+        (_, way_filter) => (way_filter, None),
+    };
     let ordered = !use_parallel;
     // (position, blob) pairs. An ordered commit needs the blobs in file
     // order, which one reader feeding the workers gives; otherwise, with a
@@ -651,10 +653,13 @@ pub(crate) fn pass1_index_nodes(
         ));
     }
 
-    let way_store = Arc::try_unwrap(way_store)
-        .expect("way_store Arc should have single owner after decode")
-        .into_inner()
-        .unwrap();
+    let way_store = match indexed_member_ways {
+        Some((index, wanted)) => collect_member_ways(index, &wanted, || {})?,
+        None => Arc::try_unwrap(way_store)
+            .expect("way_store Arc should have single owner after decode")
+            .into_inner()
+            .unwrap(),
+    };
     Ok(IndexedInput {
         node_store,
         node_count,
@@ -759,6 +764,84 @@ pub(crate) fn extraction_kinds(config: &CompiledConfig) -> Kinds {
     kinds
 }
 
+/// Consecutive blocks a worker takes at a time in [`for_each_blob_in_order`].
+/// One keeps the workers within a block per thread of each other, so little
+/// finished output waits for an earlier block; the price is a file open and
+/// seek per block, which is small next to decoding it.
+const IN_ORDER_RUN_BLOCKS: usize = 1;
+
+/// Call `visit` for every blob of the given block ranges of an indexed file,
+/// from the rayon workers, each reading its own blobs.
+///
+/// `visit` gets the blob's sequence number: `first_seq` for the first block
+/// of the first range, counting up through the ranges in the order given.
+/// Workers take blocks in that order, which is what
+/// [`super::sink_writer::SinkSender::commit_block`] needs to write output in
+/// input order without holding much back. A read failure is passed to `visit`
+/// as the blob, so that it reaches the same error handling as the work
+/// itself. After the first error no further blocks are taken.
+pub(crate) fn for_each_blob_in_order<F>(
+    index: &SectionIndex,
+    ranges: &[Range<usize>],
+    first_seq: u64,
+    visit: F,
+) -> Result<()>
+where
+    F: Fn(u64, Result<NodeBlob>) -> Result<()> + Sync,
+{
+    let mut runs: Vec<(u64, Range<usize>)> = Vec::new();
+    let mut seq = first_seq;
+    for range in ranges {
+        for start in range.clone().step_by(IN_ORDER_RUN_BLOCKS) {
+            let run = start..(start + IN_ORDER_RUN_BLOCKS).min(range.end);
+            let blocks = run.len() as u64;
+            runs.push((seq, run));
+            seq += blocks;
+        }
+    }
+
+    let read_run = |first: u64, run: &Range<usize>| -> Result<()> {
+        let mut seq = first;
+        match NodeBlobs::from_section(index, run.clone()) {
+            Ok(blobs) => {
+                for blob in blobs {
+                    visit(seq, blob.map_err(anyhow::Error::from))?;
+                    seq += 1;
+                }
+            }
+            Err(error) => return visit(seq, Err(error)),
+        }
+        if seq != first + run.len() as u64 {
+            return visit(
+                seq,
+                Err(anyhow!(
+                    "Pipeline: input ended inside data blocks {}..{}",
+                    run.start,
+                    run.end
+                )),
+            );
+        }
+        Ok(())
+    };
+
+    let next_run = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    (0..rayon::current_num_threads())
+        .into_par_iter()
+        .try_for_each(|_| -> Result<()> {
+            while !failed.load(Ordering::Relaxed) {
+                let Some((first, run)) = runs.get(next_run.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                if let Err(error) = read_run(*first, run) {
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(error);
+                }
+            }
+            Ok(())
+        })
+}
+
 /// Run `processor` over the input's data blocks and stream its rows to the
 /// sinks.
 ///
@@ -804,39 +887,46 @@ where
     let output = writer.sender();
 
     let processor = processor.clone();
-    let process_blob = |blob: NodeBlob| -> Result<()> {
-        let block = match blocks.decode(blob)? {
-            DecodedBlob::Header => return Ok(()),
-            DecodedBlob::Block(block) => Some(block),
-            // What the processor would have returned for it: no rows.
-            DecodedBlob::Skipped => None,
-            DecodedBlob::Unknown(unknown) => {
-                tracing::info!("Unknown blob: {}", unknown);
-                return Ok(());
+    // `seq` is the blob's position in input order among the blobs this pass
+    // reads; the writer commits them in that order.
+    let process_blob = |seq: u64, blob: Result<NodeBlob>| -> Result<()> {
+        output.commit_block(seq, || {
+            let block = match blocks.decode(blob?)? {
+                DecodedBlob::Header => return Ok(Vec::new()),
+                DecodedBlob::Block(block) => Some(block),
+                // What the processor would have returned for it: no rows.
+                DecodedBlob::Skipped => None,
+                DecodedBlob::Unknown(unknown) => {
+                    tracing::info!("Unknown blob: {}", unknown);
+                    return Ok(Vec::new());
+                }
+            };
+
+            progress.inc(1);
+            #[cfg(debug_assertions)]
+            crate::events::debug_panic_trigger();
+            #[cfg(debug_assertions)]
+            crate::oom::debug_trigger();
+
+            match block {
+                Some(block) => processor.process_block(block),
+                None => Ok(Vec::new()),
             }
-        };
-
-        progress.inc(1);
-        #[cfg(debug_assertions)]
-        crate::events::debug_panic_trigger();
-
-        let Some(block) = block else {
-            return Ok(());
-        };
-        output.send_block(processor.process_block(block)?)
+        })
     };
     let decode_result = match &selected {
-        // Workers read their own blobs.
-        Some((index, ranges)) => {
-            par_node_blobs(index, ranges).try_for_each(|entry| process_blob(entry?.1))
-        }
-        // One reader feeds the workers.
+        // Workers read their own blobs, taking them in input order.
+        Some((index, ranges)) => for_each_blob_in_order(index, ranges, 0, process_blob),
+        // One reader feeds the workers, in input order.
         None => NodeBlobs::from_path(input.path)
             .map_err(anyhow::Error::from)
             .and_then(|reader| {
                 reader
+                    .enumerate()
                     .par_bridge()
-                    .try_for_each(|blob_result| process_blob(blob_result?))
+                    .try_for_each(|(seq, blob_result)| {
+                        process_blob(seq as u64, blob_result.map_err(anyhow::Error::from))
+                    })
             }),
     };
 

@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Invalid filter configurations add path-free `diagnostics` with `table`, `column`, `mapping`, and YAML `line`/`column_number` where known.
   - `progress` records carry a stable `counter_id`, a `unit`, and a `total` when an earlier pass already established it.
   - With `--json-events`, a panic is reported as a `failed` record with code `internal_error` and the process exits immediately with status 101.
+  - With `--json-events`, an allocation failure that aborts the process is reported, on a best-effort basis, as a `failed` record with code `out_of_memory`, class `environment`, written just before the process dies by `SIGABRT` as before. Not possible when the kernel kills the process (`SIGKILL`).
 
 ### Changed
 
