@@ -170,7 +170,7 @@ pub struct ConvertArgs {
     #[arg(long, value_name = "CODEC", env = "COSMO_PARQUET_COMPRESSION")]
     pub parquet_compression: Option<ParquetCompression>,
 
-    /// Most rows in a GeoParquet row group (at least 1000) [default: 1048576]
+    /// Most rows in a GeoParquet row group (at least 1000) [default: 131072]
     #[arg(
         long,
         value_name = "ROWS",
