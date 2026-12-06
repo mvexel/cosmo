@@ -184,7 +184,10 @@ container memory limit. Counted against it:
 - 17 bytes per distinct node referenced by a way the scan takes (a selected
   way, or one that only carries the strings the filters require, see above) or
   by a member way of a selected relation (ID, coordinates, presence bit), and
-- 8 bytes per node ref plus 64 bytes per member way of selected relations.
+- the store of the member ways of selected relations, as allocated: the node
+  refs of each way in a compact encoding (one to two bytes per ref for most
+  ways, in buffers of up to 1 MiB) and about 20 to 40 bytes per way for the
+  index.
 
 Not counted: block decode buffers and feature batches in flight (as in every
 run, proportional to `--jobs`), and the set of member way IDs from the relation

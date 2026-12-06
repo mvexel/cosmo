@@ -13,8 +13,8 @@ use crate::app::cache::{NodeCacheStats, NodeIdRun, NodeSample};
 use crate::config::{CompiledConfig, RuntimeConfig};
 use crate::metadata::{MetadataAvailability, MetadataObservations};
 use crate::pipeline::{
-    observe_skipped_block, BlockProcessor, NodesOnlyProcessor, ObservedElements, PrefilterScope,
-    StandardProcessor, WayStore,
+    observe_skipped_block, BlockPlan, BlockProcessor, NodesOnlyProcessor, ObservedElements,
+    PrefilterScope, StandardProcessor, WayStore,
 };
 
 use crate::storage::{NodeStoreReader, NodeStoreWriter};
@@ -27,7 +27,7 @@ use super::nodeblock::{
 use super::reporting::log_sorted_header;
 use super::sections::{Kinds, SectionIndex};
 use super::sink_setup::SinkMap;
-use super::sink_writer::SinkWriter;
+use super::sink_writer::{BlockWork, SinkWriter};
 
 /// Decides, from a block's string table alone, that a pass can leave the
 /// block unparsed: the prefilter rules it out and the pass would not have
@@ -596,7 +596,7 @@ pub(crate) fn pass1_index_nodes(
     // does not see every block.
     let data_blocks = Arc::new(AtomicU64::new(0));
     let (tx, rx) = bounded::<(u64, NodeBatch)>(64);
-    let way_store: Arc<Mutex<WayStore>> = Arc::new(Mutex::new(HashMap::new()));
+    let way_store: Arc<Mutex<WayStore>> = Arc::new(Mutex::new(WayStore::new()));
     let header_logged = Arc::new(AtomicBool::new(false));
     if let Some(index) = sections {
         // The header blob is outside the blocks read below.
@@ -798,9 +798,7 @@ fn index_blob(
                 let mut ws = way_store
                     .lock()
                     .map_err(|_| anyhow!("Pipeline: way store lock poisoned"))?;
-                for (id, refs) in way_batch {
-                    ws.insert(id, refs);
-                }
+                ws.extend(way_batch);
             }
         }
         Ok(BlobDecode::Unknown(unknown)) => {
@@ -910,6 +908,25 @@ where
         })
 }
 
+/// The rows of `block`, or the means to produce them part by part, as the
+/// processor plans it.
+pub(crate) fn block_work<P>(processor: &Arc<P>, block: PrimitiveBlock) -> Result<BlockWork>
+where
+    P: BlockProcessor + 'static,
+{
+    Ok(match processor.plan(&block) {
+        BlockPlan::Whole => BlockWork::Rows(processor.process_block(block)?),
+        BlockPlan::Empty => BlockWork::Rows(Vec::new()),
+        BlockPlan::Parts(count) => {
+            let processor = Arc::clone(processor);
+            BlockWork::Parts {
+                count,
+                produce: Arc::new(move |part| processor.process_part(&block, part)),
+            }
+        }
+    })
+}
+
 /// Run `processor` over the input's data blocks and stream its rows to the
 /// sinks.
 ///
@@ -958,15 +975,15 @@ where
     // `seq` is the blob's position in input order among the blobs this pass
     // reads; the writer commits them in that order.
     let process_blob = |seq: u64, blob: Result<NodeBlob>| -> Result<()> {
-        output.commit_block(seq, || {
+        output.commit_work(seq, || {
             let block = match blocks.decode(blob?)? {
-                DecodedBlob::Header => return Ok(Vec::new()),
+                DecodedBlob::Header => return Ok(BlockWork::Rows(Vec::new())),
                 DecodedBlob::Block(block) => Some(block),
                 // What the processor would have returned for it: no rows.
                 DecodedBlob::Skipped => None,
                 DecodedBlob::Unknown(unknown) => {
                     tracing::info!("Unknown blob: {}", unknown);
-                    return Ok(Vec::new());
+                    return Ok(BlockWork::Rows(Vec::new()));
                 }
             };
 
@@ -977,8 +994,8 @@ where
             crate::oom::debug_trigger();
 
             match block {
-                Some(block) => processor.process_block(block),
-                None => Ok(Vec::new()),
+                Some(block) => block_work(&processor, block),
+                None => Ok(BlockWork::Rows(Vec::new())),
             }
         })
     };
@@ -1487,6 +1504,78 @@ tables:
                     assert_eq!(read, expected, "{label}");
                 }
                 assert!(read <= blocks.len(), "{label}");
+            }
+        }
+    }
+
+    /// Blocks of relations large enough to be committed in parts give the
+    /// rows of every relation once and in input order, at any thread count,
+    /// with and without a section index.
+    #[test]
+    fn large_relation_blocks_are_extracted_in_input_order() {
+        use crate::app::sections::testpbf::{self, Elem};
+
+        // 30 closed ways as in `extraction_blocks`, then 1,500 relations in
+        // blocks of 700: two blocks of three parts and one small block.
+        let mut blocks = extraction_blocks(200, false);
+        blocks.retain(|block| !matches!(block[0], Elem::Relation(..)));
+        let relations: Vec<Elem> = (1..=1_500)
+            .map(|id| Elem::Relation(id, vec![(id - 1) % 30 + 1]))
+            .collect();
+        blocks.extend(relations.chunks(700).map(<[Elem]>::to_vec));
+        let file = testpbf::file(true, &blocks);
+        let path = file.path();
+        let index = SectionIndex::build(path)
+            .unwrap()
+            .expect("sorted file should be indexed");
+        let config = Arc::new(extraction_config(false, true, true));
+
+        for threads in [1, 3, 8] {
+            for sections in [None, Some(&index)] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let rows = pool.install(|| {
+                    let way_filter =
+                        Arc::new(pass0_scan_relations(path, sections, &config, None).unwrap());
+                    let indexed = pass1_index_nodes(
+                        path,
+                        sections,
+                        NodeStoreWriter::new_memory(),
+                        true,
+                        Some(way_filter),
+                        None,
+                    )
+                    .unwrap();
+                    let (sinks, recorded) = recording_sinks(&config);
+                    let counts = pass2_process(
+                        ExtractionInput {
+                            path,
+                            sections,
+                            data_blocks: Some(indexed.data_blocks),
+                        },
+                        Arc::clone(&config),
+                        Arc::new(RuntimeConfig::default()),
+                        Arc::new(indexed.node_store.finalize().unwrap()),
+                        Arc::new(indexed.way_store),
+                        sinks,
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(counts["relations"], 1_500);
+                    assert_eq!(counts["ways"], 34);
+                    let rows = recorded["relations"].lock().unwrap().clone();
+                    rows
+                });
+                let label = format!("{threads} threads, sections {}", sections.is_some());
+                assert_eq!(rows.len(), 1_500, "{label}");
+                for (at, row) in rows.iter().enumerate() {
+                    assert!(
+                        row.contains(&format!("Integer({})", at + 1)),
+                        "{label}: row {at} is {row}"
+                    );
+                }
             }
         }
     }

@@ -323,29 +323,35 @@ fn collect_relation_ways(
     }
     let blobs = NodeBlobs::from_path(path)?;
 
-    let found = blobs
+    let ways = blobs
         .par_bridge()
-        .try_fold(Vec::new, |mut found, blob| -> Result<_> {
-            if let DecodedBlob::Block(block) = blob?.decode(None)? {
-                blocks_read.fetch_add(1, Ordering::Relaxed);
-                progress.inc(1);
-                for group in block.groups() {
-                    for way in group.ways() {
-                        let id = way.id();
-                        if way_ids.contains(&id) {
-                            found.push((id, way.refs().collect::<Vec<i64>>()));
+        .try_fold(
+            || (WayStore::new(), Vec::new()),
+            |(mut store, mut refs), blob| -> Result<_> {
+                if let DecodedBlob::Block(block) = blob?.decode(None)? {
+                    blocks_read.fetch_add(1, Ordering::Relaxed);
+                    progress.inc(1);
+                    for group in block.groups() {
+                        for way in group.ways() {
+                            let id = way.id();
+                            if way_ids.contains(&id) {
+                                refs.clear();
+                                refs.extend(way.refs());
+                                store.insert(id, &refs);
+                            }
                         }
                     }
                 }
-            }
-            Ok(found)
-        })
-        .try_reduce(Vec::new, |mut left, mut right| {
-            left.append(&mut right);
+                Ok((store, refs))
+            },
+        )
+        .map(|folded| folded.map(|(store, _)| store))
+        .try_reduce(WayStore::new, |mut left, right| {
+            left.merge(right);
             Ok(left)
         })?;
     progress.finish();
-    Ok((found.into_iter().collect(), blocks_read.into_inner()))
+    Ok((ways, blocks_read.into_inner()))
 }
 
 #[cfg(test)]

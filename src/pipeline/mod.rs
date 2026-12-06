@@ -28,11 +28,12 @@ use crate::storage::{NodeLookup, NodeStoreReader};
 use crate::utils::build_tag_map;
 
 mod prefilter;
+mod way_store;
 
 pub use prefilter::{BlockPrefilter, BlockStrings, PrefilterScope};
 
 /// In-memory store mapping way ID → node ref IDs, used for relation assembly.
-pub type WayStore = HashMap<i64, Vec<i64>>;
+pub use way_store::WayStore;
 
 /// Check if a geometry intersects with a bounding box.
 /// Returns true if no bbox is set (no filtering), or if the geometry intersects the bbox.
@@ -72,8 +73,56 @@ fn geometry_intersects_bbox(geometry: &Geometry<f64>, bbox: Option<[f64; 4]>) ->
     }
 }
 
+/// How the rows of a block are to be produced.
+pub enum BlockPlan {
+    /// By one call of [`BlockProcessor::process_block`].
+    Whole,
+    /// The block has no rows and has been accounted for.
+    Empty,
+    /// By [`BlockProcessor::process_part`] for each part below this count;
+    /// the block's rows are those of the parts, in order.
+    Parts(usize),
+}
+
 pub trait BlockProcessor: Send + Sync {
     fn process_block(&self, block: PrimitiveBlock) -> Result<Vec<(String, FeatureRow)>>;
+
+    /// Called once per block, before any of its rows are produced.
+    fn plan(&self, _block: &PrimitiveBlock) -> BlockPlan {
+        BlockPlan::Whole
+    }
+
+    /// The rows of one part of a block that [`Self::plan`] divided. Parts of
+    /// a block may be processed on different threads at the same time.
+    fn process_part(
+        &self,
+        _block: &PrimitiveBlock,
+        _part: usize,
+    ) -> Result<Vec<(String, FeatureRow)>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Relations to a part of a block committed in parts. A block of 8,000
+/// multipolygon relations takes between a tenth of a second and more than a
+/// second to assemble and encodes to tens of megabytes; a part of this size
+/// is a few milliseconds and around a megabyte.
+const RELATIONS_PER_PART: usize = 256;
+
+/// Number of relations in a block that holds nothing else, `None` for any
+/// other block.
+fn relations_only(block: &PrimitiveBlock) -> Option<usize> {
+    let mut relations = 0;
+    for group in block.groups() {
+        if group.nodes().next().is_some()
+            || group.dense_nodes().next().is_some()
+            || group.ways().next().is_some()
+        {
+            return None;
+        }
+        relations += group.relations().count();
+    }
+    Some(relations)
 }
 
 pub struct StandardProcessor {
@@ -89,6 +138,46 @@ impl BlockProcessor for StandardProcessor {
     fn process_block(&self, block: PrimitiveBlock) -> Result<Vec<(String, FeatureRow)>> {
         process_block_collect(
             block,
+            &self.config,
+            &self.runtime,
+            &self.node_store,
+            &self.way_store,
+            self.metadata_availability.as_deref(),
+            &self.relation_failures,
+        )
+    }
+
+    /// Blocks of relations are processed in parts when some table takes
+    /// relations: assembling their geometry is what makes a block slow.
+    fn plan(&self, block: &PrimitiveBlock) -> BlockPlan {
+        if !self.config.tables.values().any(|t| t.geometry.relation) {
+            return BlockPlan::Whole;
+        }
+        let Some(relations) = relations_only(block) else {
+            return BlockPlan::Whole;
+        };
+        if relations <= RELATIONS_PER_PART {
+            return BlockPlan::Whole;
+        }
+        if skip_ruled_out_block(block, &self.config, self.metadata_availability.as_deref()) {
+            return BlockPlan::Empty;
+        }
+        BlockPlan::Parts(relations.div_ceil(RELATIONS_PER_PART))
+    }
+
+    fn process_part(
+        &self,
+        block: &PrimitiveBlock,
+        part: usize,
+    ) -> Result<Vec<(String, FeatureRow)>> {
+        let relations = block
+            .groups()
+            .flat_map(|group| group.relations())
+            .skip(part * RELATIONS_PER_PART)
+            .take(RELATIONS_PER_PART)
+            .map(Element::Relation);
+        process_elements(
+            relations,
             &self.config,
             &self.runtime,
             &self.node_store,
@@ -542,19 +631,30 @@ fn build_relation_geometry(
     nodes: &mut NodeLookup<'_>,
     way_store: &WayStore,
 ) -> Result<Geometry<f64>, crate::multipolygon::Problem> {
-    let members: Vec<_> = rel
+    // The refs of the member ways, one after the other, and where each
+    // way's are; `None` for a way that is not in the store.
+    let mut refs: Vec<i64> = Vec::new();
+    let spans: Vec<_> = rel
         .members()
         .filter(|member| member.member_type == RelMemberType::Way)
-        .map(|member| crate::multipolygon::WayMember {
+        .map(|member| {
+            let start = refs.len();
+            let found = way_store.read_into(member.member_id, &mut refs);
+            (member, found.then_some(start..refs.len()))
+        })
+        .collect();
+    let members: Vec<_> = spans
+        .into_iter()
+        .map(|(member, span)| crate::multipolygon::WayMember {
             way_id: member.member_id,
             role: member.role().unwrap_or(""),
-            nodes: way_store.get(&member.member_id).map(Vec::as_slice),
+            nodes: span.map(|span| &refs[span]),
         })
         .collect();
     let assembled = crate::multipolygon::assemble(&members, &mut |id| {
         u64::try_from(id).ok().and_then(|id| nodes.get(id))
     })?;
-    let mut polygons = assembled.to_geo();
+    let mut polygons = assembled.into_geo();
     // Preserve the existing output type for single-outer relations.
     if polygons.0.len() == 1 {
         polygons
@@ -576,12 +676,33 @@ pub fn process_block_collect(
     metadata_availability: Option<&MetadataAvailability>,
     relation_failures: &Mutex<BTreeMap<&'static str, u64>>,
 ) -> Result<Vec<(String, FeatureRow)>> {
-    if config
+    if skip_ruled_out_block(&block, config, metadata_availability) {
+        return Ok(Vec::new());
+    }
+    process_elements(
+        block.elements(),
+        config,
+        runtime,
+        node_store,
+        way_store,
+        metadata_availability,
+        relation_failures,
+    )
+}
+
+/// True when the block prefilter rules the block out of extraction; the
+/// block is then accounted for and no element of it needs processing.
+fn skip_ruled_out_block(
+    block: &PrimitiveBlock,
+    config: &CompiledConfig,
+    metadata_availability: Option<&MetadataAvailability>,
+) -> bool {
+    let ruled_out = config
         .block_prefilter
-        .rules_out(&block, PrefilterScope::Extraction)
-    {
+        .rules_out(block, PrefilterScope::Extraction);
+    if ruled_out {
         observe_skipped_block(
-            &block,
+            block,
             config,
             metadata_availability,
             ObservedElements {
@@ -590,11 +711,23 @@ pub fn process_block_collect(
                 relations: true,
             },
         );
-        return Ok(Vec::new());
     }
+    ruled_out
+}
 
+/// The rows of `elements`, which are all or some of the elements of a block
+/// that the block prefilter did not rule out, in their order.
+fn process_elements<'a>(
+    elements: impl Iterator<Item = Element<'a>>,
+    config: &CompiledConfig,
+    runtime: &RuntimeConfig,
+    node_store: &NodeStoreReader,
+    way_store: &WayStore,
+    metadata_availability: Option<&MetadataAvailability>,
+    relation_failures: &Mutex<BTreeMap<&'static str, u64>>,
+) -> Result<Vec<(String, FeatureRow)>> {
     let mut rows = Vec::new();
-    // Counted per block and added once, not per element on shared counters.
+    // Counted per call and added once, not per element on shared counters.
     let metadata_totals = metadata_availability;
     let metadata_observations = metadata_totals.map(|_| MetadataObservations::default());
     let metadata_availability = metadata_observations.as_ref();
@@ -614,7 +747,7 @@ pub fn process_block_collect(
     // Consecutive refs are mostly neighbours in the node cache.
     let mut nodes = node_store.lookup();
 
-    for element in block.elements() {
+    for element in elements {
         match element {
             Element::Node(node) => {
                 let tag_map = ElementTags::read(&mut tag_buffer, node.tags());
@@ -852,7 +985,19 @@ pub fn process_block_collect(
                     continue;
                 }
                 let member_ids: Vec<i64> = rel.members().map(|m| m.member_id).collect();
-                for (table_name, table) in tables {
+                // The last table takes the geometry and the member list;
+                // only a relation selected by several tables is copied.
+                let mut shared = Some((geometry, member_ids));
+                let last_table = tables.len() - 1;
+                for (position, (table_name, table)) in tables.into_iter().enumerate() {
+                    let owned = if position == last_table {
+                        shared.take()
+                    } else {
+                        shared.clone()
+                    };
+                    let Some((geometry, member_ids)) = owned else {
+                        break;
+                    };
                     let row_metadata = if columns_need_metadata(&table.columns) {
                         Some(get_or_insert_observed_metadata(
                             &mut metadata,
@@ -869,12 +1014,12 @@ pub fn process_block_collect(
                         None
                     };
                     let row = build_feature_row(
-                        geometry.clone(),
+                        geometry,
                         tag_map.owned(),
                         &table.columns,
                         runtime,
                         row_metadata,
-                        Some(member_ids.clone()),
+                        Some(member_ids),
                         config,
                     );
                     rows.push((table_name.clone(), row));

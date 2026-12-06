@@ -39,8 +39,8 @@ use crate::config::{CompiledConfig, NodeCacheMode, RuntimeConfig};
 use crate::metadata::{MetadataAvailability, MetadataObservations};
 use crate::pipeline::{
     observe_skipped_block, process_block_nodes_only_collect, untagged_ways_may_match,
-    way_matches_any_table, BlockProcessor, ObservedElements, PrefilterScope, StandardProcessor,
-    TagBuffer, WayStore,
+    way_matches_any_table, ObservedElements, PrefilterScope, StandardProcessor, TagBuffer,
+    WayStore,
 };
 use crate::storage::SubsetNodeStore;
 use crate::utils::{CounterKind, ProgressCounter};
@@ -49,19 +49,15 @@ use super::cli::{ConvertArgs, SelectiveMode};
 use super::nodeblock::{
     par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable, WayScan, WayScanRequest,
 };
-use super::passes::{for_each_blob_in_order, needs_way_store, BlockSkipper};
+use super::passes::{block_work, for_each_blob_in_order, needs_way_store, BlockSkipper};
 use super::sections::{par_chunks, SectionIndex};
 use super::sink_setup::SinkMap;
-use super::sink_writer::{SinkSender, SinkWriter};
+use super::sink_writer::{BlockWork, SinkSender, SinkWriter};
 
 /// Budgeted bytes per needed node: 8 for its ID, 8 for its coordinates and
 /// one presence bit, rounded up. The scan's ID list, duplicates included,
 /// stays below 16 bytes per distinct node plus `MIN_DEDUP_GROWTH` IDs.
 const BYTES_PER_NEEDED_NODE: u64 = 17;
-/// Budgeted bytes per node ref of a relation member way kept for assembly.
-const BYTES_PER_WAY_REF: u64 = 8;
-/// Budgeted fixed cost of one kept relation member way (map entry and Vec).
-const BYTES_PER_WAY: u64 = 64;
 /// The needed list is deduplicated whenever it has at least doubled, and at
 /// least every this many new IDs.
 #[cfg(not(test))]
@@ -381,13 +377,24 @@ fn estimate_skipping(
     };
     let sum = |of: &dyn Fn(&WayScan) -> u64| scans.iter().map(of).sum::<u64>();
     let needed_nodes = scale(sum(&|scan| scan.node_ids.len() as u64));
-    let member_refs = sum(&|scan| scan.members.iter().map(|(_, refs)| refs.len() as u64).sum());
+    // The member-way store, as large as it can be for ways like the sampled
+    // ones.
+    let member_refs_bytes = sum(&|scan| {
+        let encoded = scan
+            .members
+            .iter()
+            .map(|(_, refs)| WayStore::encoded_len(refs));
+        encoded.sum()
+    });
+    let member_ways = sum(&|scan| scan.members.len() as u64);
+    let way_store_bytes = if member_ways == 0 {
+        0
+    } else {
+        WayStore::bytes_bound(scale(member_ways), scale(member_refs_bytes))
+    };
     let needed_bytes = needed_nodes
         .saturating_mul(BYTES_PER_NEEDED_NODE)
-        .saturating_add(scale(member_refs).saturating_mul(BYTES_PER_WAY_REF))
-        .saturating_add(
-            scale(sum(&|scan| scan.members.len() as u64)).saturating_mul(BYTES_PER_WAY),
-        );
+        .saturating_add(way_store_bytes);
     let node_blocks = index.nodes().len() as u64;
     // The node section is only looked at when the budget does not already
     // decide.
@@ -674,14 +681,14 @@ fn run(
         if has_node_tables {
             blocks.extend(shared_blocks.iter().copied());
         }
-        let processor = StandardProcessor {
+        let processor = Arc::new(StandardProcessor {
             relation_failures: Mutex::default(),
             config: Arc::clone(config),
             runtime: Arc::clone(runtime),
             node_store,
             way_store: Arc::new(way_store),
             metadata_availability: metadata_availability.cloned(),
-        };
+        });
         // The node read numbered its blocks when it emitted their features;
         // extraction continues from there.
         let first_seq = if has_node_tables {
@@ -703,7 +710,6 @@ struct Needed {
     node_ids: Vec<u64>,
     /// Refs of the member ways of selected relations, as pass 1 collects them.
     way_store: WayStore,
-    way_store_refs: u64,
     /// Blocks holding at least one way selected by a table, or, where the
     /// scan walked, one that can be.
     way_blocks: Vec<usize>,
@@ -718,10 +724,9 @@ impl Needed {
             .saturating_add(self.way_store_bytes())
     }
 
+    /// What the member-way store holds, as allocated.
     fn way_store_bytes(&self) -> u64 {
-        self.way_store_refs
-            .saturating_mul(BYTES_PER_WAY_REF)
-            .saturating_add((self.way_store.len() as u64).saturating_mul(BYTES_PER_WAY))
+        self.way_store.heap_bytes()
     }
 
     /// Make room for `more` IDs without the doubling `Vec` does on its own:
@@ -844,8 +849,7 @@ fn scan_ways(
         .any(|table| table.geometry.processes_ways());
     let state = Mutex::new(Needed {
         node_ids: Vec::new(),
-        way_store: HashMap::new(),
-        way_store_refs: 0,
+        way_store: WayStore::new(),
         way_blocks: Vec::new(),
         distinct: 0,
     });
@@ -871,8 +875,7 @@ fn scan_ways(
         state.reserve_ids(ids.len());
         state.node_ids.append(&mut ids);
         for (id, refs) in members {
-            state.way_store_refs += refs.len() as u64;
-            state.way_store.insert(id, refs);
+            state.way_store.insert(id, &refs);
         }
         if selected {
             state.way_blocks.push(block_index);
@@ -1294,7 +1297,7 @@ fn cache_would_accept(cache: &ResolvedNodeCacheMode, stats: &NodeCacheStats) -> 
 fn extract(
     index: &SectionIndex,
     blocks: &BTreeSet<usize>,
-    processor: &StandardProcessor,
+    processor: &Arc<StandardProcessor>,
     output: &SinkSender,
     first_seq: u64,
 ) -> Result<()> {
@@ -1310,7 +1313,7 @@ fn extract(
         PrefilterScope::Extraction,
     );
     for_each_blob_in_order(index, &contiguous_runs(blocks), first_seq, |seq, blob| {
-        output.commit_block(seq, || {
+        output.commit_work(seq, || {
             let block = match skipper.decode(blob?)? {
                 DecodedBlob::Block(block) => Some(block),
                 // What the processor would have returned for it: no rows.
@@ -1323,8 +1326,8 @@ fn extract(
             #[cfg(debug_assertions)]
             crate::oom::debug_trigger();
             match block {
-                Some(block) => processor.process_block(block),
-                None => Ok(Vec::new()),
+                Some(block) => block_work(processor, block),
+                None => Ok(BlockWork::Rows(Vec::new())),
             }
         })
     })?;

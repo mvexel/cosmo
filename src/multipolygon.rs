@@ -30,15 +30,89 @@
 //!
 //! Not checked: whether two rings cross each other.
 
-use geo::orient::{Direction, Orient};
+use geo::algorithm::winding_order::Winding;
 use geo_types::{Coord, LineString, MultiPolygon, Polygon as GeoPolygon};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
 
 /// A node id.
 pub type NodeId = i64;
 /// A way id.
 pub type WayId = i64;
+
+/// Hasher for sets and maps keyed by one node or way id. Every node of every
+/// ring goes through such a set, and the default hasher costs several times
+/// the rest of that work. Nothing here depends on the order a set or map
+/// iterates in, so the key does not show in any output.
+pub(crate) struct IdHasher {
+    key: (u64, u64),
+    hash: u64,
+}
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        // Two rounds of multiply-and-fold: IDs are dense runs of integers,
+        // and the table takes its bucket from the low bits and its tag from
+        // the high ones. The second multiplier is part of the key, so which
+        // IDs share a bucket cannot be worked out from the IDs alone.
+        let mixed = (self.hash ^ value ^ self.key.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mixed = (mixed ^ (mixed >> 32)).wrapping_mul(self.key.1);
+        self.hash = mixed ^ (mixed >> 29);
+    }
+
+    fn write_i64(&mut self, value: i64) {
+        self.write_u64(value as u64);
+    }
+}
+
+/// Makes [`IdHasher`]s with one key. The default key is drawn once per
+/// process from the standard library's random hasher state, so a crafted
+/// input cannot be made to fill one bucket of these tables.
+#[derive(Clone, Copy)]
+pub(crate) struct IdHashKey(u64, u64);
+
+impl IdHashKey {
+    fn from_seed(seed: u64) -> Self {
+        let other = seed.rotate_left(32) ^ 0xD6E8_FEB8_6659_FD93;
+        // An even multiplier would discard high bits.
+        Self(seed, other | 1)
+    }
+}
+
+impl Default for IdHashKey {
+    fn default() -> Self {
+        static KEY: OnceLock<u64> = OnceLock::new();
+        let seed =
+            *KEY.get_or_init(|| std::collections::hash_map::RandomState::new().hash_one(0x1D_u64));
+        Self::from_seed(seed)
+    }
+}
+
+impl BuildHasher for IdHashKey {
+    type Hasher = IdHasher;
+
+    fn build_hasher(&self) -> IdHasher {
+        IdHasher {
+            key: (self.0, self.1),
+            hash: 0,
+        }
+    }
+}
+
+type IdSet = HashSet<i64, IdHashKey>;
+pub(crate) type IdMap<V> = HashMap<i64, V, IdHashKey>;
 
 /// Whether `tags` describe a relation that is assembled as an area: a
 /// multipolygon or a boundary.
@@ -143,8 +217,11 @@ impl Multipolygon {
     }
 
     /// The relation as a `geo` multipolygon, with rings oriented per
-    /// RFC 7946 (outer counter-clockwise, holes clockwise).
+    /// RFC 7946 (outer counter-clockwise, holes clockwise). The reference
+    /// for [`Self::into_geo`].
+    #[cfg(test)]
     pub fn to_geo(&self) -> MultiPolygon<f64> {
+        use geo::orient::{Direction, Orient};
         let ring = |pts: &[(f64, f64)]| {
             LineString::new(pts.iter().map(|&(x, y)| Coord { x, y }).collect())
         };
@@ -160,6 +237,34 @@ impl Multipolygon {
             .collect();
         MultiPolygon::new(polygons).orient(Direction::Default)
     }
+
+    /// The relation as a `geo` multipolygon, with rings oriented per
+    /// RFC 7946 (outer counter-clockwise, holes clockwise): what `geo`'s
+    /// `orient` gives, without copying every ring twice on the way.
+    pub fn into_geo(self) -> MultiPolygon<f64> {
+        let ring = |pts: Vec<(f64, f64)>| {
+            LineString::new(pts.into_iter().map(|(x, y)| Coord { x, y }).collect())
+        };
+        let polygons = self
+            .polygons
+            .into_iter()
+            .map(|p| {
+                let mut exterior = ring(p.outer_pts);
+                exterior.make_ccw_winding();
+                let interiors = p
+                    .inner_pts
+                    .into_iter()
+                    .map(|pts| {
+                        let mut interior = ring(pts);
+                        interior.make_cw_winding();
+                        interior
+                    })
+                    .collect();
+                GeoPolygon::new(exterior, interiors)
+            })
+            .collect();
+        MultiPolygon::new(polygons)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,7 +276,10 @@ enum Class {
 }
 
 struct Ring {
+    /// Without the closing duplicate.
     nodes: Vec<NodeId>,
+    /// `nodes` as a set.
+    node_set: IdSet,
     /// Positions without the closing duplicate.
     pts: Vec<(f64, f64)>,
     area: f64,
@@ -241,7 +349,7 @@ fn join_ways(ways: &[WayEntry]) -> Result<Vec<(Class, Vec<NodeId>)>, Problem> {
     }
 
     // Where open ways end. A node shared by more than two ends is a branch.
-    let mut by_end: HashMap<NodeId, Vec<usize>> = HashMap::new();
+    let mut by_end: IdMap<Vec<usize>> = IdMap::default();
     for &i in &open {
         let nodes = ways[i].2;
         by_end.entry(nodes[0]).or_default().push(i);
@@ -291,7 +399,8 @@ fn join_ways(ways: &[WayEntry]) -> Result<Vec<(Class, Vec<NodeId>)>, Problem> {
 /// Whether `outer` contains `inner`: boxes first, then one representative
 /// point of `inner` that isn't a node of `outer` (an inner ring commonly
 /// touches its outer at a shared node, which makes the test ambiguous).
-fn contains(outer: &Ring, outer_nodes: &HashSet<NodeId>, inner: &Ring) -> bool {
+fn contains(outer: &Ring, inner: &Ring) -> bool {
+    let outer_nodes = &outer.node_set;
     let (a, b) = (&outer.bbox, &inner.bbox);
     if b[0] < a[0] || b[1] < a[1] || b[2] > a[2] || b[3] > a[3] {
         return false;
@@ -316,7 +425,7 @@ pub fn assemble(
     members: &[WayMember],
     coord: &mut dyn FnMut(NodeId) -> Option<(f64, f64)>,
 ) -> Result<Multipolygon, Problem> {
-    let mut seen: HashSet<WayId> = HashSet::new();
+    let mut seen = IdSet::default();
     let mut non_inner: Vec<WayEntry> = Vec::new();
     let mut inner: Vec<WayEntry> = Vec::new();
     for m in members {
@@ -342,15 +451,16 @@ pub fn assemble(
 
     let mut rings: Vec<Ring> = Vec::new();
     for (group, is_inner_group) in [(&non_inner, false), (&inner, true)] {
-        for (class, nodes) in join_ways(group)? {
+        for (class, mut nodes) in join_ways(group)? {
             let class = if is_inner_group { Class::Inner } else { class };
-            let body = &nodes[..nodes.len() - 1];
-            let mut distinct: HashSet<NodeId> = HashSet::with_capacity(body.len());
-            if let Some(&dup) = body.iter().find(|&&n| !distinct.insert(n)) {
+            // The closing duplicate.
+            nodes.pop();
+            let mut node_set = IdSet::with_capacity_and_hasher(nodes.len(), Default::default());
+            if let Some(&dup) = nodes.iter().find(|&&n| !node_set.insert(n)) {
                 return Err(Problem::SelfTouching(dup));
             }
-            let mut pts = Vec::with_capacity(body.len());
-            for &n in body {
+            let mut pts = Vec::with_capacity(nodes.len() + 1);
+            for &n in &nodes {
                 pts.push(coord(n).ok_or(Problem::MissingNode(n))?);
             }
             let area = ring_area(&pts);
@@ -370,7 +480,8 @@ pub fn assemble(
                 bbox[3] = bbox[3].max(y);
             }
             rings.push(Ring {
-                nodes: body.to_vec(),
+                nodes,
+                node_set,
                 pts,
                 area,
                 bbox,
@@ -379,15 +490,6 @@ pub fn assemble(
         }
     }
 
-    let node_sets: Vec<HashSet<NodeId>> = if rings.len() > 1 {
-        rings
-            .iter()
-            .map(|r| r.nodes.iter().copied().collect())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
     // Rings with no role anywhere: a ring nested inside an odd number of
     // larger rings is a hole, regardless of those rings' explicit roles.
     let nested_odd: Vec<usize> = (0..rings.len())
@@ -395,9 +497,7 @@ pub fn assemble(
         .filter(|&i| {
             let depth = (0..rings.len())
                 .filter(|&j| {
-                    j != i
-                        && rings[j].area > rings[i].area
-                        && contains(&rings[j], &node_sets[j], &rings[i])
+                    j != i && rings[j].area > rings[i].area && contains(&rings[j], &rings[i])
                 })
                 .count();
             depth % 2 == 1
@@ -414,16 +514,8 @@ pub fn assemble(
         return Err(Problem::NoOuter);
     }
 
-    let mut polygons: Vec<Polygon> = outers
-        .iter()
-        .map(|&i| Polygon {
-            outer: close(&rings[i].nodes),
-            inners: Vec::new(),
-            outer_pts: close(&rings[i].pts),
-            inner_pts: Vec::new(),
-            area: rings[i].area,
-        })
-        .collect();
+    // The polygon (position in `outers`) of each inner ring, in ring order.
+    let mut owners: Vec<(usize, usize)> = Vec::new();
     for (k, ring) in rings.iter().enumerate() {
         if !is_inner(ring.class) {
             continue;
@@ -431,24 +523,44 @@ pub fn assemble(
         let owner = outers
             .iter()
             .enumerate()
-            .filter(|&(_, &o)| o != k && contains(&rings[o], &node_sets[o], ring))
+            .filter(|&(_, &o)| o != k && contains(&rings[o], ring))
             .min_by(|a, b| rings[*a.1].area.total_cmp(&rings[*b.1].area))
             .map(|(p, _)| p);
         let Some(p) = owner else {
             return Err(Problem::UnmatchedInner);
         };
-        polygons[p].inners.push(close(&ring.nodes));
-        polygons[p].inner_pts.push(close(&ring.pts));
-        polygons[p].area -= ring.area;
+        owners.push((k, p));
+    }
+
+    // Nothing looks at the rings any more: their nodes and positions move
+    // into the polygons.
+    let mut rings: Vec<Option<Ring>> = rings.into_iter().map(Some).collect();
+    let mut polygons: Vec<Polygon> = Vec::with_capacity(outers.len());
+    for &i in &outers {
+        if let Some(ring) = rings[i].take() {
+            polygons.push(Polygon {
+                outer: close(ring.nodes),
+                inners: Vec::new(),
+                outer_pts: close(ring.pts),
+                inner_pts: Vec::new(),
+                area: ring.area,
+            });
+        }
+    }
+    for (k, p) in owners {
+        if let Some(ring) = rings[k].take() {
+            polygons[p].inners.push(close(ring.nodes));
+            polygons[p].inner_pts.push(close(ring.pts));
+            polygons[p].area -= ring.area;
+        }
     }
     Ok(Multipolygon { polygons })
 }
 
 /// `ring` with its first element repeated at the end.
-fn close<T: Copy>(ring: &[T]) -> Vec<T> {
-    let mut v = ring.to_vec();
-    v.push(ring[0]);
-    v
+fn close<T: Copy>(mut ring: Vec<T>) -> Vec<T> {
+    ring.push(ring[0]);
+    ring
 }
 
 #[cfg(test)]
@@ -918,13 +1030,134 @@ mod tests {
         let outer = vec![n(0, 0), n(0, 10), n(10, 10), n(10, 0), n(0, 0)];
         let hole = vec![n(3, 3), n(6, 3), n(6, 6), n(3, 6), n(3, 3)];
         let mp = run(&[member(1, "outer", &outer), member(2, "inner", &hole)]).unwrap();
-        let geo = mp.to_geo();
+        let geo = mp.clone().into_geo();
+        assert_eq!(geo, mp.to_geo());
         assert_eq!(geo.0.len(), 1);
         let poly = &geo.0[0];
         assert_eq!(poly.exterior().0.len(), 5);
         assert_eq!(poly.interiors().len(), 1);
         assert!(poly.exterior().is_ccw());
         assert!(poly.interiors()[0].is_cw());
+    }
+
+    #[test]
+    fn into_geo_matches_geo_orient_for_every_winding() {
+        // Two outers, one with two holes, each ring drawn in either
+        // direction: 16 combinations, plus rings split over several ways.
+        let rings = [
+            (square(0, 0, 10, 10), "outer"),
+            (square(2, 2, 4, 4), "inner"),
+            (square(6, 6, 8, 8), "inner"),
+            (square(20, 0, 30, 10), "outer"),
+        ];
+        for flips in 0..16u32 {
+            let drawn: Vec<(Vec<NodeId>, &str)> = rings
+                .iter()
+                .enumerate()
+                .map(|(k, (ring, role))| {
+                    let mut ring = ring.clone();
+                    if flips & (1 << k) != 0 {
+                        ring.reverse();
+                    }
+                    (ring, *role)
+                })
+                .collect();
+            let whole: Vec<WayMember> = drawn
+                .iter()
+                .enumerate()
+                .map(|(k, (ring, role))| member(k as WayId + 1, role, ring))
+                .collect();
+            let halves: Vec<WayMember> = drawn
+                .iter()
+                .enumerate()
+                .flat_map(|(k, (ring, role))| {
+                    let id = k as WayId * 2 + 1;
+                    [
+                        member(id, role, &ring[..3]),
+                        member(id + 1, role, &ring[2..]),
+                    ]
+                })
+                .collect();
+            for members in [whole, halves] {
+                let mp = run(&members).unwrap();
+                let geo = mp.clone().into_geo();
+                assert_eq!(geo, mp.to_geo(), "flips {flips:04b}");
+                assert_eq!(geo.0.len(), 2);
+                for poly in &geo.0 {
+                    assert!(poly.exterior().is_ccw());
+                    assert!(poly.interiors().iter().all(|ring| ring.is_cw()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn id_sets_tell_ids_apart_that_differ_in_any_bits() {
+        // Dense runs, IDs that differ only in high bits, negative IDs.
+        let mut ids: Vec<i64> = (0..5_000).collect();
+        ids.extend((0..64).map(|bit| 1i64 << bit));
+        ids.extend((1..2_000).map(|k| k << 32));
+        ids.extend((1..2_000).map(|k| -k));
+        ids.sort_unstable();
+        ids.dedup();
+        // Whatever the key, a set holds exactly what was put in it.
+        let keys = [
+            IdHashKey::default(),
+            IdHashKey::from_seed(0),
+            IdHashKey::from_seed(1),
+            IdHashKey::from_seed(u64::MAX),
+            IdHashKey::from_seed(0x0123_4567_89AB_CDEF),
+        ];
+        let sets: Vec<IdSet> = keys
+            .iter()
+            .map(|&key| {
+                let mut set = IdSet::with_hasher(key);
+                for &id in &ids {
+                    assert!(set.insert(id), "{id} inserted twice");
+                }
+                assert_eq!(set.len(), ids.len());
+                assert!(ids.iter().all(|id| set.contains(id)));
+                assert!(!set.contains(&(i64::MAX - 7)));
+                set
+            })
+            .collect();
+        for set in &sets[1..] {
+            assert_eq!(*set, sets[0]);
+        }
+        // The keys do differ: the same ID hashes differently under each.
+        let hashes: HashSet<u64> = keys[1..]
+            .iter()
+            .map(|key| key.hash_one(12_345i64))
+            .collect();
+        assert_eq!(hashes.len(), 4);
+        // One key per process.
+        assert_eq!(
+            IdHashKey::default().hash_one(7i64),
+            IdHashKey::default().hash_one(7i64)
+        );
+    }
+
+    #[test]
+    fn assembly_does_not_depend_on_the_hash_key() {
+        // Same relation, assembled twice in this process and compared with
+        // the fixed expectations of the other tests: branching reports the
+        // lowest node whatever order the map of way ends iterates in.
+        let a = [n(0, 0), n(5, 0)];
+        let b = [n(5, 0), n(5, 5)];
+        let c = [n(5, 0), n(9, 9)];
+        let d = [n(0, 0), n(9, 9)];
+        let e = [n(0, 0), n(5, 5)];
+        let members = [
+            member(1, "outer", &a),
+            member(2, "outer", &b),
+            member(3, "outer", &c),
+            member(4, "outer", &d),
+            member(5, "outer", &e),
+        ];
+        let lowest = n(0, 0).min(n(5, 0));
+        for _ in 0..20 {
+            assert_eq!(run(&members), Err(Problem::Branching(lowest)));
+        }
     }
 
     #[test]
