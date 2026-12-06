@@ -43,6 +43,12 @@ sha2 = "0.10"
 # One-shot inflate of node blocks (src/app/nodeblock.rs): bundled C source
 # built with `cc`, so it needs a C compiler, as zstd-sys already does.
 libdeflater = "1.27"
+# Vector tile output (src/sinks/pmtiles.rs): MVT encoding and the PMTiles v3
+# archive writer. The writer is synchronous; the default features would pull in tokio.
+mvt = "0.15"
+pmtiles = { version = "0.28", default-features = false, features = ["write"] }
+# Compresses the tile records sorted on scratch disk. Already built for parquet.
+zstd = "0.13"
 
 # SIGABRT handler for the best-effort `out_of_memory` record (src/oom.rs).
 [target.'cfg(unix)'.dependencies]

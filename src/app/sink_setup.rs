@@ -8,22 +8,39 @@ use crate::failure;
 use crate::metadata::MetadataField;
 use crate::sinks::{
     Cardinality, ColumnSpec, CsvWktSink, DataSink, GeoJsonSink, GeoJsonlSink, GeoParquetSink,
-    GeoParquetVersion, MapRouletteSink, OutputFormat, ParquetCompression,
+    GeoParquetVersion, MapRouletteSink, OutputFormat, ParquetCompression, PmtilesOptions,
+    PmtilesSink,
 };
 
 use super::reporting::output_format_label;
 
 pub type SinkMap = HashMap<String, Arc<Mutex<Box<dyn DataSink>>>>;
 
+/// What the formats that have options were asked for. Each field is read
+/// only by its own format.
+#[derive(Clone, Copy, Debug)]
+pub struct FormatOptions {
+    /// `--all-tags`
+    pub include_properties: bool,
+    pub geoparquet_version: GeoParquetVersion,
+    pub parquet_compression: ParquetCompression,
+    pub parquet_row_group_rows: usize,
+    pub pmtiles: PmtilesOptions,
+}
+
 pub fn init_sink(
     format: &OutputFormat,
     output: &Path,
     config: &CompiledConfig,
-    include_properties: bool,
-    geoparquet_version: GeoParquetVersion,
-    parquet_compression: ParquetCompression,
-    parquet_row_group_rows: usize,
+    options: FormatOptions,
 ) -> Result<Box<dyn DataSink>> {
+    let FormatOptions {
+        include_properties,
+        geoparquet_version,
+        parquet_compression,
+        parquet_row_group_rows,
+        pmtiles,
+    } = options;
     match format {
         OutputFormat::GeoJson => {
             if output == Path::new("-") {
@@ -99,6 +116,27 @@ pub fn init_sink(
                 )?))
             }
         }
+        OutputFormat::Pmtiles => {
+            if output == Path::new("-") {
+                return Err(failure::input(anyhow!(
+                    "CLI: PMTiles output to stdout is not supported"
+                )));
+            }
+            let table = config.tables.keys().next().map_or("", String::as_str);
+            tracing::info!(
+                "Sink: {} -> {:?} (zoom {} to {})",
+                output_format_label(format),
+                output,
+                pmtiles.min_zoom,
+                pmtiles.max_zoom
+            );
+            Ok(Box::new(PmtilesSink::new(
+                output,
+                table,
+                collect_columns(config)?,
+                pmtiles,
+            )?))
+        }
     }
 }
 
@@ -106,11 +144,15 @@ pub fn init_sinks(
     format: &OutputFormat,
     output_dir: &Path,
     config: &CompiledConfig,
-    include_properties: bool,
-    geoparquet_version: GeoParquetVersion,
-    parquet_compression: ParquetCompression,
-    parquet_row_group_rows: usize,
+    options: FormatOptions,
 ) -> Result<SinkMap> {
+    let FormatOptions {
+        include_properties,
+        geoparquet_version,
+        parquet_compression,
+        parquet_row_group_rows,
+        pmtiles,
+    } = options;
     if output_dir == Path::new("-") {
         return Err(failure::input(anyhow!(
             "Multi-table output to stdout is not supported; specify a directory path"
@@ -163,6 +205,12 @@ pub fn init_sinks(
             OutputFormat::MapRoulette => Box::new(MapRouletteSink::new(
                 &file_path,
                 table_column_names(table_config),
+            )?),
+            OutputFormat::Pmtiles => Box::new(PmtilesSink::new(
+                &file_path,
+                table_name,
+                collect_columns_for_table(table_config)?,
+                pmtiles,
             )?),
         };
 

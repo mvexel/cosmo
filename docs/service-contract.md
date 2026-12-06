@@ -232,8 +232,9 @@ Not to be confused with `failed.diagnostics` below.
 Terminal record of a successful `convert`; nothing is emitted after it.
 
 - `format`: string, the canonical format name (`geojson`, `geojsonl`,
-  `geoparquet`, `csv`, `maproulette`), which is not always the `--format`
-  spelling: `--format parquet` reports `geoparquet`.
+  `geoparquet`, `csv`, `maproulette`, `pmtiles`), which is not always the
+  `--format` spelling: `--format parquet` reports `geoparquet` and
+  `--format mvt` reports `pmtiles`.
 - `elapsed_seconds`: number (fractional), processing and finalization time.
 - `artifacts`: array with one entry per table, sorted by table name, including
   empty tables. Each has `table` (string), `path` (string or null), `features`
@@ -250,6 +251,11 @@ Terminal record of a successful `convert`; nothing is emitted after it.
 - `resources`: an object, always present, with the peak memory of the cosmo
   process. See [Peak memory](#peak-memory).
 
+- `min_zoom`, `max_zoom`: integers, present only when `format` is `pmtiles`:
+  the zoom range the run was asked to tile, from `convert --min-zoom` and
+  `--max-zoom` (`COSMO_MIN_ZOOM`, `COSMO_MAX_ZOOM`; defaults 0 and 14, at most
+  16). An archive's own header states the zooms that have tiles, which can
+  start higher: see "PMTiles" in the README.
 - `parquet_compression`: present only when `format` is `geoparquet`. The page
   compression of every table, in canonical spelling: `none`, `snappy`, or
   `zstd:<level>`. The default is `zstd:1`; a bare `--parquet-compression zstd`

@@ -163,6 +163,70 @@ fn parquet_compression_is_optional_recorded_and_applied() {
 /// groups and nothing else: the default is 131,072 rows, and for another
 /// size the file has the same rows in the same order, in bytes that
 /// do not depend on `--jobs`.
+/// PMTiles output: the zoom options are optional, validated as input errors,
+/// refused for other formats, and reported in `completed`.
+#[test]
+fn pmtiles_zoom_range_is_optional_recorded_and_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = dir.path().join("filters.yaml");
+    fs::write(&filters, FILTERS).unwrap();
+    let run = |name: &str, extension: &str, options: &[&str]| {
+        let output = dir.path().join(format!("{name}.{extension}"));
+        let mut command = convert_plain(&fixture(), &filters, &output);
+        command
+            .env_remove("COSMO_MIN_ZOOM")
+            .env_remove("COSMO_MAX_ZOOM")
+            .args(options);
+        let result = command.output().unwrap();
+        let last = events(&result).last().unwrap().clone();
+        (result.status.success(), last, output)
+    };
+
+    let (ok, completed, output) = run("default", "pmtiles", &[]);
+    assert!(ok, "{completed}");
+    assert_eq!(completed["format"], "pmtiles");
+    assert_eq!(
+        (&completed["min_zoom"], &completed["max_zoom"]),
+        (&0.into(), &14.into())
+    );
+    assert_eq!(
+        completed["artifacts"][0]["bytes"],
+        fs::metadata(&output).unwrap().len()
+    );
+    assert!(completed["artifacts"][0]["features"].as_u64().unwrap() > 0);
+    // "PMTiles" magic and spec version 3.
+    assert_eq!(&fs::read(&output).unwrap()[..8], b"PMTiles\x03");
+
+    let (ok, completed, _) = run(
+        "ranged",
+        "pmtiles",
+        &["--min-zoom", "8", "--max-zoom", "12"],
+    );
+    assert!(ok, "{completed}");
+    assert_eq!(
+        (&completed["min_zoom"], &completed["max_zoom"]),
+        (&8.into(), &12.into())
+    );
+
+    for (name, extension, options) in [
+        ("too-high", "pmtiles", &["--max-zoom", "17"][..]),
+        (
+            "reversed",
+            "pmtiles",
+            &["--min-zoom", "9", "--max-zoom", "8"][..],
+        ),
+        ("other-format", "geojsonl", &["--max-zoom", "8"][..]),
+    ] {
+        let (ok, failed, _) = run(name, extension, options);
+        assert!(!ok);
+        assert_eq!(failed["event"], "failed", "{name}");
+        assert_eq!(failed["class"], "input", "{name}");
+    }
+    // No zoom fields for other formats.
+    let (ok, completed, _) = run("plain", "geojsonl", &[]);
+    assert!(ok && completed.get("min_zoom").is_none() && completed.get("max_zoom").is_none());
+}
+
 #[test]
 fn parquet_row_group_rows_is_optional_recorded_and_applied() {
     use arrow_array::RecordBatch;
@@ -472,7 +536,7 @@ fn output_bytes_do_not_depend_on_jobs() {
     for (name, input, filters, policies) in &inputs {
         for policy in *policies {
             for selective in [None, Some("off"), Some("on")] {
-                for extension in ["geojsonl", "parquet"] {
+                for extension in ["geojsonl", "parquet", "pmtiles"] {
                     let run = |jobs: &str| {
                         let output = dir.path().join(format!(
                             "{name}-{}-j{jobs}.{extension}",
@@ -530,7 +594,7 @@ fn output_bytes_do_not_depend_on_jobs() {
             );
         }
     }
-    assert_eq!(clipped_outputs.len(), 3 * 3 * 2);
+    assert_eq!(clipped_outputs.len(), 3 * 3 * 3);
 }
 
 /// A convert command with no manifest and explicit input/output.
