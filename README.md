@@ -18,7 +18,7 @@ Why not use...
 
 There are many tools that fill the niche "I have OSM data but I want it in another format and transformed". Compare them and use what best fits your needs.
 
-For a sense of speed: on an 8-core laptop, extracting all roads or all buildings of the United States to GeoParquet takes about half a minute (measurements are in the [changelog](CHANGELOG.md)).
+For a sense of speed: on an 8-core laptop, extracting all roads or all buildings of the United States to GeoParquet takes about half a minute (0.3.0 took over seven minutes; measurements are in [docs/performance.md](docs/performance.md)).
 
 ## Quick Start
 

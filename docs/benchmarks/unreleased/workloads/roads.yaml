@@ -1,0 +1,14 @@
+table:
+  name: roads
+  filter: 'highway & !(area=yes)'
+  geometry:
+    node: false
+    way: linestring
+    closed_way: linestring
+    relation: false
+  columns:
+    - name: osm_id
+      source: meta:id
+      type: integer
+    - name: name
+      source: tag:name

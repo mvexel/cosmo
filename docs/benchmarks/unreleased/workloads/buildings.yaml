@@ -1,0 +1,14 @@
+table:
+  name: buildings
+  filter: 'building'
+  geometry:
+    node: false
+    way: false
+    closed_way: polygon
+    relation: false
+  columns:
+    - name: osm_id
+      source: meta:id
+      type: integer
+    - name: name
+      source: tag:name
