@@ -23,7 +23,7 @@ use crate::metadata::{
     format_timestamp_millis, metadata_integer_value, ElementType, MetadataAvailability,
     MetadataField, MetadataFields, MetadataObservations,
 };
-use crate::sinks::{ColumnType, ColumnValue, FeatureRow};
+use crate::sinks::{ColumnType, ColumnValue, FeatureRow, TableName};
 use crate::storage::{nanodegrees_to_degrees, NodeLookup, NodeStoreReader};
 use crate::utils::build_tag_map;
 
@@ -90,12 +90,12 @@ pub enum BlockPlan {
 }
 
 pub trait BlockProcessor: Send + Sync {
-    fn process_block(&self, block: PrimitiveBlock) -> Result<Vec<(String, FeatureRow)>>;
+    fn process_block(&self, block: PrimitiveBlock) -> Result<Vec<(TableName, FeatureRow)>>;
 
     /// [`Self::process_block`] for a block of ways that was not parsed by
     /// `osmpbf`: the same rows, counts and observations as for the parsed
     /// block.
-    fn process_way_block(&self, block: &WayBlock) -> Result<Vec<(String, FeatureRow)>>;
+    fn process_way_block(&self, block: &WayBlock) -> Result<Vec<(TableName, FeatureRow)>>;
 
     /// Called once per block, before any of its rows are produced.
     fn plan(&self, _block: &PrimitiveBlock) -> BlockPlan {
@@ -108,7 +108,7 @@ pub trait BlockProcessor: Send + Sync {
         &self,
         _block: &PrimitiveBlock,
         _part: usize,
-    ) -> Result<Vec<(String, FeatureRow)>> {
+    ) -> Result<Vec<(TableName, FeatureRow)>> {
         Ok(Vec::new())
     }
 }
@@ -145,7 +145,7 @@ pub struct StandardProcessor {
 }
 
 impl BlockProcessor for StandardProcessor {
-    fn process_block(&self, block: PrimitiveBlock) -> Result<Vec<(String, FeatureRow)>> {
+    fn process_block(&self, block: PrimitiveBlock) -> Result<Vec<(TableName, FeatureRow)>> {
         process_block_collect(
             block,
             &self.config,
@@ -157,7 +157,7 @@ impl BlockProcessor for StandardProcessor {
         )
     }
 
-    fn process_way_block(&self, block: &WayBlock) -> Result<Vec<(String, FeatureRow)>> {
+    fn process_way_block(&self, block: &WayBlock) -> Result<Vec<(TableName, FeatureRow)>> {
         process_way_block_collect(
             block,
             &self.config,
@@ -189,7 +189,7 @@ impl BlockProcessor for StandardProcessor {
         &self,
         block: &PrimitiveBlock,
         part: usize,
-    ) -> Result<Vec<(String, FeatureRow)>> {
+    ) -> Result<Vec<(TableName, FeatureRow)>> {
         let relations = block
             .groups()
             .flat_map(|group| group.relations())
@@ -215,7 +215,7 @@ pub struct NodesOnlyProcessor {
 }
 
 impl BlockProcessor for NodesOnlyProcessor {
-    fn process_block(&self, block: PrimitiveBlock) -> Result<Vec<(String, FeatureRow)>> {
+    fn process_block(&self, block: PrimitiveBlock) -> Result<Vec<(TableName, FeatureRow)>> {
         process_block_nodes_only_collect(
             block,
             &self.config,
@@ -225,7 +225,7 @@ impl BlockProcessor for NodesOnlyProcessor {
     }
 
     /// No table takes ways: the block is counted and has no rows.
-    fn process_way_block(&self, block: &WayBlock) -> Result<Vec<(String, FeatureRow)>> {
+    fn process_way_block(&self, block: &WayBlock) -> Result<Vec<(TableName, FeatureRow)>> {
         self.config
             .block_prefilter
             .rules_out_table(block.string_table(), PrefilterScope::Extraction);
@@ -296,7 +296,9 @@ fn build_row<T: RowTags>(
     refs: Option<&[i64]>,
     config: &CompiledConfig,
 ) -> FeatureRow {
-    let mut column_values: HashMap<String, ColumnValue> = HashMap::with_capacity(columns.len());
+    // One value per column, in the order of the columns: the sinks know the
+    // names.
+    let mut column_values: Vec<Option<ColumnValue>> = Vec::with_capacity(columns.len());
 
     for col in columns {
         let value = match &col.source {
@@ -402,9 +404,7 @@ fn build_row<T: RowTags>(
             },
         };
 
-        if let Some(val) = value {
-            column_values.insert(col.name.clone(), val);
-        }
+        column_values.push(value);
     }
 
     let mut extras = Map::new();
@@ -850,7 +850,7 @@ pub fn process_block_collect(
     way_store: &WayStore,
     metadata_availability: Option<&MetadataAvailability>,
     relation_failures: &Mutex<BTreeMap<&'static str, u64>>,
-) -> Result<Vec<(String, FeatureRow)>> {
+) -> Result<Vec<(TableName, FeatureRow)>> {
     if skip_ruled_out_block(&block, config, metadata_availability) {
         return Ok(Vec::new());
     }
@@ -943,10 +943,25 @@ impl<'b> WayElement<'b> for BorrowedWay<'b> {
     }
 }
 
+/// The name of every table for the rows of one block, in the order of
+/// `config.tables.values()`: copies made once per block. A row refers to
+/// the name of its table; if every row referred to the table's own name,
+/// all worker threads would count references on the same memory for every
+/// row they build and encode.
+fn block_table_names(config: &CompiledConfig) -> Vec<TableName> {
+    config
+        .tables
+        .values()
+        .map(|table| TableName::from(&*table.name))
+        .collect()
+}
+
 /// What decides the rows of a way, the same for every way of a call.
 #[derive(Clone, Copy)]
 struct WayRules<'a> {
     config: &'a CompiledConfig,
+    /// [`block_table_names`] for `config`.
+    table_names: &'a [TableName],
     runtime: &'a RuntimeConfig,
     metadata_availability: Option<&'a MetadataObservations>,
     /// [`untagged_ways_may_match`] for `config`.
@@ -970,10 +985,11 @@ fn process_way<'b, W: WayElement<'b>>(
     rules: &WayRules<'_>,
     tag_buffer: &mut TagBuffer<'b>,
     work: &mut WayWork<'_>,
-    rows: &mut Vec<(String, FeatureRow)>,
+    rows: &mut Vec<(TableName, FeatureRow)>,
 ) {
     let WayRules {
         config,
+        table_names,
         runtime,
         metadata_availability,
         untagged_may_match,
@@ -991,7 +1007,7 @@ fn process_way<'b, W: WayElement<'b>>(
     let mut missing_nodes_counted = false;
     let mut drop_counted = false;
 
-    for (table_name, table) in &config.tables {
+    for (table, table_name) in config.tables.values().zip(table_names) {
         if !table.geometry.processes_ways() {
             continue;
         }
@@ -1088,7 +1104,7 @@ pub fn process_way_block_collect(
     runtime: &RuntimeConfig,
     node_store: &NodeStoreReader,
     metadata_availability: Option<&MetadataAvailability>,
-) -> Result<Vec<(String, FeatureRow)>> {
+) -> Result<Vec<(TableName, FeatureRow)>> {
     if config
         .block_prefilter
         .rules_out_table(block.string_table(), PrefilterScope::Extraction)
@@ -1097,10 +1113,12 @@ pub fn process_way_block_collect(
         return Ok(Vec::new());
     }
     let mut rows = Vec::new();
+    let table_names = block_table_names(config);
     // Counted per call and added once, not per element on shared counters.
     let metadata_observations = metadata_availability.map(|_| MetadataObservations::default());
     let rules = WayRules {
         config,
+        table_names: &table_names,
         runtime,
         metadata_availability: metadata_observations.as_ref(),
         untagged_may_match: untagged_ways_may_match(config),
@@ -1159,8 +1177,9 @@ fn process_elements<'a>(
     way_store: &WayStore,
     metadata_availability: Option<&MetadataAvailability>,
     relation_failures: &Mutex<BTreeMap<&'static str, u64>>,
-) -> Result<Vec<(String, FeatureRow)>> {
+) -> Result<Vec<(TableName, FeatureRow)>> {
     let mut rows = Vec::new();
+    let table_names = block_table_names(config);
     // Counted per call and added once, not per element on shared counters.
     let metadata_totals = metadata_availability;
     let metadata_observations = metadata_totals.map(|_| MetadataObservations::default());
@@ -1173,6 +1192,7 @@ fn process_elements<'a>(
         .any(|table| table.geometry.node && table.may_match_untagged);
     let ways = WayRules {
         config,
+        table_names: &table_names,
         runtime,
         metadata_availability,
         untagged_may_match: untagged_ways_may_match(config),
@@ -1194,7 +1214,7 @@ fn process_elements<'a>(
                 let mut metadata: Option<MetadataFields> = None;
 
                 // Evaluate ALL table filters
-                for (table_name, table) in &config.tables {
+                for (table, table_name) in config.tables.values().zip(&table_names) {
                     if !table.geometry.node {
                         continue;
                     }
@@ -1254,7 +1274,7 @@ fn process_elements<'a>(
                 let mut metadata: Option<MetadataFields> = None;
                 let mut metadata_loaded = false;
 
-                for (table_name, table) in &config.tables {
+                for (table, table_name) in config.tables.values().zip(&table_names) {
                     if !table.geometry.node {
                         continue;
                     }
@@ -1340,7 +1360,7 @@ fn process_elements<'a>(
                 // only a relation selected by several tables is copied.
                 let mut shared = Some((geometry, member_ids));
                 let last_table = tables.len() - 1;
-                for (position, (table_name, table)) in tables.into_iter().enumerate() {
+                for (position, (_, table)) in tables.into_iter().enumerate() {
                     let owned = if position == last_table {
                         shared.take()
                     } else {
@@ -1373,7 +1393,8 @@ fn process_elements<'a>(
                         Some(&member_ids),
                         config,
                     );
-                    rows.push((table_name.clone(), row));
+                    // Relations are few: the table's own name will do.
+                    rows.push((table.name.clone(), row));
                 }
             }
         }
@@ -1391,7 +1412,7 @@ pub fn process_block_nodes_only_collect(
     config: &CompiledConfig,
     runtime: &RuntimeConfig,
     metadata_availability: Option<&MetadataAvailability>,
-) -> Result<Vec<(String, FeatureRow)>> {
+) -> Result<Vec<(TableName, FeatureRow)>> {
     if config
         .block_prefilter
         .rules_out(&block, PrefilterScope::Extraction)
@@ -1410,6 +1431,7 @@ pub fn process_block_nodes_only_collect(
     }
 
     let mut rows = Vec::new();
+    let table_names = block_table_names(config);
     // Counted per block and added once, not per element on shared counters.
     let metadata_totals = metadata_availability;
     let metadata_observations = metadata_totals.map(|_| MetadataObservations::default());
@@ -1431,7 +1453,7 @@ pub fn process_block_nodes_only_collect(
                 }
                 let mut metadata: Option<MetadataFields> = None;
 
-                for (table_name, table) in &config.tables {
+                for (table, table_name) in config.tables.values().zip(&table_names) {
                     if !table.geometry.node {
                         continue;
                     }
@@ -1491,7 +1513,7 @@ pub fn process_block_nodes_only_collect(
                 let mut metadata: Option<MetadataFields> = None;
                 let mut metadata_loaded = false;
 
-                for (table_name, table) in &config.tables {
+                for (table, table_name) in config.tables.values().zip(&table_names) {
                     if !table.geometry.node {
                         continue;
                     }
@@ -1711,7 +1733,7 @@ mod tests {
             &config,
         );
         assert!(matches!(
-            row.columns.get("timestamp"),
+            named(&columns, &row).get("timestamp"),
             Some(ColumnValue::String(value)) if value == "2024-01-01T00:00:00Z"
         ));
     }
@@ -1758,7 +1780,7 @@ mod tests {
             &config,
         );
         assert!(matches!(
-            row.columns.get("version"),
+            named(&columns, &row).get("version"),
             Some(ColumnValue::Integer(7))
         ));
     }
@@ -2124,7 +2146,7 @@ mod tests {
             &config,
         );
         assert!(matches!(
-            row.columns.get("lanes"),
+            named(&columns, &row).get("lanes"),
             Some(ColumnValue::Integer(4))
         ));
     }
@@ -2163,7 +2185,7 @@ mod tests {
             &config,
         );
         assert!(matches!(
-            row.columns.get("height"),
+            named(&columns, &row).get("height"),
             Some(ColumnValue::Float(v)) if (*v - 12.5).abs() < f64::EPSILON
         ));
     }
@@ -2202,7 +2224,7 @@ mod tests {
             &config,
         );
         assert!(matches!(
-            row.columns.get("lanes"),
+            named(&columns, &row).get("lanes"),
             Some(ColumnValue::String(v)) if v == "two"
         ));
     }
@@ -2239,18 +2261,26 @@ mod tests {
             None,
             &config,
         );
-        assert!(!row.columns.contains_key("lanes"));
+        assert!(!named(&columns, &row).contains_key("lanes"));
     }
 
     /// Columns and extras of a row, in a comparable form.
-    fn row_values(row: &FeatureRow) -> (Vec<String>, String) {
-        let mut columns: Vec<String> = row
-            .columns
+    fn row_values(row: &FeatureRow) -> (String, String) {
+        (
+            format!("{:?}", row.columns),
+            Value::Object(row.extras.clone()).to_string(),
+        )
+    }
+
+    /// The values of a row by the names of its columns; a column without a
+    /// value has no entry.
+    fn named(columns: &[CompiledColumn], row: &FeatureRow) -> HashMap<String, ColumnValue> {
+        assert_eq!(columns.len(), row.columns.len(), "one value per column");
+        columns
             .iter()
-            .map(|(name, value)| format!("{name}={value:?}"))
-            .collect();
-        columns.sort();
-        (columns, Value::Object(row.extras.clone()).to_string())
+            .zip(&row.columns)
+            .filter_map(|(column, value)| Some((column.name.clone(), value.clone()?)))
+            .collect()
     }
 
     #[test]
@@ -2340,7 +2370,7 @@ mod tests {
                     );
                     assert_eq!(row_values(&from_pairs), row_values(&from_map));
 
-                    let values = from_pairs.columns;
+                    let values = named(&columns, &from_pairs);
                     assert!(matches!(values.get("lanes"), Some(ColumnValue::Integer(4))));
                     assert!(
                         matches!(values.get("layer"), Some(ColumnValue::String(v)) if v == "upper")
@@ -2391,7 +2421,10 @@ mod tests {
             None,
             &config,
         );
-        assert_eq!(row.columns.len(), 13);
+        // One value per column, in column order; three have none.
+        assert_eq!(row.columns.len(), plain.len());
+        assert_eq!(row.columns.iter().flatten().count(), 13);
+        assert!(matches!(row.columns[1], Some(ColumnValue::Integer(4))));
         assert!(borrowed.owned.get().is_none());
     }
 

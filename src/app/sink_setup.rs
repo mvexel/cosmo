@@ -32,15 +32,15 @@ pub fn init_sink(
                 )));
             }
             tracing::info!("Sink: {} -> {:?}", output_format_label(format), output);
-            Ok(Box::new(GeoJsonSink::new(output)?))
+            Ok(Box::new(GeoJsonSink::new(output, column_names(config)?)?))
         }
         OutputFormat::GeoJsonl => {
             if output == Path::new("-") {
                 tracing::info!("Sink: {} -> stdout", output_format_label(format));
-                Ok(Box::new(GeoJsonlSink::stdout()?))
+                Ok(Box::new(GeoJsonlSink::stdout(column_names(config)?)?))
             } else {
                 tracing::info!("Sink: {} -> {:?}", output_format_label(format), output);
-                Ok(Box::new(GeoJsonlSink::new(output)?))
+                Ok(Box::new(GeoJsonlSink::new(output, column_names(config)?)?))
             }
         }
         OutputFormat::GeoParquet => {
@@ -90,10 +90,13 @@ pub fn init_sink(
         OutputFormat::MapRoulette => {
             if output == Path::new("-") {
                 tracing::info!("Sink: {} -> stdout", output_format_label(format));
-                Ok(Box::new(MapRouletteSink::stdout()?))
+                Ok(Box::new(MapRouletteSink::stdout(column_names(config)?)?))
             } else {
                 tracing::info!("Sink: {} -> {:?}", output_format_label(format), output);
-                Ok(Box::new(MapRouletteSink::new(output)?))
+                Ok(Box::new(MapRouletteSink::new(
+                    output,
+                    column_names(config)?,
+                )?))
             }
         }
     }
@@ -131,8 +134,14 @@ pub fn init_sinks(
         let file_path = output_dir.join(format!("{table_name}.{extension}"));
 
         let sink: Box<dyn DataSink> = match format {
-            OutputFormat::GeoJson => Box::new(GeoJsonSink::new(&file_path)?),
-            OutputFormat::GeoJsonl => Box::new(GeoJsonlSink::new(&file_path)?),
+            OutputFormat::GeoJson => Box::new(GeoJsonSink::new(
+                &file_path,
+                table_column_names(table_config),
+            )?),
+            OutputFormat::GeoJsonl => Box::new(GeoJsonlSink::new(
+                &file_path,
+                table_column_names(table_config),
+            )?),
             OutputFormat::GeoParquet => {
                 let columns = collect_columns_for_table(table_config)?;
                 Box::new(
@@ -151,7 +160,10 @@ pub fn init_sinks(
                 let columns = collect_columns_for_table(table_config)?;
                 Box::new(CsvWktSink::new(&file_path, columns)?)
             }
-            OutputFormat::MapRoulette => Box::new(MapRouletteSink::new(&file_path)?),
+            OutputFormat::MapRoulette => Box::new(MapRouletteSink::new(
+                &file_path,
+                table_column_names(table_config),
+            )?),
         };
 
         tracing::info!(
@@ -167,17 +179,25 @@ pub fn init_sinks(
     Ok(sinks)
 }
 
-pub fn collect_columns(config: &CompiledConfig) -> Result<Vec<ColumnSpec>> {
-    let table = config
+/// The table of a single-table configuration.
+fn only_table(config: &CompiledConfig) -> Result<&CompiledTable> {
+    config
         .tables
         .values()
         .next()
-        .ok_or_else(|| anyhow!("No tables defined in config"))?;
-    collect_columns_for_table(table)
+        .ok_or_else(|| anyhow!("No tables defined in config"))
 }
 
+pub fn collect_columns(config: &CompiledConfig) -> Result<Vec<ColumnSpec>> {
+    collect_columns_for_table(only_table(config)?)
+}
+
+/// The columns of a table's output, in the order of the table's columns:
+/// the order of the values of its rows, which is by name (see
+/// [`CompiledTable::new`]). A sink finds a row's value for a column by the
+/// column's position, so the two must not be ordered apart.
 fn collect_columns_for_table(table: &CompiledTable) -> Result<Vec<ColumnSpec>> {
-    let mut columns: Vec<ColumnSpec> = table
+    Ok(table
         .columns
         .iter()
         .map(|col| ColumnSpec {
@@ -185,10 +205,16 @@ fn collect_columns_for_table(table: &CompiledTable) -> Result<Vec<ColumnSpec>> {
             col_type: col.col_type,
             cardinality: source_cardinality(&col.source),
         })
-        .collect();
+        .collect())
+}
 
-    columns.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(columns)
+/// The names of a table's columns, in the order of the values of its rows.
+fn table_column_names(table: &CompiledTable) -> Vec<String> {
+    table.columns.iter().map(|col| col.name.clone()).collect()
+}
+
+fn column_names(config: &CompiledConfig) -> Result<Vec<String>> {
+    Ok(table_column_names(only_table(config)?))
 }
 
 /// How often the values of a column with this source repeat, as far as the
@@ -224,6 +250,48 @@ pub fn needs_node_store_compiled(config: &CompiledConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ColumnType, CompiledColumn, GeometryConfig};
+    use crate::dsl::FilterAst;
+
+    /// A sink reads the value of its n-th column from the n-th value of a
+    /// row, and the pipeline writes a row in the order of the table's
+    /// columns: the two orders are one, and it is by name.
+    #[test]
+    fn sink_columns_are_the_table_columns_in_name_order() {
+        let column = |name: &str, col_type| CompiledColumn {
+            name: name.to_string(),
+            source: ColumnSource::Tag(name.to_string()),
+            col_type,
+        };
+        let table = CompiledTable::new(
+            "t".to_string(),
+            FilterAst::True,
+            vec![
+                column("osm_id", ColumnType::Integer),
+                column("name", ColumnType::String),
+                column("Zone", ColumnType::String),
+                column("height", ColumnType::Float),
+            ],
+            GeometryConfig::default(),
+        );
+        let expected = ["Zone", "height", "name", "osm_id"];
+        let compiled: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(compiled, expected);
+        assert_eq!(table_column_names(&table), expected);
+        let specs = collect_columns_for_table(&table).unwrap();
+        let spec_names: Vec<&str> = specs.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(spec_names, expected);
+        let types: Vec<ColumnType> = specs.iter().map(|c| c.col_type).collect();
+        assert_eq!(
+            types,
+            [
+                ColumnType::String,
+                ColumnType::Float,
+                ColumnType::String,
+                ColumnType::Integer
+            ]
+        );
+    }
 
     #[test]
     fn only_sources_distinct_by_construction_are_distinct() {

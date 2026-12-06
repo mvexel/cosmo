@@ -1,6 +1,6 @@
 use super::{
     expect_bytes, write_geojson_feature, BatchEncoder, DataSink, EncodedBatch, EncodedPayload,
-    FeatureRow, BYTE_SINK_BUFFER, STDOUT_SINK_BUFFER,
+    FeatureRow, PropertyNames, BYTE_SINK_BUFFER, STDOUT_SINK_BUFFER,
 };
 use anyhow::Result;
 use std::fs::File;
@@ -10,41 +10,48 @@ use std::sync::Arc;
 
 pub struct GeoJsonlSink {
     writer: BufWriter<Box<dyn Write + Send>>,
+    names: Arc<PropertyNames>,
     line: Vec<u8>,
 }
 
 impl GeoJsonlSink {
-    pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
+    /// `columns` names the values of a row, in row order.
+    pub fn new<P: AsRef<Path>>(path: P, columns: Vec<String>) -> Result<Self> {
         let file = File::create(path)?;
         Ok(Self {
             writer: BufWriter::with_capacity(BYTE_SINK_BUFFER, Box::new(file)),
+            names: Arc::new(PropertyNames::new(columns)),
             line: Vec::new(),
         })
     }
 
-    pub fn stdout() -> Result<Self> {
+    /// `columns` names the values of a row, in row order.
+    pub fn stdout(columns: Vec<String>) -> Result<Self> {
         Ok(Self {
             writer: BufWriter::with_capacity(STDOUT_SINK_BUFFER, Box::new(std::io::stdout())),
+            names: Arc::new(PropertyNames::new(columns)),
             line: Vec::new(),
         })
     }
 }
 
 /// One feature per line, each terminated by `\n`.
-fn write_line(out: &mut Vec<u8>, row: FeatureRow) -> Result<()> {
-    write_geojson_feature(out, row)?;
+fn write_line(out: &mut Vec<u8>, names: &PropertyNames, row: &FeatureRow) -> Result<()> {
+    write_geojson_feature(out, names, row)?;
     out.push(b'\n');
     Ok(())
 }
 
-struct GeoJsonlEncoder;
+struct GeoJsonlEncoder {
+    names: Arc<PropertyNames>,
+}
 
 impl BatchEncoder for GeoJsonlEncoder {
     fn encode(&self, rows: Vec<FeatureRow>) -> Result<EncodedBatch> {
         let count = rows.len();
         let mut out = Vec::new();
-        for row in rows {
-            write_line(&mut out, row)?;
+        for row in &rows {
+            write_line(&mut out, &self.names, row)?;
         }
         Ok(EncodedBatch {
             rows: count,
@@ -57,7 +64,7 @@ impl BatchEncoder for GeoJsonlEncoder {
 impl DataSink for GeoJsonlSink {
     fn add_feature(&mut self, row: FeatureRow) -> Result<()> {
         self.line.clear();
-        write_line(&mut self.line, row)?;
+        write_line(&mut self.line, &self.names, &row)?;
         // Whole lines only: the buffer never splits a single `write_all`.
         self.writer.write_all(&self.line)?;
         Ok(())
@@ -69,7 +76,9 @@ impl DataSink for GeoJsonlSink {
     }
 
     fn batch_encoder(&self) -> Option<Arc<dyn BatchEncoder>> {
-        Some(Arc::new(GeoJsonlEncoder))
+        Some(Arc::new(GeoJsonlEncoder {
+            names: Arc::clone(&self.names),
+        }))
     }
 
     fn write_encoded(&mut self, batch: EncodedBatch) -> Result<()> {
@@ -81,11 +90,14 @@ impl DataSink for GeoJsonlSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sinks::ColumnValue;
+    use crate::sinks::{owned_names, positional, ColumnValue};
     use geo_types::{LineString, Point, Polygon};
     use serde_json::Map;
     use std::collections::HashMap;
     use tempfile::NamedTempFile;
+
+    /// The columns of the rows these tests write, in row order.
+    const NAMES: &[&str] = &["name", "count", "value"];
 
     fn create_point_row(name: &str, lon: f64, lat: f64) -> FeatureRow {
         let point = Point::new(lon, lat);
@@ -93,7 +105,7 @@ mod tests {
         columns.insert("name".to_string(), ColumnValue::String(name.to_string()));
         FeatureRow {
             geometry: geo_types::Geometry::Point(point),
-            columns,
+            columns: positional(NAMES, columns),
             extras: Map::new(),
         }
     }
@@ -101,7 +113,7 @@ mod tests {
     #[test]
     fn writes_one_feature_per_line() {
         let temp_file = NamedTempFile::with_suffix(".geojsonl").unwrap();
-        let mut sink = GeoJsonlSink::new(temp_file.path()).unwrap();
+        let mut sink = GeoJsonlSink::new(temp_file.path(), owned_names(NAMES)).unwrap();
 
         sink.add_feature(create_point_row("First", 0.0, 0.0))
             .unwrap();
@@ -126,7 +138,7 @@ mod tests {
     #[test]
     fn each_line_is_complete_feature() {
         let temp_file = NamedTempFile::with_suffix(".geojsonl").unwrap();
-        let mut sink = GeoJsonlSink::new(temp_file.path()).unwrap();
+        let mut sink = GeoJsonlSink::new(temp_file.path(), owned_names(NAMES)).unwrap();
 
         sink.add_feature(create_point_row("Test", -0.1, 51.5))
             .unwrap();
@@ -144,7 +156,7 @@ mod tests {
     #[test]
     fn writes_empty_file_when_no_features() {
         let temp_file = NamedTempFile::with_suffix(".geojsonl").unwrap();
-        let mut sink = GeoJsonlSink::new(temp_file.path()).unwrap();
+        let mut sink = GeoJsonlSink::new(temp_file.path(), owned_names(NAMES)).unwrap();
         sink.finish().unwrap();
 
         let content = std::fs::read_to_string(temp_file.path()).unwrap();
@@ -154,7 +166,7 @@ mod tests {
     #[test]
     fn includes_all_column_types() {
         let temp_file = NamedTempFile::with_suffix(".geojsonl").unwrap();
-        let mut sink = GeoJsonlSink::new(temp_file.path()).unwrap();
+        let mut sink = GeoJsonlSink::new(temp_file.path(), owned_names(NAMES)).unwrap();
 
         let point = Point::new(0.0, 0.0);
         let mut columns = HashMap::new();
@@ -164,7 +176,7 @@ mod tests {
 
         let row = FeatureRow {
             geometry: geo_types::Geometry::Point(point),
-            columns,
+            columns: positional(NAMES, columns),
             extras: Map::new(),
         };
 
@@ -183,7 +195,7 @@ mod tests {
     #[test]
     fn extras_take_precedence_over_columns() {
         let temp_file = NamedTempFile::with_suffix(".geojsonl").unwrap();
-        let mut sink = GeoJsonlSink::new(temp_file.path()).unwrap();
+        let mut sink = GeoJsonlSink::new(temp_file.path(), owned_names(NAMES)).unwrap();
 
         let point = Point::new(0.0, 0.0);
         let mut columns = HashMap::new();
@@ -200,7 +212,7 @@ mod tests {
 
         let row = FeatureRow {
             geometry: geo_types::Geometry::Point(point),
-            columns,
+            columns: positional(NAMES, columns),
             extras,
         };
 
@@ -216,12 +228,12 @@ mod tests {
     #[test]
     fn writes_linestring_geometry() {
         let temp_file = NamedTempFile::with_suffix(".geojsonl").unwrap();
-        let mut sink = GeoJsonlSink::new(temp_file.path()).unwrap();
+        let mut sink = GeoJsonlSink::new(temp_file.path(), owned_names(NAMES)).unwrap();
 
         let line = LineString::from(vec![(0.0, 0.0), (1.0, 1.0), (2.0, 0.0)]);
         let row = FeatureRow {
             geometry: geo_types::Geometry::LineString(line),
-            columns: HashMap::new(),
+            columns: Vec::new(),
             extras: Map::new(),
         };
 
@@ -239,7 +251,7 @@ mod tests {
     #[test]
     fn writes_polygon_geometry() {
         let temp_file = NamedTempFile::with_suffix(".geojsonl").unwrap();
-        let mut sink = GeoJsonlSink::new(temp_file.path()).unwrap();
+        let mut sink = GeoJsonlSink::new(temp_file.path(), owned_names(NAMES)).unwrap();
 
         let polygon = Polygon::new(
             LineString::from(vec![
@@ -253,7 +265,7 @@ mod tests {
         );
         let row = FeatureRow {
             geometry: geo_types::Geometry::Polygon(polygon),
-            columns: HashMap::new(),
+            columns: Vec::new(),
             extras: Map::new(),
         };
 
@@ -269,7 +281,7 @@ mod tests {
     #[test]
     fn lines_end_with_newline() {
         let temp_file = NamedTempFile::with_suffix(".geojsonl").unwrap();
-        let mut sink = GeoJsonlSink::new(temp_file.path()).unwrap();
+        let mut sink = GeoJsonlSink::new(temp_file.path(), owned_names(NAMES)).unwrap();
 
         sink.add_feature(create_point_row("Test", 0.0, 0.0))
             .unwrap();
@@ -282,7 +294,7 @@ mod tests {
     #[test]
     fn no_trailing_comma_between_features() {
         let temp_file = NamedTempFile::with_suffix(".geojsonl").unwrap();
-        let mut sink = GeoJsonlSink::new(temp_file.path()).unwrap();
+        let mut sink = GeoJsonlSink::new(temp_file.path(), owned_names(NAMES)).unwrap();
 
         sink.add_feature(create_point_row("First", 0.0, 0.0))
             .unwrap();
