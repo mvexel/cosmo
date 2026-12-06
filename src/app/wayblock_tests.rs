@@ -10,11 +10,14 @@
 //! ```
 
 use super::*;
-use crate::app::nodeblock::NodeBlobs;
+use crate::app::nodeblock::{DecodedBlob, NodeBlobs};
 use crate::app::sections::testpbf::{
     self, deltas, field_bytes, field_varint, packed, varint, zigzag, Elem,
 };
+use crate::config::{CompiledConfig, FiltersConfig};
+use crate::pipeline::{untagged_ways_may_match, way_matches_any_table, TagBuffer};
 use osmpbf::BlobReader;
+use osmpbf::PrimitiveBlock;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -683,4 +686,584 @@ fn way_section_costs() {
             ms(walk_no_members)
         );
     }
+}
+
+// ---- the needed-nodes scan and the reduction of blocks for extraction
+
+/// One table taking ways (and nothing else) with `filter`.
+fn way_config(filter: &str) -> CompiledConfig {
+    let yaml = format!(
+        "tables:\n  t:\n    filter: '{filter}'\n    geometry:\n      node: false\n      \
+         way: linestring\n      closed_way: polygon\n    columns:\n      - name: id\n        \
+         source: meta:id\n"
+    );
+    let config: FiltersConfig = serde_yaml::from_str(&yaml).unwrap();
+    config.compile().unwrap()
+}
+
+/// Everything `osmpbf` yields for a way, as text.
+fn way_text(way: &osmpbf::Way<'_>) -> String {
+    let info = way.info();
+    format!(
+        "{} {:?} {:?} v{:?} t{:?} c{:?} u{:?} {:?} vis{}",
+        way.id(),
+        way.tags().collect::<Vec<_>>(),
+        way.refs().collect::<Vec<_>>(),
+        info.version(),
+        info.milli_timestamp(),
+        info.changeset(),
+        info.uid(),
+        info.user().map(|user| user.ok()),
+        info.visible(),
+    )
+}
+
+/// The elements of a block that are not ways, as text, in order.
+fn other_elements(block: &PrimitiveBlock) -> Vec<String> {
+    block
+        .elements()
+        .filter_map(|element| match element {
+            osmpbf::Element::Way(_) => None,
+            osmpbf::Element::Node(node) => Some(format!(
+                "n{} {} {} {:?}",
+                node.id(),
+                node.lat(),
+                node.lon(),
+                node.tags().collect::<Vec<_>>()
+            )),
+            osmpbf::Element::DenseNode(node) => Some(format!(
+                "d{} {} {} {:?}",
+                node.id(),
+                node.lat(),
+                node.lon(),
+                node.tags().collect::<Vec<_>>()
+            )),
+            osmpbf::Element::Relation(relation) => Some(format!(
+                "r{} {:?} {:?}",
+                relation.id(),
+                relation.tags().collect::<Vec<_>>(),
+                relation
+                    .members()
+                    .map(|member| member.member_id)
+                    .collect::<Vec<_>>()
+            )),
+        })
+        .collect()
+}
+
+fn osmpbf_block(raw: &RawBlob) -> Result<PrimitiveBlock, String> {
+    let blob = raw.to_osmpbf().map_err(|error| error.to_string())?;
+    blob.to_primitiveblock().map_err(|error| error.to_string())
+}
+
+/// What a scan and a reduction of the blocks of a file were checked to be.
+#[derive(Default, Debug, PartialEq)]
+struct Checked {
+    ways: usize,
+    /// Ways some table selects.
+    selected: usize,
+    /// Ways the walk keeps as candidates.
+    candidates: usize,
+    /// Blocks the scan left to `osmpbf`.
+    declined: usize,
+}
+
+/// Check the scan and the reduction of every data block of a file against
+/// `osmpbf` and the filters themselves:
+/// - a reduced block is the block without some ways no table selects, every
+///   other element and every kept way exactly as `osmpbf` parses it;
+/// - the scan's candidates are the ways the reduction keeps, its member ways
+///   are those `osmpbf` yields, its node IDs are the refs of both in block
+///   order, and its way count is the block's;
+/// - a block the scan declines loses no way in the reduction.
+fn assert_scan_matches(path: &Path, config: &CompiledConfig, label: &str) -> Checked {
+    let untagged = untagged_ways_may_match(config);
+    let user_names = config
+        .tables
+        .values()
+        .any(|table| table.filter_uses_metadata);
+    let reduction = WayReduction {
+        prefilter: &config.block_prefilter,
+        user_names,
+    };
+    let no_members = HashSet::new();
+    let mut checked = Checked::default();
+    for (number, raw) in raw_data_blobs(path).into_iter().enumerate() {
+        let context = format!("{label}: block {number}");
+        let expected = osmpbf_block(&raw);
+        let copy = RawBlob {
+            frame: raw.frame.clone(),
+            body_start: raw.body_start,
+            is_data: raw.is_data,
+        };
+        let reduced = NodeBlob::Raw(copy).decode_reducing(None, Some(reduction));
+        let (expected, reduced) = match (expected, reduced) {
+            (Ok(expected), Ok(DecodedBlob::Block(reduced))) => (expected, reduced),
+            (Err(_), Err(_)) => {
+                let request = WayScanRequest {
+                    tags: Some(&config.block_prefilter),
+                    user_names,
+                    members: &no_members,
+                    count_ways: true,
+                };
+                assert!(raw.scan_ways(request).is_none(), "{context}: scanned");
+                checked.declined += 1;
+                continue;
+            }
+            (expected, reduced) => panic!(
+                "{context}: osmpbf {:?}, reduced {:?}",
+                expected.map(|_| "block"),
+                reduced
+                    .map(|_| "decoded")
+                    .map_err(|error| error.to_string())
+            ),
+        };
+
+        assert_eq!(
+            other_elements(&reduced),
+            other_elements(&expected),
+            "{context}: elements other than ways"
+        );
+        assert_eq!(
+            reduced.raw_stringtable(),
+            expected.raw_stringtable(),
+            "{context}"
+        );
+        let all: Vec<osmpbf::Way<'_>> = expected.groups().flat_map(|group| group.ways()).collect();
+        let kept: Vec<osmpbf::Way<'_>> = reduced.groups().flat_map(|group| group.ways()).collect();
+        let mut tags = TagBuffer::new();
+        let mut kept_iter = kept.iter().peekable();
+        let mut selected = 0;
+        for way in &all {
+            let matches = way_matches_any_table(way, &mut tags, config, untagged, None);
+            selected += usize::from(matches);
+            if kept_iter.peek().is_some_and(|kept| kept.id() == way.id()) {
+                let kept = kept_iter.next().unwrap();
+                assert_eq!(way_text(kept), way_text(way), "{context}");
+            } else {
+                assert!(!matches, "{context}: selected way {} dropped", way.id());
+            }
+        }
+        assert!(kept_iter.next().is_none(), "{context}: a way was invented");
+        checked.ways += all.len();
+        checked.selected += selected;
+
+        // The scan: for no member ways, every second way, and all of them.
+        let ids: Vec<i64> = all.iter().map(|way| way.id()).collect();
+        let half: HashSet<i64> = ids.iter().copied().step_by(2).collect();
+        let every: HashSet<i64> = ids.iter().copied().collect();
+        let no_candidates = config
+            .block_prefilter
+            .rules_out(&expected, PrefilterScope::WayScan);
+        let candidate_ids: HashSet<i64> = kept.iter().map(|way| way.id()).collect();
+        let mut scanned_candidates = None;
+        for (members, count_ways) in [
+            (&no_members, true),
+            (&no_members, false),
+            (&half, false),
+            (&every, true),
+        ] {
+            let context = format!("{context}, {} members", members.len());
+            let request = WayScanRequest {
+                tags: Some(&config.block_prefilter),
+                user_names,
+                members,
+                count_ways,
+            };
+            let Some(scan) = raw.scan_ways(request) else {
+                // Then the reduction dropped nothing either.
+                assert_eq!(kept.len(), all.len(), "{context}: scan declined");
+                scanned_candidates = None;
+                break;
+            };
+            if count_ways || !members.is_empty() || !no_candidates {
+                assert_eq!(scan.ways as usize, all.len(), "{context}: way count");
+            } else {
+                assert_eq!(scan, WayScan::default(), "{context}: unwalked block");
+            }
+            let mut node_ids = Vec::new();
+            let mut member_ways = Vec::new();
+            let (mut candidates, mut candidate_refs) = (0, 0);
+            for way in &all {
+                let is_member = members.contains(&way.id());
+                if !no_candidates && candidate_ids.contains(&way.id()) {
+                    candidates += 1;
+                    candidate_refs += way.refs().count() as u64;
+                } else if !is_member {
+                    continue;
+                }
+                node_ids.extend(way.refs().map(|node| node as u64));
+                if is_member {
+                    member_ways.push((way.id(), way.refs().collect::<Vec<i64>>()));
+                }
+            }
+            assert_eq!(scan.candidates, candidates, "{context}: candidates");
+            assert_eq!(scan.candidate_refs, candidate_refs, "{context}");
+            assert_eq!(scan.node_ids, node_ids, "{context}: node IDs");
+            assert_eq!(scan.members, member_ways, "{context}: member ways");
+            scanned_candidates = Some(candidates as usize);
+        }
+        match scanned_candidates {
+            Some(candidates) => {
+                assert!(candidates >= selected, "{context}: not a superset");
+                checked.candidates += candidates;
+            }
+            None => checked.declined += 1,
+        }
+    }
+    checked
+}
+
+const SCAN_FILTERS: [&str; 12] = [
+    "highway=residential",
+    "highway=footway|service",
+    "building",
+    "building=yes & name",
+    "name | ref",
+    "highway=* & lanes>=2",
+    "highway=*_link|primary",
+    "(highway & surface=asphalt) | amenity=parking",
+    "nosuchkey=nosuchvalue",
+    "highway=nosuchvalue",
+    "meta:user=nobody | building=yes",
+    "highway=residential & meta:version>=2",
+];
+
+#[test]
+fn fixture_scan_and_reduction_match_osmpbf_and_the_filters() {
+    let mut totals = Checked::default();
+    for filter in SCAN_FILTERS {
+        let config = way_config(filter);
+        let checked = assert_scan_matches(&fixture(), &config, filter);
+        assert_eq!(checked.ways, 431, "{filter}");
+        assert_eq!(checked.declined, 0, "{filter}");
+        totals.selected += checked.selected;
+        totals.candidates += checked.candidates;
+    }
+    // The filters select something, and the walk leaves most ways out.
+    assert!(totals.selected > 300, "{totals:?}");
+    assert!(
+        totals.candidates < 431 * SCAN_FILTERS.len() / 2,
+        "{totals:?}"
+    );
+}
+
+/// Filters whose requirement is unknown: nothing is scanned or dropped.
+#[test]
+fn filters_that_require_no_string_are_left_to_osmpbf() {
+    for filter in [
+        "meta:version>=1",
+        "!name",
+        "highway | !building",
+        "meta:user=*",
+    ] {
+        let config = way_config(filter);
+        let checked = assert_scan_matches(&fixture(), &config, filter);
+        assert_eq!(checked.candidates, 0, "{filter}");
+        assert!(checked.declined > 0, "{filter}");
+        assert_eq!(checked.ways, 431, "{filter}");
+    }
+}
+
+/// A way of a block with its own string table: id, tag index pairs,
+/// `user_sid`, refs.
+type TaggedWay<'a> = (i64, &'a [(u64, u64)], Option<u64>, &'a [i64]);
+
+fn tagged_way((id, tags, user, refs): &TaggedWay<'_>) -> Vec<u8> {
+    let mut msg = Vec::new();
+    field_varint(&mut msg, 1, *id as u64);
+    if !tags.is_empty() {
+        field_bytes(&mut msg, 2, &packed(tags.iter().map(|tag| tag.0)));
+        field_bytes(&mut msg, 3, &packed(tags.iter().map(|tag| tag.1)));
+    }
+    if let Some(user) = user {
+        let mut info = Vec::new();
+        field_varint(&mut info, 1, 2);
+        field_varint(&mut info, 2, 1_700_000_000);
+        field_varint(&mut info, 5, *user);
+        field_bytes(&mut msg, 4, &info);
+    }
+    field_bytes(&mut msg, 8, &deltas(refs));
+    msg
+}
+
+fn tagged_block(strings: &[&str], groups: &[Vec<u8>]) -> Vec<u8> {
+    let mut table = Vec::new();
+    for s in strings {
+        field_bytes(&mut table, 1, s.as_bytes());
+    }
+    let mut block = Vec::new();
+    field_bytes(&mut block, 1, &table);
+    for group in groups {
+        field_bytes(&mut block, 2, group);
+    }
+    block
+}
+
+// 0 "", 1 highway, 2 primary, 3 name, 4 alice, 5 primary (again), 6 bob.
+const STRINGS: [&str; 7] = ["", "highway", "primary", "name", "alice", "primary", "bob"];
+
+fn assert_tagged(blocks: &[Vec<u8>], filter: &str, label: &str) -> Checked {
+    let config = way_config(filter);
+    let mut result = Checked::default();
+    for packing in [Packing::Raw, Packing::Zlib, Packing::ZlibNoSize] {
+        let file = pbf(blocks, packing);
+        result = assert_scan_matches(file.path(), &config, label);
+    }
+    result
+}
+
+#[test]
+fn candidates_follow_the_strings_of_each_way() {
+    let ways: Vec<TaggedWay<'_>> = vec![
+        (1, &[(1, 2)], Some(4), &[1, 2, 3]),
+        // The value through its second string table entry.
+        (2, &[(1, 5)], Some(6), &[3, 4]),
+        (3, &[(3, 4)], None, &[5, 6]),
+        // Key and value are both there, on different tags: a candidate
+        // that no table selects.
+        (4, &[(1, 4), (3, 2)], Some(0), &[7, 8]),
+        (5, &[], None, &[9, 10]),
+        (6, &[(3, 6), (1, 2)], Some(6), &[11, 12, 11]),
+    ];
+    let group = group_of_ways(&ways.iter().map(tagged_way).collect::<Vec<_>>());
+    let blocks = vec![
+        tagged_block(&STRINGS, &[dense_group(&[1, 2]), group.clone()]),
+        tagged_block(&STRINGS, &[group, relation_group(9), group_of_ways(&[])]),
+    ];
+
+    let by_tag = assert_tagged(&blocks, "highway=primary", "tag");
+    assert_eq!(
+        (by_tag.ways, by_tag.selected, by_tag.candidates),
+        (12, 6, 8)
+    );
+    assert_eq!(by_tag.declined, 0);
+
+    // The user name is one of a way's strings: ways 2 and 6 by their user,
+    // way 3 by its tag, and way 4 for holding both strings of the tag.
+    let by_user = assert_tagged(&blocks, "meta:user=bob | name=alice", "user");
+    assert_eq!((by_user.selected, by_user.candidates), (6, 8));
+
+    let by_key = assert_tagged(&blocks, "name & highway", "keys");
+    assert_eq!((by_key.selected, by_key.candidates), (4, 4));
+
+    let none = assert_tagged(&blocks, "highway=secondary", "none");
+    assert_eq!((none.selected, none.candidates, none.declined), (0, 0, 0));
+}
+
+#[test]
+fn pseudo_random_tagged_blocks_match() {
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move |bound: u64| -> u64 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    let mut blocks = Vec::new();
+    let mut id = 0;
+    for _ in 0..30 {
+        let mut groups = Vec::new();
+        for _ in 0..1 + next(3) {
+            let mut ways = Vec::new();
+            for _ in 0..next(50) {
+                id += 1;
+                let tags: Vec<(u64, u64)> = (0..next(4)).map(|_| (next(7), next(7))).collect();
+                let refs: Vec<i64> = (0..next(12)).map(|_| next(1 << 30) as i64).collect();
+                let user = (next(3) > 0).then(|| next(7));
+                ways.push(tagged_way(&(id, &tags, user, &refs)));
+            }
+            groups.push(group_of_ways(&ways));
+            if next(4) == 0 {
+                groups.push(dense_group(&[id + 1, id + 2]));
+            }
+        }
+        blocks.push(tagged_block(&STRINGS, &groups));
+    }
+    let mut selected = 0;
+    for filter in [
+        "highway=primary",
+        "name=alice|bob",
+        "highway & name",
+        "meta:user=alice",
+        "meta:user=bob | highway=primary",
+        "name=primary & meta:user=alice|bob",
+        "primary=highway | alice",
+    ] {
+        let checked = assert_tagged(&blocks, filter, filter);
+        assert_eq!(checked.declined, 0, "{filter}");
+        assert!(checked.ways > 500);
+        selected += checked.selected;
+    }
+    assert!(selected > 300, "{selected}");
+}
+
+/// A block with two ordinary tagged ways around one built by `odd`.
+fn tagged_block_with(odd: Vec<u8>) -> Vec<u8> {
+    let good = tagged_way(&(1, &[(1, 2)], Some(4), &[1, 2, 3]));
+    let other = tagged_way(&(3, &[(3, 4)], Some(4), &[4, 5]));
+    tagged_block(&STRINGS, &[group_of_ways(&[good, odd, other])])
+}
+
+#[test]
+fn ways_the_scan_cannot_judge_send_the_block_to_osmpbf() {
+    let way_with = |fields: &dyn Fn(&mut Vec<u8>)| {
+        let mut msg = Vec::new();
+        field_varint(&mut msg, 1, 2);
+        fields(&mut msg);
+        field_bytes(&mut msg, 8, &deltas(&[5, 6]));
+        msg
+    };
+    let mut info_two_users = Vec::new();
+    field_varint(&mut info_two_users, 5, 4);
+    field_varint(&mut info_two_users, 5, 6);
+    let mut info_user_as_bytes = Vec::new();
+    field_bytes(&mut info_user_as_bytes, 5, &[4]);
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "more keys than values",
+            way_with(&|msg| {
+                field_bytes(msg, 2, &packed([1, 3]));
+                field_bytes(msg, 3, &packed([2]));
+            }),
+        ),
+        (
+            "values without keys",
+            way_with(&|msg| field_bytes(msg, 3, &packed([2]))),
+        ),
+        (
+            "unpacked keys",
+            way_with(&|msg| {
+                field_varint(msg, 2, 1);
+                field_bytes(msg, 3, &packed([2]));
+            }),
+        ),
+        (
+            "keys in two chunks",
+            way_with(&|msg| {
+                field_bytes(msg, 2, &packed([1]));
+                field_bytes(msg, 2, &packed([3]));
+                field_bytes(msg, 3, &packed([2, 4]));
+            }),
+        ),
+        (
+            "two info messages",
+            way_with(&|msg| {
+                field_bytes(msg, 4, &info());
+                field_bytes(msg, 4, &info());
+            }),
+        ),
+        (
+            "two user names",
+            way_with(&|msg| field_bytes(msg, 4, &info_two_users)),
+        ),
+        (
+            "the user name as bytes",
+            way_with(&|msg| field_bytes(msg, 4, &info_user_as_bytes)),
+        ),
+    ];
+    // With a metadata test in the filter, so that the user name is read.
+    let config = way_config("highway=primary | meta:user=alice");
+    for (label, odd) in cases {
+        for packing in [Packing::Raw, Packing::Zlib] {
+            let file = pbf(&[tagged_block_with(odd.clone())], packing);
+            let checked = assert_scan_matches(file.path(), &config, label);
+            assert_eq!(checked.declined, 1, "{label}: must not be decided");
+        }
+    }
+
+    // The encodings the member-way walk declines are declined here too.
+    let mut two_ids = Vec::new();
+    field_varint(&mut two_ids, 1, 2);
+    field_varint(&mut two_ids, 1, 3);
+    field_bytes(&mut two_ids, 8, &deltas(&[5, 6]));
+    let mut cut_refs = Vec::new();
+    field_varint(&mut cut_refs, 1, 2);
+    field_bytes(&mut cut_refs, 8, &[0x02, 0x80]);
+    let mut split_refs = Vec::new();
+    field_varint(&mut split_refs, 1, 2);
+    field_bytes(&mut split_refs, 8, &deltas(&[5, 6]));
+    field_bytes(&mut split_refs, 8, &packed([zigzag(1)]));
+    for (label, odd) in [
+        ("two ids", two_ids),
+        ("cut refs", cut_refs),
+        ("split refs", split_refs),
+    ] {
+        let file = pbf(&[tagged_block_with(odd)], Packing::Zlib);
+        let checked = assert_scan_matches(file.path(), &config, label);
+        assert_eq!(checked.declined, 1, "{label}");
+    }
+
+    // A string table in two parts, which protobuf merges.
+    let mut split_table = tagged_block(&STRINGS, &[]);
+    let mut more = Vec::new();
+    field_bytes(&mut more, 1, b"late");
+    field_bytes(&mut split_table, 1, &more);
+    field_bytes(
+        &mut split_table,
+        2,
+        &group_of_ways(&[tagged_way(&(1, &[(1, 2)], None, &[1, 2]))]),
+    );
+    let file = pbf(&[split_table], Packing::Zlib);
+    let checked = assert_scan_matches(file.path(), &config, "split string table");
+    assert_eq!(checked.declined, 1);
+}
+
+/// String table indexes that point nowhere: the walks decline, whatever
+/// `osmpbf` then makes of the way.
+#[test]
+fn indexes_outside_the_string_table_are_declined() {
+    let config = way_config("highway=primary | meta:user=alice");
+    let reduction = WayReduction {
+        prefilter: &config.block_prefilter,
+        user_names: true,
+    };
+    let mut bad_user = Vec::new();
+    field_varint(&mut bad_user, 5, 99);
+    let mut user_way = Vec::new();
+    field_varint(&mut user_way, 1, 2);
+    field_bytes(&mut user_way, 4, &bad_user);
+    for odd in [
+        tagged_way(&(2, &[(7, 2)], None, &[5, 6])),
+        tagged_way(&(2, &[(1, 1 << 40)], None, &[5, 6])),
+        user_way,
+    ] {
+        let block = tagged_block_with(odd);
+        let request = WayScanRequest {
+            tags: Some(&config.block_prefilter),
+            user_names: true,
+            members: &HashSet::new(),
+            count_ways: true,
+        };
+        assert_eq!(scan_block_ways(&block, request), None);
+        let (mut out, mut group) = (Vec::new(), Vec::new());
+        assert_eq!(reduce_block(&block, reduction, &mut out, &mut group), None);
+    }
+}
+
+/// Unknown fields survive the reduction where they are kept, as `osmpbf`
+/// skips them, and a way is dropped with its unknown fields.
+#[test]
+fn unknown_fields_pass_through_the_reduction() {
+    let mut odd_way = tagged_way(&(2, &[(1, 2)], Some(4), &[4, 5, 6]));
+    field_varint(&mut odd_way, 50, 7);
+    field_bytes(&mut odd_way, 51, b"future");
+    let mut dropped = tagged_way(&(3, &[(3, 4)], Some(4), &[7, 8]));
+    field_bytes(&mut dropped, 9, &deltas(&[1, 2]));
+    field_bytes(&mut dropped, 52, b"future");
+    let mut group = group_of_ways(&[odd_way, dropped]);
+    field_bytes(&mut group, 60, b"future");
+    let mut block = tagged_block(&STRINGS, &[group, dense_group(&[1, 2])]);
+    field_varint(&mut block, 17, 100);
+    field_varint(&mut block, 70, 1);
+    let checked = assert_tagged(&[block], "highway=primary", "unknown fields");
+    assert_eq!(
+        checked,
+        Checked {
+            ways: 2,
+            selected: 1,
+            candidates: 1,
+            declined: 0
+        }
+    );
 }

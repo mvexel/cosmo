@@ -330,6 +330,42 @@ impl BlockPrefilter {
         present
     }
 
+    /// Which entries of a block's string table are required strings, for a
+    /// caller that tests the elements of the block one at a time with
+    /// [`BlockStrings::element_may_match`].
+    ///
+    /// Unlike [`Self::rules_out_entries`] every entry is looked at: a string
+    /// stored twice is recognised at both of its indexes.
+    pub fn block_strings<'a>(
+        &self,
+        string_table: impl IntoIterator<Item = &'a [u8]>,
+        scope: PrefilterScope,
+    ) -> BlockStrings<'_> {
+        let mut positions = Vec::new();
+        let mut present = vec![false; self.strings.len()];
+        for entry in string_table {
+            let position = if self.strings.len() <= LINEAR_SCAN_MAX {
+                self.strings
+                    .iter()
+                    .position(|required| entry == required.as_slice())
+            } else {
+                self.index.get(entry).copied()
+            };
+            if let Some(position) = position {
+                present[position] = true;
+            }
+            positions.push(position.map_or(NOT_REQUIRED, |position| position as u32));
+        }
+        let requirement = self.requirement(scope);
+        let block_may_match = requirement.may_match(&|&position: &usize| present[position]);
+        BlockStrings {
+            requirement,
+            positions,
+            required: self.strings.len(),
+            block_may_match,
+        }
+    }
+
     /// Extraction blocks whose string table was checked, and how many of
     /// those were skipped. Both are zero when the filters allow no skipping.
     pub fn extraction_stats(&self) -> (u64, u64) {
@@ -349,6 +385,63 @@ impl BlockPrefilter {
                 self.strings.len()
             );
         }
+    }
+}
+
+/// [`BlockStrings::positions`] entry of a string no filter requires.
+const NOT_REQUIRED: u32 = u32::MAX;
+
+/// The required strings of one block, by string table index: what it takes
+/// to apply a scope's [`Requirement`] to a single element instead of to the
+/// whole block.
+///
+/// The requirement is a necessary condition for a filter to match an element
+/// given the strings *that element* refers to (its tag keys, its tag values
+/// and its user name): that is the property the block-level test rests on,
+/// a block's string table being the union over its elements. Tested per
+/// element it selects a superset of the elements a table selects, usually a
+/// tight one, without reading a single string.
+#[derive(Debug)]
+pub struct BlockStrings<'p> {
+    requirement: &'p Requirement<usize>,
+    /// Per string table index: the position of that string among the
+    /// required strings, or `NOT_REQUIRED`.
+    positions: Vec<u32>,
+    required: usize,
+    block_may_match: bool,
+}
+
+impl BlockStrings<'_> {
+    /// Whether the block's string table has no entry at all.
+    pub fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    /// Number of distinct required strings: the length of the `present`
+    /// slice [`Self::element_may_match`] takes.
+    pub fn required(&self) -> usize {
+        self.required
+    }
+
+    /// False when no element of the block can match (the block-level
+    /// decision, [`BlockPrefilter::rules_out_entries`] negated).
+    pub fn block_may_match(&self) -> bool {
+        self.block_may_match
+    }
+
+    /// The position among the required strings of the string at
+    /// `string_index`. The outer `None` is an index outside the table.
+    #[inline]
+    pub fn position(&self, string_index: usize) -> Option<Option<usize>> {
+        let position = *self.positions.get(string_index)?;
+        Some((position != NOT_REQUIRED).then_some(position as usize))
+    }
+
+    /// Whether an element can match, given for each required string whether
+    /// the element refers to it.
+    pub fn element_may_match(&self, present: &[bool]) -> bool {
+        self.requirement
+            .may_match(&|&position: &usize| present[position])
     }
 }
 
@@ -924,6 +1017,58 @@ mod tests {
         for value in &values {
             assert!(!rules_out(&prefilter, &["zzz", value, "k"]), "{value}");
         }
+    }
+
+    #[test]
+    fn block_strings_judge_single_elements() {
+        let tables = [
+            table("highway=primary & name", false),
+            table("meta:user=alice", false),
+        ];
+        let prefilter = BlockPrefilter::new(&tables);
+        // "primary" is stored twice; index 0 is the empty string.
+        let strings = string_table(&["highway", "primary", "bob", "name", "primary", "alice"]);
+        let block = prefilter.block_strings(
+            strings.iter().map(Vec::as_slice),
+            PrefilterScope::Extraction,
+        );
+        assert!(block.block_may_match());
+        assert!(!block.is_empty());
+        assert_eq!(block.required(), 4);
+        assert_eq!(block.position(0), Some(None));
+        assert_eq!(block.position(3), Some(None));
+        assert_eq!(block.position(2), block.position(5));
+        assert!(block.position(2).unwrap().is_some());
+        assert_eq!(block.position(7), None);
+
+        // An element is judged by the string table indexes it refers to.
+        let element = |indexes: &[usize]| {
+            let mut present = vec![false; block.required()];
+            for &index in indexes {
+                if let Some(position) = block.position(index).unwrap() {
+                    present[position] = true;
+                }
+            }
+            block.element_may_match(&present)
+        };
+        assert!(element(&[1, 2, 4]));
+        assert!(element(&[1, 5, 4]));
+        assert!(element(&[6]));
+        assert!(!element(&[1, 2]));
+        assert!(!element(&[1, 4, 3]));
+        assert!(!element(&[]));
+
+        // A block without one of the strings: no element can match, and
+        // the way-scan scope has no table at all here.
+        let strings = string_table(&["highway", "name", "bob"]);
+        let block = prefilter.block_strings(
+            strings.iter().map(Vec::as_slice),
+            PrefilterScope::Extraction,
+        );
+        assert!(!block.block_may_match());
+        let scan =
+            prefilter.block_strings(std::iter::empty::<&[u8]>(), PrefilterScope::RelationScan);
+        assert!(scan.is_empty() && !scan.block_may_match());
     }
 
     #[test]

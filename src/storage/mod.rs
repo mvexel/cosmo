@@ -20,6 +20,8 @@ mod compact;
 pub mod compressed;
 #[cfg(test)]
 mod compressed_realdata;
+#[cfg(test)]
+mod lookup_tests;
 pub mod persisted;
 
 // Dense cache layout
@@ -141,15 +143,122 @@ impl SubsetNodeStore {
         }
     }
 
+    /// The plain lookup: the reference that the hinted lookup must match.
+    #[cfg(test)]
     fn get(&self, id: u64) -> Option<(f64, f64)> {
-        if let Ok(slot) = self.ids.binary_search(&id) {
-            if self.present[slot / 64].load(Ordering::Relaxed) & (1u64 << (slot % 64)) != 0 {
-                return Some(unpack_coords(
-                    self.coords[slot].load(Ordering::Relaxed) as i64
-                ));
-            }
+        self.at(self.ids.binary_search(&id).ok()?)
+    }
+
+    /// [`Self::get`], reusing where the caller's previous lookup landed.
+    #[inline]
+    fn get_hinted(&self, id: u64, position: &mut u64) -> Option<(f64, f64)> {
+        let count = self.ids.len() as u64;
+        let near = find_near(count, *position, id, |index| self.ids[index as usize]);
+        let slot = match near {
+            Some(slot) => slot as usize,
+            None => self.ids.binary_search(&id).ok()?,
+        };
+        *position = slot as u64;
+        self.at(slot)
+    }
+
+    /// The coordinates in `slot`, if any were stored.
+    #[inline]
+    fn at(&self, slot: usize) -> Option<(f64, f64)> {
+        if self.present[slot / 64].load(Ordering::Relaxed) & (1u64 << (slot % 64)) != 0 {
+            return Some(unpack_coords(
+                self.coords[slot].load(Ordering::Relaxed) as i64
+            ));
         }
         None
+    }
+}
+
+/// Entries on either side of the previous hit that [`find_near`] looks at
+/// before the caller searches the whole array.
+const HINT_WINDOW: u64 = 8;
+
+/// "No previous lookup" for the position hints of [`NodeLookup`].
+const NO_POSITION: u64 = u64::MAX;
+
+/// The position of `id` in a sorted array of `count` IDs read through
+/// `id_at`, if it lies within [`HINT_WINDOW`] entries of `hint` (the
+/// position of the caller's previous hit) and no other entry has that ID.
+///
+/// `None` means "search the array": the ID is further away, is absent, or is
+/// stored more than once. An ID stored twice (the sparse cache tolerates
+/// that) is answered by whichever entry the binary search meets first, so
+/// only that search may answer for it.
+#[inline]
+fn find_near(count: u64, hint: u64, id: u64, id_at: impl Fn(u64) -> u64) -> Option<u64> {
+    if hint >= count {
+        return None;
+    }
+    let at = id_at(hint);
+    let mut found = hint;
+    if id > at {
+        let end = (hint + 1 + HINT_WINDOW).min(count);
+        loop {
+            found += 1;
+            if found >= end {
+                return None;
+            }
+            let here = id_at(found);
+            if here == id {
+                break;
+            }
+            if here > id {
+                return None;
+            }
+        }
+    } else if id < at {
+        let start = hint.saturating_sub(HINT_WINDOW);
+        loop {
+            if found == start {
+                return None;
+            }
+            found -= 1;
+            let here = id_at(found);
+            if here == id {
+                break;
+            }
+            if here < id {
+                return None;
+            }
+        }
+    }
+    let repeated =
+        (found > 0 && id_at(found - 1) == id) || (found + 1 < count && id_at(found + 1) == id);
+    (!repeated).then_some(found)
+}
+
+/// One thread's lookups in a [`NodeStoreReader`]: [`NodeLookup::get`]
+/// returns exactly what [`NodeStoreReader::get`] returns for every ID, and
+/// remembers where it found the node. The node refs of a way are mostly
+/// nodes created together, which the sorted caches store next to each
+/// other, so the next lookup usually starts where the last one ended
+/// instead of searching the whole cache.
+pub struct NodeLookup<'a> {
+    store: &'a NodeStoreReader,
+    /// Position of the last hit in a store that is one sorted array.
+    position: u64,
+    /// Block of the last lookup in a store of compressed blocks.
+    block: Option<compressed::BlockHint>,
+}
+
+impl NodeLookup<'_> {
+    #[inline]
+    pub fn get(&mut self, id: u64) -> Option<(f64, f64)> {
+        match &self.store.inner {
+            NodeStoreReaderImpl::Sparse(store) => store.get_hinted(id, &mut self.position),
+            NodeStoreReaderImpl::Compact(store) => store.get_hinted(id, &mut self.block),
+            NodeStoreReaderImpl::Dense(store) => store.get(id),
+            NodeStoreReaderImpl::Memory(store) => store.get(id),
+            NodeStoreReaderImpl::Persisted(store) => {
+                store.get_hinted(id, &mut self.position, &mut self.block)
+            }
+            NodeStoreReaderImpl::Subset(store) => store.get_hinted(id, &mut self.position),
+        }
     }
 }
 
@@ -472,6 +581,19 @@ impl NodeStoreReader {
         }
     }
 
+    /// Lookups for one thread that looks up many nodes; see [`NodeLookup`].
+    pub fn lookup(&self) -> NodeLookup<'_> {
+        NodeLookup {
+            store: self,
+            position: NO_POSITION,
+            block: None,
+        }
+    }
+
+    /// One lookup that searches the whole store. Extraction looks nodes up
+    /// through [`NodeStoreReader::lookup`], which must answer exactly like
+    /// this for every ID; this is the reference the tests hold it against.
+    #[cfg(test)]
     pub fn get(&self, id: u64) -> Option<(f64, f64)> {
         match &self.inner {
             NodeStoreReaderImpl::Sparse(store) => store.get(id),
@@ -617,23 +739,48 @@ impl SparseNodeStoreWriter {
 }
 
 impl SparseNodeStoreReader {
+    /// The plain lookup: the reference that the hinted lookup must match.
+    #[cfg(test)]
     fn get(&self, id: u64) -> Option<(f64, f64)> {
+        self.find(id).map(|(_, packed)| unpack_coords(packed))
+    }
+
+    /// [`Self::get`], reusing where the caller's previous lookup landed.
+    #[inline]
+    fn get_hinted(&self, id: u64, position: &mut u64) -> Option<(f64, f64)> {
+        let near = find_near(self.count, *position, id, |index| self.entry(index).0);
+        let (found, packed) = match near {
+            Some(found) => (found, self.entry(found).1),
+            None => self.find(id)?,
+        };
+        *position = found;
+        Some(unpack_coords(packed))
+    }
+
+    /// Entry `index` (below `self.count`): node ID and packed coordinates.
+    #[inline]
+    fn entry(&self, index: u64) -> (u64, i64) {
+        let offset = (index as usize) * SPARSE_ENTRY_SIZE;
+        let data = &self.mmap[offset..offset + SPARSE_ENTRY_SIZE];
+        (
+            u64::from_le_bytes(data[0..8].try_into().expect("slice is exactly 8 bytes")),
+            i64::from_le_bytes(data[8..16].try_into().expect("slice is exactly 8 bytes")),
+        )
+    }
+
+    /// Binary search: position and packed coordinates of `id`.
+    #[inline]
+    fn find(&self, id: u64) -> Option<(u64, i64)> {
         let mut low = 0u64;
         let mut high = self.count;
 
         while low < high {
             let mid = low + (high - low) / 2;
-            let offset = (mid as usize) * SPARSE_ENTRY_SIZE;
-            let data = &self.mmap[offset..offset + SPARSE_ENTRY_SIZE];
-            let mid_id =
-                u64::from_le_bytes(data[0..8].try_into().expect("slice is exactly 8 bytes"));
-            let packed =
-                i64::from_le_bytes(data[8..16].try_into().expect("slice is exactly 8 bytes"));
-
+            let (mid_id, packed) = self.entry(mid);
             match mid_id.cmp(&id) {
                 std::cmp::Ordering::Less => low = mid + 1,
                 std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => return Some(unpack_coords(packed)),
+                std::cmp::Ordering::Equal => return Some((mid, packed)),
             }
         }
 

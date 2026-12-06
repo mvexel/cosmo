@@ -22,7 +22,7 @@ use crate::utils::{CounterKind, ProgressCounter};
 
 use super::nodeblock::{
     collect_member_ways, par_node_blobs, BlockSummary, DecodedBlob, NodeBlob, NodeBlobs, RawBlob,
-    StringTable,
+    StringTable, WayReduction,
 };
 use super::reporting::log_sorted_header;
 use super::sections::{Kinds, SectionIndex};
@@ -66,12 +66,16 @@ impl<'a> BlockSkipper<'a> {
     /// not tracked or already saturated, or when no table's filter uses
     /// metadata. In every other case the block is parsed and the pass makes
     /// the decision (and the observations) itself.
+    ///
+    /// Extraction also leaves out of a parsed block the ways no table can
+    /// select ([`Self::way_reduction`]).
     pub(crate) fn decode(&self, blob: NodeBlob) -> osmpbf::Result<DecodedBlob> {
+        let reduce = self.way_reduction();
         if !self.may_skip_unparsed() {
-            return blob.decode(None);
+            return blob.decode_reducing(None, reduce);
         }
         let rules_out = |strings: StringTable<'_>| self.rules_out(strings);
-        let decoded = blob.decode(Some(&rules_out))?;
+        let decoded = blob.decode_reducing(Some(&rules_out), reduce)?;
         if matches!(decoded, DecodedBlob::Skipped) {
             self.record_skip();
         }
@@ -101,11 +105,37 @@ impl<'a> BlockSkipper<'a> {
     }
 
     fn may_skip_unparsed(&self) -> bool {
-        let observes = self.metadata_tables
+        !self.observes() && self.config.block_prefilter.can_rule_out(self.scope)
+    }
+
+    /// Whether the pass may still take a metadata observation from an
+    /// element no table selects.
+    fn observes(&self) -> bool {
+        self.metadata_tables
             && self
                 .metadata_availability
-                .is_some_and(|availability| !availability.is_saturated());
-        !observes && self.config.block_prefilter.can_rule_out(self.scope)
+                .is_some_and(|availability| !availability.is_saturated())
+    }
+
+    /// The ways extraction does not need parsed: those whose own strings
+    /// (tag keys, tag values, user name) cannot satisfy what the filters of
+    /// the way-processing tables require. No table selects such a way, and
+    /// extraction does nothing else with a way: the node refs of relation
+    /// member ways come from the way store, not from the block.
+    ///
+    /// `None` when every way has to be parsed: outside extraction, when the
+    /// way filters require no string, and while a metadata observation could
+    /// still be taken from a way that is not selected (as for skipping whole
+    /// blocks: once availability is saturated no observation changes it).
+    fn way_reduction(&self) -> Option<WayReduction<'a>> {
+        let prefilter = &self.config.block_prefilter;
+        (self.scope == PrefilterScope::Extraction
+            && !self.observes()
+            && prefilter.can_rule_out(PrefilterScope::WayScan))
+        .then_some(WayReduction {
+            prefilter,
+            user_names: self.metadata_tables,
+        })
     }
 
     fn rules_out(&self, strings: StringTable<'_>) -> bool {

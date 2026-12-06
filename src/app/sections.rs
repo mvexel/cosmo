@@ -5,30 +5,35 @@
 //! read just that part of the file instead of decompressing all of it.
 //!
 //! Building the index reads every blob *header* (a few bytes each, bodies are
-//! skipped with a seek) and decodes only the O(log n) blobs needed to
-//! binary-search the two section boundaries, plus a few spot checks.
+//! skipped; several threads share the walk, see `section_walk.rs`) and looks
+//! into only the O(log n) blobs needed to binary-search the two section
+//! boundaries, plus a few spot checks. Looking into a blob means inflating
+//! it and reading the field tags of its groups, not building its elements.
 //!
 //! The index is an optimisation only. [`SectionIndex::build`] returns
 //! `Ok(None)` for anything that is not provably a plain sorted file, and
 //! callers must then read the whole file as before.
 
 use anyhow::{anyhow, Context, Result};
-use osmpbf::{Blob, BlobDecode, BlobReader, BlobType, ByteOffset, HeaderBlock};
+#[cfg(test)]
+use osmpbf::BlobType;
+use osmpbf::{Blob, BlobDecode, BlobReader, ByteOffset, HeaderBlock};
 #[cfg(test)]
 use rayon::iter::Either;
-#[cfg(test)]
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use super::nodeblock::NodeBlobs;
+
 /// Header feature that declares the type-then-ID ordering.
 pub(crate) const SORT_FEATURE: &str = "Sort.Type_then_ID";
 
-/// Read-buffer size for the header-only walk. A blob header is ~20 bytes and
+/// Read-buffer size for the sequential header walk. A blob header is ~20 bytes and
 /// every blob body is skipped with a seek (which discards the buffer), so a
 /// large buffer would only read megabytes of blob data that is thrown away.
 const WALK_BUFFER_BYTES: usize = 64;
@@ -89,7 +94,7 @@ pub(crate) fn find_sections(
     mut probe: impl FnMut(usize) -> Result<Kinds>,
 ) -> Result<Option<Sections>> {
     let mut seen: BTreeMap<usize, Kinds> = BTreeMap::new();
-    let mut look = |index: usize| -> Result<Kinds> {
+    let mut look = |seen: &mut BTreeMap<usize, Kinds>, index: usize| -> Result<Kinds> {
         if let Some(kinds) = seen.get(&index) {
             return Ok(*kinds);
         }
@@ -98,29 +103,23 @@ pub(crate) fn find_sections(
         Ok(kinds)
     };
 
+    // The binary searches trust the ordering; spot-check it. The spot checks
+    // come first because they also narrow the searches.
+    for index in spot_check_indexes(block_count) {
+        look(&mut seen, index)?;
+    }
+
     // First block holding anything that is not a node.
     let past_nodes = Kinds::WAY.union(Kinds::RELATION);
-    let first_way = lower_bound(0, block_count, |i| Ok(look(i)?.has(past_nodes)))?;
+    let Some((lo, hi)) = narrowed(&seen, 0, block_count, past_nodes) else {
+        return Ok(None);
+    };
+    let first_way = lower_bound(lo, hi, |i| Ok(look(&mut seen, i)?.has(past_nodes)))?;
     // First block holding a relation.
-    let first_relation = lower_bound(
-        first_way,
-        block_count,
-        |i| Ok(look(i)?.has(Kinds::RELATION)),
-    )?;
-
-    // The binary search trusts the ordering; spot-check it. Both ends are
-    // always included.
-    if block_count > 0 {
-        let samples = SPOT_CHECKS.min(block_count);
-        for step in 0..samples {
-            let index = if samples == 1 {
-                0
-            } else {
-                step * (block_count - 1) / (samples - 1)
-            };
-            look(index)?;
-        }
-    }
+    let Some((lo, hi)) = narrowed(&seen, first_way, block_count, Kinds::RELATION) else {
+        return Ok(None);
+    };
+    let first_relation = lower_bound(lo, hi, |i| Ok(look(&mut seen, i)?.has(Kinds::RELATION)))?;
 
     let has = |index: usize, kind: Kinds| -> bool {
         seen.get(&index).is_some_and(|kinds| kinds.has(kind))
@@ -151,6 +150,42 @@ pub(crate) fn find_sections(
         ways: first_way..ways_end,
         relations: first_relation..block_count,
     }))
+}
+
+/// The blocks [`find_sections`] looks at whatever its searches do: evenly
+/// spaced, both ends always included.
+pub(crate) fn spot_check_indexes(block_count: usize) -> Vec<usize> {
+    let samples = SPOT_CHECKS.min(block_count);
+    (0..samples)
+        .map(|step| {
+            if samples == 1 {
+                0
+            } else {
+                step * (block_count - 1) / (samples - 1)
+            }
+        })
+        .collect()
+}
+
+/// The part of `lo..hi` the first block holding one of `kinds` can be in,
+/// given the blocks already seen: after the last one seen without, up to the
+/// first one seen with. `None` when a block without comes after a block
+/// with, which no sorted layout allows.
+fn narrowed(
+    seen: &BTreeMap<usize, Kinds>,
+    lo: usize,
+    hi: usize,
+    kinds: Kinds,
+) -> Option<(usize, usize)> {
+    let (mut from, mut to) = (lo, hi);
+    for (&index, &found) in seen.range(lo..hi) {
+        if found.has(kinds) {
+            to = to.min(index);
+        } else {
+            from = from.max(index + 1);
+        }
+    }
+    (from <= to).then_some((from, to))
 }
 
 /// First index in `lo..hi` for which `pred` holds, assuming `pred` is false
@@ -201,7 +236,7 @@ impl SectionIndex {
     /// trailing bytes), or a decoded block contradicts the declared order.
     ///
     /// An undeclared file costs one blob read; a declared one costs the
-    /// header-only walk plus a few dozen block decodes.
+    /// header-only walk plus a look into a few dozen blocks.
     pub(crate) fn build(path: &Path) -> Result<Option<Self>> {
         let started = Instant::now();
         let file = File::open(path)
@@ -229,19 +264,22 @@ impl SectionIndex {
             return Ok(None);
         }
 
-        let mut offsets: Vec<u64> = Vec::new();
-        while let Some(entry) = reader.next_header_skip_blob() {
-            let (blob_header, offset) =
-                entry.context("Section index: failed to read blob header")?;
-            let offset = offset
-                .ok_or_else(|| anyhow!("Section index: reader lost its position"))?
-                .0;
-            if blob_header.blob_type() != BlobType::OsmData {
-                tracing::debug!("Section index: unexpected blob at byte {offset}, not using it");
-                return Ok(None);
+        // The walk is one small read per blob, each waiting for the device
+        // on a file that is not in the page cache. Several threads walk it
+        // from different places when that can be done safely; anything
+        // unusual is left to the sequential walk, which decides as before.
+        let first_data = reader
+            .seek_raw(SeekFrom::Current(0))
+            .context("Section index: failed to read stream position")?;
+        let mut offsets = match walk::parallel(path, first_data, file_len) {
+            Some(offsets) => offsets,
+            None => {
+                let Some(offsets) = walk::sequential(&mut reader)? else {
+                    return Ok(None);
+                };
+                offsets
             }
-            offsets.push(offset);
-        }
+        };
         let walk = started.elapsed();
 
         // The walk skips bodies with a seek, which succeeds past end of file,
@@ -264,16 +302,19 @@ impl SectionIndex {
         }
 
         let block_count = offsets.len();
-        let mut prober = BlobReader::seekable_from_path(path)
-            .context("Section index: failed to reopen input")?;
-        let mut probes = 0usize;
+        let probe = |index: usize| probe_block(path, index, offsets[index]);
+        // The spot checks do not depend on each other: probe them together.
+        let spot_checks: HashMap<usize, Kinds> = spot_check_indexes(block_count)
+            .into_par_iter()
+            .map(|index| Ok((index, probe(index)?)))
+            .collect::<Result<_>>()?;
+        let mut probes = spot_checks.len();
         let sections = find_sections(block_count, |index| {
+            if let Some(kinds) = spot_checks.get(&index) {
+                return Ok(*kinds);
+            }
             probes += 1;
-            let blob = prober
-                .blob_from_offset(ByteOffset(offsets[index]))
-                .with_context(|| format!("Section index: failed to read data block {index}"))?;
-            block_kinds(&blob)
-                .with_context(|| format!("Section index: failed to decode data block {index}"))
+            probe(index)
         })?;
         let Some(sections) = sections else {
             tracing::warn!(
@@ -475,6 +516,31 @@ pub(crate) fn declares_sorted(header: &HeaderBlock) -> bool {
         .any(|feature| feature.trim() == SORT_FEATURE)
 }
 
+/// Element types in the data block at byte `offset`: from the field tags of
+/// the block when it is a plain one, otherwise from decoding it.
+fn probe_block(path: &Path, index: usize, offset: u64) -> Result<Kinds> {
+    let read = || -> Result<Kinds> {
+        let blob = NodeBlobs::at_offset(path, offset)?
+            .next()
+            .ok_or_else(|| anyhow!("no blob at byte {offset}"))??;
+        if let Some((nodes, ways, relations)) = blob.element_kinds() {
+            let mut kinds = Kinds::NONE;
+            for (present, kind) in [
+                (nodes, Kinds::NODE),
+                (ways, Kinds::WAY),
+                (relations, Kinds::RELATION),
+            ] {
+                if present {
+                    kinds = kinds.union(kind);
+                }
+            }
+            return Ok(kinds);
+        }
+        block_kinds(&blob.into_osmpbf()?)
+    };
+    read().with_context(|| format!("Section index: failed to read data block {index}"))
+}
+
 fn block_kinds(blob: &Blob) -> Result<Kinds> {
     let BlobDecode::OsmData(block) = blob.decode()? else {
         return Err(anyhow!("expected an OSMData blob"));
@@ -494,6 +560,9 @@ fn block_kinds(blob: &Blob) -> Result<Kinds> {
     Ok(kinds)
 }
 
+#[path = "section_walk.rs"]
+mod walk;
+
 /// Minimal PBF writer for tests: uncompressed blobs, plain (non-dense) nodes.
 #[cfg(test)]
 pub(crate) mod testpbf {
@@ -507,6 +576,8 @@ pub(crate) mod testpbf {
         NodeAt(i64, i64, i64),
         /// Way id and node refs.
         Way(i64, Vec<i64>),
+        /// A way with the tag `type=multipolygon` (the strings there are).
+        TaggedWay(i64, Vec<i64>),
         /// Multipolygon relation id and its `outer` member way ids.
         Relation(i64, Vec<i64>),
     }
@@ -568,7 +639,7 @@ pub(crate) mod testpbf {
             // Both node variants are plain nodes and share a group.
             let kind_of = |elem: &Elem| match elem {
                 Elem::Node(_) | Elem::NodeAt(..) => 0,
-                Elem::Way(..) => 1,
+                Elem::Way(..) | Elem::TaggedWay(..) => 1,
                 Elem::Relation(..) => 2,
             };
             let kind = kind_of(&elems[start]);
@@ -593,6 +664,13 @@ pub(crate) mod testpbf {
                     }
                     Elem::Way(id, refs) => {
                         field_varint(&mut msg, 1, *id as u64);
+                        field_bytes(&mut msg, 8, &deltas(refs));
+                        field_bytes(&mut group, 3, &msg);
+                    }
+                    Elem::TaggedWay(id, refs) => {
+                        field_varint(&mut msg, 1, *id as u64);
+                        field_bytes(&mut msg, 2, &packed([1]));
+                        field_bytes(&mut msg, 3, &packed([2]));
                         field_bytes(&mut msg, 8, &deltas(refs));
                         field_bytes(&mut group, 3, &msg);
                     }

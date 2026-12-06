@@ -5,10 +5,11 @@
 //! that work is wasted. A sorted file stores nodes, ways and relations in
 //! contiguous sections ([`SectionIndex`]), so the order can be turned around:
 //!
-//! A. Scan the ways, evaluating the table filters, and record the node IDs the
-//!    selected ways and the member ways of selected relations (found by pass
-//!    0, which the caller has already run) refer to. This stops as soon as
-//!    the memory budget is exceeded.
+//! A. Scan the ways and record the node IDs the selected ways and the member
+//!    ways of selected relations (found by pass 0, which the caller has
+//!    already run) refer to. Where the filters allow it the blocks are walked
+//!    rather than parsed, for a superset of the selected ways ([`WayWalk`]).
+//!    This stops as soon as the memory budget is exceeded.
 //! B. Read the node section once, keeping coordinates for the recorded IDs
 //!    only, and emit node features in the same read.
 //! C. Run the ordinary extraction over the blocks that hold a selected way or
@@ -45,7 +46,9 @@ use crate::storage::SubsetNodeStore;
 use crate::utils::{CounterKind, ProgressCounter};
 
 use super::cli::{ConvertArgs, SelectiveMode};
-use super::nodeblock::{par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable};
+use super::nodeblock::{
+    par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable, WayScan, WayScanRequest,
+};
 use super::passes::{for_each_blob_in_order, needs_way_store, BlockSkipper};
 use super::sections::{par_chunks, SectionIndex};
 use super::sink_setup::SinkMap;
@@ -152,10 +155,12 @@ pub(crate) fn attempt(
                 // supplied a persisted one (which wins over this strategy).
                 return Ok(Attempt::NotTried);
             }
-            if !auto_rule_attempts(input.index, config)? {
+            let budget_bytes = args.selective_memory_mb.saturating_mul(1024 * 1024);
+            let availability = metadata_availability.map(Arc::as_ref);
+            if !auto_rule_attempts(input, config, availability, budget_bytes)? {
                 return Ok(Attempt::NotTried);
             }
-            args.selective_memory_mb.saturating_mul(1024 * 1024)
+            budget_bytes
         }
     };
     run(
@@ -174,33 +179,268 @@ const AUTO_SAMPLE_WAY_BLOCKS: usize = 32;
 /// sampled way blocks can hold a way some table selects.
 const AUTO_MAX_SELECTED_WAY_BLOCKS: (usize, usize) = (1, 4);
 /// When no table emits node features (so node blocks can be skipped), the
-/// strategy is also attempted while the bytes of way blocks the scan has to
-/// parse (sampled share times the way section) are at most the node section
-/// divided by this.
-///
-/// Parsing a way block costs about 4.6 times as much per compressed byte as
-/// decoding a node block for its coordinates (Utah: 6.2 against 1.36 ms/MiB
-/// on 4 threads), and selective filters skip about 0.8 of the node blocks,
-/// so the extra way scan pays for itself up to a ratio of about 1/6; 1/8
-/// leaves a margin. Utah motorway (17 of 32 blocks; ratio 1/4.3) is slower
-/// with the strategy and stays on the normal path.
+/// strategy is also attempted while the bytes of way blocks that can hold a
+/// selected way (sampled share times the way section) are at most the node
+/// section divided by this.
 const AUTO_NODE_BYTES_PER_PARSED_WAY_BYTE: u128 = 8;
+/// Node blocks whose first node ID the automatic rule reads, evenly spaced
+/// over the section, to tell which node blocks a node ID falls in.
+const AUTO_SAMPLE_NODE_BLOCKS: usize = 256;
+/// The strategy is attempted when the node blocks it is estimated to leave
+/// unread hold at least this many times the bytes of the way section
+/// (numerator, denominator).
+///
+/// What the strategy adds to a run is the scan of the way section; what it
+/// saves is the decoding of the node blocks it skips and the node cache.
+/// Per compressed byte the scan costs about what decoding nodes costs
+/// (Utah and Alberta extracts: the strategy breaks even where the skipped
+/// node bytes are 0.8 to 1 times the way section), and the estimate of the
+/// skipped blocks errs low, so 5/4 keeps a margin.
+const AUTO_SKIPPED_NODE_BYTES_PER_WAY_BYTE: (u128, u128) = (5, 4);
 
-/// Whether `auto` attempts the strategy: only for filters that leave most
-/// of the way section untouched.
+/// What the sampled way blocks say about the nodes the strategy would need.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SkipEstimate {
+    /// Candidate ways and all ways of the sampled blocks.
+    candidate_ways: u64,
+    ways: u64,
+    /// Estimated budgeted bytes of the completed scan.
+    needed_bytes: u64,
+    /// Estimated distinct needed nodes.
+    needed_nodes: u64,
+    /// Estimated node blocks holding a needed node, of `node_blocks`. Not
+    /// estimated when the needed nodes do not fit the budget anyway, or
+    /// when the node section cannot be sampled.
+    touched_node_blocks: Option<u64>,
+    node_blocks: u64,
+}
+
+impl SkipEstimate {
+    /// Whether the needed nodes fit the budget and skipping the node blocks
+    /// without one outweighs scanning the way section.
+    fn pays(&self, way_bytes: u64, node_bytes: u64, budget_bytes: u64) -> bool {
+        let (times, per) = AUTO_SKIPPED_NODE_BYTES_PER_WAY_BYTE;
+        let Some(touched) = self.touched_node_blocks else {
+            return false;
+        };
+        let skipped = self.node_blocks.saturating_sub(touched);
+        // skipped / node_blocks * node_bytes >= way_bytes * times / per.
+        self.needed_bytes <= budget_bytes
+            && self.node_blocks > 0
+            && u128::from(skipped) * u128::from(node_bytes) * per
+                >= u128::from(way_bytes) * times * u128::from(self.node_blocks)
+    }
+}
+
+/// Which node block a node ID falls in, from the first node ID of
+/// `AUTO_SAMPLE_NODE_BLOCKS` evenly spaced node blocks: between two sampled
+/// blocks IDs are taken to be evenly spread over the blocks.
+struct NodeBlockMap {
+    /// (first node ID, block index), ascending in both.
+    points: Vec<(u64, usize)>,
+}
+
+impl NodeBlockMap {
+    /// `None` when the first IDs cannot be read cheaply or are not in
+    /// ascending order.
+    fn sample(index: &SectionIndex) -> Result<Option<Self>> {
+        let nodes = index.nodes();
+        let sampled = AUTO_SAMPLE_NODE_BLOCKS.min(nodes.len());
+        let points = (0..sampled)
+            .into_par_iter()
+            .map(|i| -> Result<Option<(u64, usize)>> {
+                let block = nodes.start + i * nodes.len() / sampled;
+                let blob = NodeBlobs::from_section(index, block..block + 1)?
+                    .next()
+                    .ok_or_else(|| {
+                        anyhow!("Needed-nodes strategy: node block {block} is missing")
+                    })??;
+                Ok(match blob {
+                    NodeBlob::Raw(raw) => raw.first_node_id().map(|id| (id as u64, block)),
+                    NodeBlob::Osmpbf(_) => None,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let Some(points) = points.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        let ascending = points.windows(2).all(|pair| pair[0].0 < pair[1].0);
+        Ok((points.len() >= 2 && ascending).then_some(Self { points }))
+    }
+
+    fn block_of(&self, id: u64) -> usize {
+        let after = self.points.partition_point(|point| point.0 <= id);
+        let Some(&(first, block)) = self.points.get(after.saturating_sub(1)) else {
+            return 0;
+        };
+        match self.points.get(after) {
+            Some(&(next_first, next_block)) if after > 0 => {
+                let blocks = (next_block - block) as u128;
+                block + (u128::from(id - first) * blocks / u128::from(next_first - first)) as usize
+            }
+            // Before the first sampled block, or after the last one.
+            _ => block,
+        }
+    }
+
+    /// The distinct blocks holding one of `ids`, which are ascending.
+    fn blocks_touched(&self, ids: &[u64]) -> Vec<usize> {
+        let mut touched = Vec::new();
+        for &id in ids {
+            let block = self.block_of(id);
+            if touched.last() != Some(&block) {
+                touched.push(block);
+            }
+        }
+        touched
+    }
+}
+
+/// Estimate how many node blocks all `way_blocks` way blocks need, from the
+/// node blocks each of `sampled` evenly spaced way blocks needs.
 ///
-/// The strategy reads the way section twice (scan, then extraction of the
-/// blocks holding selected ways), where the normal path reads it once. That
-/// second read is cheap when the string-table prefilter rules most way
-/// blocks out, and only then are the needed nodes likely to sit in few node
-/// blocks, which is what lets the node read skip the rest. A broad filter
-/// (most way blocks hold a selected way) gains nothing and pays for the
-/// second read, so it is left to the normal path.
+/// Way blocks share node blocks (the ways of a motorway were split long
+/// after its nodes were made), so the count is not proportional to the
+/// number of way blocks. How fast it grows is read off the sample itself:
+/// if every second sampled block needs `half` node blocks between them and
+/// all of them need `all`, doubling the sample multiplied the count by
+/// `all / half`, and each further doubling is taken to do the same. Such
+/// counts level off, so this errs towards more blocks.
+fn extrapolate_touched(per_way_block: &[Vec<usize>], way_blocks: usize) -> u64 {
+    let distinct = |step: usize| -> usize {
+        let mut blocks: Vec<usize> = per_way_block
+            .iter()
+            .step_by(step)
+            .flatten()
+            .copied()
+            .collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        blocks.len()
+    };
+    let sampled = per_way_block.len();
+    let all = distinct(1);
+    if all == 0 || sampled == 0 || way_blocks <= sampled {
+        return all as u64;
+    }
+    // One sampled block shows nothing of how blocks overlap.
+    let growth = if sampled < 2 {
+        1.0
+    } else {
+        let half = distinct(2).max(1);
+        (all as f64 / half as f64).log2().clamp(0.0, 1.0)
+    };
+    let estimate = all as f64 * (way_blocks as f64 / sampled as f64).powf(growth);
+    estimate.ceil() as u64
+}
+
+/// The way block the automatic rule samples as number `i` of `sampled`.
+fn sampled_way_block(index: &SectionIndex, i: usize, sampled: usize) -> Result<NodeBlob> {
+    let ways = index.ways();
+    let block = ways.start + i * ways.len() / sampled;
+    Ok(NodeBlobs::from_section(index, block..block + 1)?
+        .next()
+        .ok_or_else(|| anyhow!("Needed-nodes strategy: way block {block} is missing"))??)
+}
+
+/// Walk the sampled way blocks as the scan would and estimate from them
+/// what the whole scan would find. `None` when a sampled block cannot be
+/// walked (see [`WayWalk`]).
+fn estimate_skipping(
+    input: Input<'_>,
+    config: &CompiledConfig,
+    metadata_availability: Option<&MetadataAvailability>,
+    budget_bytes: u64,
+) -> Result<Option<SkipEstimate>> {
+    let index = input.index;
+    let ways = index.ways();
+    let sampled = AUTO_SAMPLE_WAY_BLOCKS.min(ways.len());
+    let no_member_ways = HashSet::new();
+    let member_ways = input.member_ways.unwrap_or(&no_member_ways);
+    let walk = WayWalk::new(config, member_ways, metadata_availability);
+    // In sample order, so that the estimate does not depend on scheduling.
+    let scans = (0..sampled)
+        .into_par_iter()
+        .map(|i| -> Result<Option<WayScan>> {
+            let blob = sampled_way_block(index, i, sampled)?;
+            Ok(walk.scan(&blob, true).map(|mut scan| {
+                scan.node_ids.sort_unstable();
+                scan.node_ids.dedup();
+                scan
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let Some(scans) = scans.into_iter().collect::<Option<Vec<WayScan>>>() else {
+        return Ok(None);
+    };
+
+    // Needed nodes are scaled up as if no two way blocks shared a node,
+    // which errs towards more.
+    let scale = |count: u64| -> u64 {
+        u64::try_from(u128::from(count) * ways.len() as u128 / sampled as u128).unwrap_or(u64::MAX)
+    };
+    let sum = |of: &dyn Fn(&WayScan) -> u64| scans.iter().map(of).sum::<u64>();
+    let needed_nodes = scale(sum(&|scan| scan.node_ids.len() as u64));
+    let member_refs = sum(&|scan| scan.members.iter().map(|(_, refs)| refs.len() as u64).sum());
+    let needed_bytes = needed_nodes
+        .saturating_mul(BYTES_PER_NEEDED_NODE)
+        .saturating_add(scale(member_refs).saturating_mul(BYTES_PER_WAY_REF))
+        .saturating_add(
+            scale(sum(&|scan| scan.members.len() as u64)).saturating_mul(BYTES_PER_WAY),
+        );
+    let node_blocks = index.nodes().len() as u64;
+    // The node section is only looked at when the budget does not already
+    // decide.
+    let touched_node_blocks = if needed_bytes > budget_bytes {
+        None
+    } else {
+        NodeBlockMap::sample(index)?.map(|map| {
+            let per_way_block: Vec<Vec<usize>> = scans
+                .iter()
+                .map(|scan| map.blocks_touched(&scan.node_ids))
+                .collect();
+            extrapolate_touched(&per_way_block, ways.len()).min(node_blocks)
+        })
+    };
+    Ok(Some(SkipEstimate {
+        candidate_ways: sum(&|scan| scan.candidates),
+        ways: sum(&|scan| scan.ways),
+        needed_nodes,
+        needed_bytes,
+        touched_node_blocks,
+        node_blocks,
+    }))
+}
+
+/// Whether `auto` attempts the strategy: only where it is expected to be
+/// faster than building a node cache.
 ///
-/// Decided from the input and the filters alone: the string tables of
-/// `AUTO_SAMPLE_WAY_BLOCKS` evenly spaced way blocks, and the sizes of the
-/// way and node sections. Nothing is scanned before the decision.
-fn auto_rule_attempts(index: &SectionIndex, config: &CompiledConfig) -> Result<bool> {
+/// The strategy reads the way section twice: a scan that walks every way
+/// block for the nodes of the ways the filters can select, then extraction
+/// of the blocks holding such ways, where the normal path reads it once. It
+/// gains what it does not read of the node section. Two rules, either of
+/// which attempts it:
+///
+/// - Few way blocks can hold a selected way ([`few_way_blocks`]): judged
+///   from the string tables of the sampled blocks alone.
+/// - The node blocks it would skip outweigh the scan
+///   ([`SkipEstimate::pays`]), looked into only when the first rule
+///   declines and no table emits node features: the sampled blocks are
+///   walked like the scan walks them, and their candidate ways' node IDs are
+///   placed in the node section by the first node IDs of sampled node
+///   blocks. That covers filters that select few ways from most way blocks.
+///
+/// Decided from the input, the filters and the budget alone:
+/// `AUTO_SAMPLE_WAY_BLOCKS` evenly spaced way blocks, the first node ID of
+/// `AUTO_SAMPLE_NODE_BLOCKS` evenly spaced node blocks, and the sizes of the
+/// two sections. Nothing is scanned before the decision.
+fn auto_rule_attempts(
+    input: Input<'_>,
+    config: &CompiledConfig,
+    metadata_availability: Option<&MetadataAvailability>,
+    budget_bytes: u64,
+) -> Result<bool> {
+    let index = input.index;
     let emits_nodes = config.tables.values().any(|table| table.geometry.node);
     let any_way_table = config
         .tables
@@ -226,10 +466,7 @@ fn auto_rule_attempts(index: &SectionIndex, config: &CompiledConfig) -> Result<b
     let selected = (0..sampled)
         .into_par_iter()
         .map(|i| -> Result<usize> {
-            let block = ways.start + i * ways.len() / sampled;
-            let blob = NodeBlobs::from_section(index, block..block + 1)?
-                .next()
-                .ok_or_else(|| anyhow!("Needed-nodes strategy: way block {block} is missing"))??;
+            let blob = sampled_way_block(index, i, sampled)?;
             // A block whose string table cannot be judged counts as selected.
             Ok(usize::from(
                 blob.string_table_decision(&rules_out) != Some(true),
@@ -239,10 +476,19 @@ fn auto_rule_attempts(index: &SectionIndex, config: &CompiledConfig) -> Result<b
     let (max_selected, of) = AUTO_MAX_SELECTED_WAY_BLOCKS;
     let way_bytes = section_bytes(index, &ways)?;
     let node_bytes = section_bytes(index, &index.nodes())?;
-    let attempt = auto_decision(selected, sampled, way_bytes, node_bytes, emits_nodes);
+    let few_blocks = few_way_blocks(selected, sampled, way_bytes, node_bytes, emits_nodes);
+    // Node blocks can only be skipped when no table emits node features.
+    let estimate = if few_blocks || emits_nodes {
+        None
+    } else {
+        estimate_skipping(input, config, metadata_availability, budget_bytes)?
+    };
+    let attempt = few_blocks
+        || estimate.is_some_and(|estimate| estimate.pays(way_bytes, node_bytes, budget_bytes));
     const MIB: u64 = 1024 * 1024;
+    let (times, per) = AUTO_SKIPPED_NODE_BYTES_PER_WAY_BYTE;
     tracing::info!(
-        "Needed-nodes strategy: {} ({} of {} sampled way blocks can hold a selected way; way section {} MiB, node section {} MiB; attempted at up to {} in {} blocks{}).",
+        "Needed-nodes strategy: {} ({} of {} sampled way blocks can hold a selected way; way section {} MiB, node section {} MiB; attempted at up to {} in {} blocks{}{}).",
         if attempt { "attempted" } else { "not attempted" },
         selected,
         sampled,
@@ -256,14 +502,34 @@ fn auto_rule_attempts(index: &SectionIndex, config: &CompiledConfig) -> Result<b
             format!(
                 ", or when that share of the way section is at most 1/{AUTO_NODE_BYTES_PER_PARSED_WAY_BYTE} of the node section"
             )
+        },
+        match estimate {
+            Some(estimate) => format!(
+                ", or when the needed nodes fit the {} MiB budget and the node blocks without one hold at least {times}/{per} of the way section's bytes: {} of {} sampled ways are candidates, for about {} needed nodes (~{} MiB){}",
+                budget_bytes / MIB,
+                estimate.candidate_ways,
+                estimate.ways,
+                estimate.needed_nodes,
+                estimate.needed_bytes / MIB,
+                match estimate.touched_node_blocks {
+                    Some(touched) => format!(
+                        " in about {touched} of {} node blocks",
+                        estimate.node_blocks
+                    ),
+                    None if estimate.needed_bytes > budget_bytes => String::new(),
+                    None => String::from(", in node blocks that could not be estimated"),
+                }
+            ),
+            None if few_blocks || emits_nodes => String::new(),
+            None => String::from("; the needed nodes could not be estimated from the sample"),
         }
     );
     Ok(attempt)
 }
 
-/// The automatic rule, given `selected` of `sampled` way blocks that can
-/// hold a selected way and the compressed sizes of the two sections.
-fn auto_decision(
+/// The first automatic rule, given `selected` of `sampled` way blocks that
+/// can hold a selected way and the compressed sizes of the two sections.
+fn few_way_blocks(
     selected: usize,
     sampled: usize,
     way_bytes: u64,
@@ -438,7 +704,8 @@ struct Needed {
     /// Refs of the member ways of selected relations, as pass 1 collects them.
     way_store: WayStore,
     way_store_refs: u64,
-    /// Blocks holding at least one way selected by a table.
+    /// Blocks holding at least one way selected by a table, or, where the
+    /// scan walked, one that can be.
     way_blocks: Vec<usize>,
     /// `node_ids[..distinct]` is sorted and distinct; the rest is new.
     distinct: usize,
@@ -487,6 +754,77 @@ impl Needed {
     }
 }
 
+/// When the scan (A) may take a way block through the minimal walk
+/// ([`RawBlob::scan_ways`]) instead of parsing it.
+///
+/// The walk picks the ways whose own strings satisfy what the way filters
+/// require ([`crate::pipeline::BlockStrings`]): every way a table selects,
+/// and possibly some it does not. Extraction (C) applies the filters
+/// themselves, so the features are the same; the extra ways cost the
+/// coordinates kept for their nodes (which the budget counts like any
+/// other) and, when a block holds no way a table selects after all, the
+/// extraction of a block that yields nothing.
+///
+/// It is not used where the parsed scan does something it cannot:
+/// - the way filters require no string (`meta:version>=2`, `!name`): every
+///   way would be a candidate, so the filters are evaluated instead;
+/// - a way filter tests metadata and the availability of metadata is still
+///   being established: the parsed scan observes every way for that.
+struct WayWalk<'a> {
+    request: Option<WayScanRequest<'a>>,
+    /// Set when the parsed scan would observe the metadata of ways.
+    observes: Option<&'a MetadataAvailability>,
+}
+
+impl<'a> WayWalk<'a> {
+    fn new(
+        config: &'a CompiledConfig,
+        member_ways: &'a HashSet<i64>,
+        metadata_availability: Option<&'a MetadataAvailability>,
+    ) -> Self {
+        let mut way_tables = config
+            .tables
+            .values()
+            .filter(|table| table.geometry.processes_ways())
+            .peekable();
+        let any_way_table = way_tables.peek().is_some();
+        let user_names = way_tables.any(|table| table.filter_uses_metadata);
+        let decidable = config.block_prefilter.can_rule_out(PrefilterScope::WayScan);
+        Self {
+            request: (!any_way_table || decidable).then_some(WayScanRequest {
+                tags: any_way_table.then_some(&config.block_prefilter),
+                user_names,
+                members: member_ways,
+                count_ways: false,
+            }),
+            observes: metadata_availability.filter(|_| user_names),
+        }
+    }
+
+    /// The walk's result for `blob`, or `None` when the block has to be
+    /// parsed: not a case for the walk (see the type), or a block the walk
+    /// declines.
+    ///
+    /// With `count_ways` every block is walked, so that the result counts
+    /// its ways also when none of them can be wanted.
+    fn scan(&self, blob: &NodeBlob, count_ways: bool) -> Option<WayScan> {
+        let request = WayScanRequest {
+            count_ways,
+            ..self.request?
+        };
+        if self
+            .observes
+            .is_some_and(|availability| !availability.is_saturated())
+        {
+            return None;
+        }
+        match blob {
+            NodeBlob::Raw(raw) if raw.is_data() => raw.scan_ways(request),
+            _ => None,
+        }
+    }
+}
+
 /// A: find the nodes that extraction will look up. `None` when they do not
 /// fit the budget.
 ///
@@ -520,6 +858,37 @@ fn scan_ways(
     let unparsed_skips = (any_way_table && member_ways.is_empty())
         .then(|| BlockSkipper::new(config, metadata_availability, PrefilterScope::WayScan));
 
+    // What one block adds to the result. `ids` is sorted and distinct.
+    let merge = |block_index: usize,
+                 mut ids: Vec<u64>,
+                 members: Vec<(i64, Vec<i64>)>,
+                 selected: bool|
+     -> Result<()> {
+        let mut state = state
+            .lock()
+            .map_err(|e| anyhow!("Needed-nodes scan: state lock poisoned: {e}"))?;
+        let _held = HoldsScanState::new();
+        state.reserve_ids(ids.len());
+        state.node_ids.append(&mut ids);
+        for (id, refs) in members {
+            state.way_store_refs += refs.len() as u64;
+            state.way_store.insert(id, refs);
+        }
+        if selected {
+            state.way_blocks.push(block_index);
+        }
+        let growth = state.node_ids.len() - state.distinct;
+        if growth >= state.distinct.max(MIN_DEDUP_GROWTH) {
+            state.dedup(false);
+        }
+        if state.budgeted_bytes() > budget_bytes {
+            exceeded.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    };
+
+    let walk = WayWalk::new(config, member_ways, metadata_availability);
+
     if any_way_table || !member_ways.is_empty() {
         par_node_blobs(index, std::slice::from_ref(&index.ways())).try_for_each(
             |entry| -> Result<()> {
@@ -527,6 +896,20 @@ fn scan_ways(
                 not_holding_scan_state("scanning another block");
                 if exceeded.load(Ordering::Relaxed) {
                     return Ok(());
+                }
+                if let Some(scan) = walk.scan(&blob, false) {
+                    let WayScan {
+                        candidates,
+                        node_ids: mut ids,
+                        members,
+                        ..
+                    } = scan;
+                    if ids.is_empty() && members.is_empty() && candidates == 0 {
+                        return Ok(());
+                    }
+                    ids.sort_unstable();
+                    ids.dedup();
+                    return merge(block_index, ids, members, candidates > 0);
                 }
                 let decoded = match &unparsed_skips {
                     Some(skipper) => skipper.decode(blob)?,
@@ -592,28 +975,7 @@ fn scan_ways(
                 }
                 ids.sort_unstable();
                 ids.dedup();
-
-                let mut state = state
-                    .lock()
-                    .map_err(|e| anyhow!("Needed-nodes scan: state lock poisoned: {e}"))?;
-                let _held = HoldsScanState::new();
-                state.reserve_ids(ids.len());
-                state.node_ids.append(&mut ids);
-                for (id, refs) in members {
-                    state.way_store_refs += refs.len() as u64;
-                    state.way_store.insert(id, refs);
-                }
-                if selected {
-                    state.way_blocks.push(block_index);
-                }
-                let growth = state.node_ids.len() - state.distinct;
-                if growth >= state.distinct.max(MIN_DEDUP_GROWTH) {
-                    state.dedup(false);
-                }
-                if state.budgeted_bytes() > budget_bytes {
-                    exceeded.store(true, Ordering::Relaxed);
-                }
-                Ok(())
+                merge(block_index, ids, members, selected)
             },
         )?;
     }
@@ -1295,6 +1657,94 @@ tables:
         }
     }
 
+    /// A filter on tags: the scan walks the way blocks instead of parsing
+    /// them, and extraction parses them without the ways the tags rule out.
+    /// The features must be those of a run that does neither (no block
+    /// prefilter: every block is parsed whole and every filter evaluated).
+    #[test]
+    fn a_tag_filter_takes_the_walk_and_matches_the_parsed_path() {
+        let runtime = Arc::new(RuntimeConfig {
+            node_cache_mode: NodeCacheMode::Memory,
+            ..RuntimeConfig::default()
+        });
+        for node_features in [false, true] {
+            let config = config_with("type=multipolygon", node_features);
+            let mut parsed = config_with("type=multipolygon", node_features);
+            Arc::get_mut(&mut parsed).unwrap().block_prefilter =
+                crate::pipeline::BlockPrefilter::default();
+            for (per_block, mixed) in [(16, false), (16, true), (7, true), (1000, true)] {
+                let label = format!("nodes={node_features} {per_block} mixed={mixed}");
+                // Every third way is tagged; the others are selected by no
+                // table, though some are member ways.
+                let blocks: Vec<Vec<Elem>> = blocks(per_block, mixed)
+                    .into_iter()
+                    .map(|block| {
+                        block
+                            .into_iter()
+                            .map(|elem| match elem {
+                                Elem::Way(id, refs) if id % 3 == 1 => Elem::TaggedWay(id, refs),
+                                other => other,
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let file = testpbf::file(true, &blocks);
+                let index = SectionIndex::build(file.path()).unwrap().unwrap();
+                let (expected_counts, expected) = normal(
+                    file.path(),
+                    &index,
+                    &parsed,
+                    &runtime,
+                    NodeCacheMode::Memory,
+                );
+                assert_eq!(expected_counts["lines"], 30, "{label}");
+                assert!(expected_counts["areas"] > 0, "{label}");
+
+                // The reduced extraction of the normal path.
+                let (counts, rows) = normal(
+                    file.path(),
+                    &index,
+                    &config,
+                    &runtime,
+                    NodeCacheMode::Memory,
+                );
+                assert_eq!(counts, expected_counts, "{label}: normal path");
+                assert_eq!(rows, expected, "{label}: normal path");
+
+                let (sinks, rows) = sinks(&config);
+                let Attempt::Completed(counts) =
+                    try_run(file.path(), &index, &config, &runtime, &sinks, u64::MAX)
+                else {
+                    panic!("{label}: not completed");
+                };
+                assert_eq!(counts, expected_counts, "{label}");
+                assert_eq!(sorted(&rows), expected, "{label}");
+
+                // The walk and the parsed scan need the same nodes here:
+                // key and value occur on no other tag.
+                let member_ways =
+                    pass0_scan_relations(file.path(), Some(&index), &config, None).unwrap();
+                let walked = scan_ways(&index, &config, &member_ways, None, u64::MAX)
+                    .unwrap()
+                    .unwrap();
+                let scanned = scan_ways(&index, &parsed, &member_ways, None, u64::MAX)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(walked.node_ids, scanned.node_ids, "{label}");
+                assert_eq!(walked.way_store, scanned.way_store, "{label}");
+                let in_order = |mut blocks: Vec<usize>| {
+                    blocks.sort_unstable();
+                    blocks
+                };
+                assert_eq!(
+                    in_order(walked.way_blocks),
+                    in_order(scanned.way_blocks),
+                    "{label}"
+                );
+            }
+        }
+    }
+
     /// With no table emitting node features, the node read uses the raw node
     /// decoder; the features must not change.
     #[test]
@@ -1655,19 +2105,19 @@ tables:
             (32, false, false),
         ] {
             assert_eq!(
-                auto_decision(selected, 32, 45 * MB, 103 * MB, emits_nodes),
+                few_way_blocks(selected, 32, 45 * MB, 103 * MB, emits_nodes),
                 attempted,
                 "{selected} of 32, node features: {emits_nodes}"
             );
         }
         // A way section that is small next to the nodes may be parsed whole.
-        assert!(auto_decision(32, 32, MB, 8 * MB, false));
-        assert!(!auto_decision(32, 32, MB, 8 * MB - 1, false));
-        assert!(!auto_decision(32, 32, MB, 800 * MB, true));
+        assert!(few_way_blocks(32, 32, MB, 8 * MB, false));
+        assert!(!few_way_blocks(32, 32, MB, 8 * MB - 1, false));
+        assert!(!few_way_blocks(32, 32, MB, 800 * MB, true));
         // A planet-sized input, every way block holding a selected way.
-        assert!(!auto_decision(32, 32, 23_000 * MB, 61_500 * MB, false));
-        assert!(auto_decision(10, 32, 23_000 * MB, 61_500 * MB, false));
-        assert!(!auto_decision(11, 32, 23_000 * MB, 61_500 * MB, false));
+        assert!(!few_way_blocks(32, 32, 23_000 * MB, 61_500 * MB, false));
+        assert!(few_way_blocks(10, 32, 23_000 * MB, 61_500 * MB, false));
+        assert!(!few_way_blocks(11, 32, 23_000 * MB, 61_500 * MB, false));
     }
 
     #[test]
@@ -1690,9 +2140,160 @@ tables:
         // No test way carries a tag: a filter on a tag rules every way block
         // out, a filter on metadata rules none out. A table that takes no
         // ways from their tags leaves only relation member ways.
-        assert!(auto_rule_attempts(&index, &config("highway=primary", "linestring")).unwrap());
-        assert!(!auto_rule_attempts(&index, &config("meta:id<40", "linestring")).unwrap());
-        assert!(auto_rule_attempts(&index, &config("meta:id<40", "false")).unwrap());
+        let cache = resolve_node_cache_mode(NodeCacheMode::Memory, None, 1000).unwrap();
+        let input = Input {
+            index: &index,
+            member_ways: None,
+            cache: &cache,
+            cache_from_sample: false,
+        };
+        let attempts = |filter: &str, way: &str| {
+            auto_rule_attempts(input, &config(filter, way), None, u64::MAX).unwrap()
+        };
+        assert!(attempts("highway=primary", "linestring"));
+        assert!(!attempts("meta:id<40", "linestring"));
+        assert!(attempts("meta:id<40", "false"));
+    }
+
+    #[test]
+    fn skipping_pays_when_the_unread_node_blocks_outweigh_the_way_section() {
+        const MB: u64 = 1 << 20;
+        // Utah: 45 MiB of ways, 103 MiB of nodes in 3071 blocks. The node
+        // blocks left unread must hold 5/4 of 45 MiB: 1678 of them.
+        let estimate = |touched: u64, needed_bytes: u64| SkipEstimate {
+            touched_node_blocks: Some(touched),
+            node_blocks: 3071,
+            needed_bytes,
+            ..SkipEstimate::default()
+        };
+        for (touched, pays) in [(0, true), (598, true), (1393, true), (1394, false)] {
+            assert_eq!(
+                estimate(touched, MB).pays(45 * MB, 103 * MB, 256 * MB),
+                pays,
+                "{touched} node blocks"
+            );
+        }
+        assert!(!estimate(3071, MB).pays(45 * MB, 103 * MB, 256 * MB));
+        // The needed nodes have to fit the budget.
+        assert!(estimate(598, 256 * MB).pays(45 * MB, 103 * MB, 256 * MB));
+        assert!(!estimate(598, 256 * MB + 1).pays(45 * MB, 103 * MB, 256 * MB));
+        // A way section larger than the node section can never pay.
+        assert!(!estimate(0, MB).pays(100 * MB, 103 * MB, 256 * MB));
+        assert!(!SkipEstimate::default().pays(0, 0, u64::MAX));
+        // No estimate of the node blocks: no attempt on its account.
+        let unknown = SkipEstimate {
+            touched_node_blocks: None,
+            ..estimate(0, MB)
+        };
+        assert!(!unknown.pays(45 * MB, 103 * MB, 256 * MB));
+    }
+
+    #[test]
+    fn node_ids_are_placed_between_the_sampled_node_blocks() {
+        let map = NodeBlockMap {
+            points: vec![(100, 10), (200, 20), (1000, 30)],
+        };
+        for (id, block) in [
+            (5, 10),
+            (100, 10),
+            (109, 10),
+            (110, 11),
+            (150, 15),
+            (199, 19),
+            (200, 20),
+            (600, 25),
+            (999, 29),
+            (1000, 30),
+            (50_000, 30),
+        ] {
+            assert_eq!(map.block_of(id), block, "node {id}");
+        }
+        assert_eq!(
+            map.blocks_touched(&[5, 100, 150, 151, 159, 600, 601, 9000]),
+            vec![10, 15, 25, 30]
+        );
+        assert!(map.blocks_touched(&[]).is_empty());
+    }
+
+    #[test]
+    fn touched_node_blocks_grow_as_the_sample_shows() {
+        // Every way block needs the same node blocks: more way blocks need
+        // no more of them.
+        let same: Vec<Vec<usize>> = (0..32).map(|_| vec![1, 2, 3]).collect();
+        assert_eq!(extrapolate_touched(&same, 3200), 3);
+        // No two way blocks share a node block: proportional.
+        let disjoint: Vec<Vec<usize>> = (0..32).map(|i| vec![2 * i, 2 * i + 1]).collect();
+        assert_eq!(extrapolate_touched(&disjoint, 3200), 6400);
+        // In between: doubling the sample adds half as many again.
+        let shared: Vec<Vec<usize>> = (0..32)
+            .map(|i| {
+                if i % 2 == 0 {
+                    vec![i, 1000 + i]
+                } else {
+                    vec![i - 1, 2000 + i]
+                }
+            })
+            .collect();
+        let estimate = extrapolate_touched(&shared, 32 * 4);
+        assert_eq!(estimate, 108, "48 blocks times 1.5 twice");
+        // Nothing to extrapolate.
+        assert_eq!(extrapolate_touched(&disjoint, 32), 64);
+        assert_eq!(extrapolate_touched(&disjoint, 8), 64);
+        assert_eq!(extrapolate_touched(&[], 100), 0);
+        assert_eq!(extrapolate_touched(&[Vec::new(), Vec::new()], 100), 0);
+        assert_eq!(extrapolate_touched(&[vec![7]], 100), 100);
+    }
+
+    /// Most way blocks hold a selected way, so the first rule declines. The
+    /// second attempts where those ways use nodes of few node blocks.
+    #[test]
+    fn auto_rule_attempts_when_few_node_blocks_are_needed() {
+        let nodes: Vec<Elem> = (1..=4000).map(Elem::Node).collect();
+        let file_with = |refs: &dyn Fn(i64) -> Vec<i64>| {
+            let mut blocks: Vec<Vec<Elem>> = nodes.chunks(16).map(<[Elem]>::to_vec).collect();
+            for block in 0..64 {
+                let first = block * 4 + 1;
+                blocks.push(vec![
+                    Elem::TaggedWay(first, refs(block)),
+                    // Not selected, whatever nodes they use.
+                    Elem::Way(first + 1, (1..=30).map(|k| k * 131 % 4000 + 1).collect()),
+                    Elem::Way(first + 2, (1..=30).map(|k| k * 137 % 4000 + 1).collect()),
+                    Elem::Way(first + 3, (1..=30).map(|k| k * 139 % 4000 + 1).collect()),
+                ]);
+            }
+            let file = testpbf::file(true, &blocks);
+            let index = SectionIndex::build(file.path()).unwrap().unwrap();
+            (file, index)
+        };
+        let yaml = "tables:\n  t:\n    filter: 'type=multipolygon'\n    geometry:\n      \
+                    node: false\n      way: linestring\n      closed_way: linestring\n    \
+                    columns:\n      - name: id\n        source: meta:id\n";
+        let config: FiltersConfig = serde_yaml::from_str(yaml).unwrap();
+        let config = config.compile().unwrap();
+        let cache = resolve_node_cache_mode(NodeCacheMode::Memory, None, 10_000).unwrap();
+        let attempts = |index: &SectionIndex, budget_bytes: u64| {
+            let input = Input {
+                index,
+                member_ways: None,
+                cache: &cache,
+                cache_from_sample: false,
+            };
+            auto_rule_attempts(input, &config, None, budget_bytes).unwrap()
+        };
+
+        // The selected ways keep to the nodes of three node blocks.
+        let (_clustered_file, clustered) = file_with(&|block| vec![1 + block % 40, 41, 42]);
+        let ways = section_bytes(&clustered, &clustered.ways()).unwrap();
+        let node_bytes = section_bytes(&clustered, &clustered.nodes()).unwrap();
+        assert!(!few_way_blocks(32, 32, ways, node_bytes, false));
+        assert!(attempts(&clustered, u64::MAX));
+        // Not when their nodes do not fit the budget.
+        assert!(!attempts(&clustered, 16));
+
+        // The selected ways use nodes from all over the node section.
+        let (_spread_file, spread) =
+            file_with(&|block| (0..20).map(|k| (block * 7 + k * 200) % 4000 + 1).collect());
+        assert!(!attempts(&spread, u64::MAX));
     }
 
     /// The scan deduplicates its ID list under a lock while other workers

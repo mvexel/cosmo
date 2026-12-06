@@ -55,7 +55,7 @@ Under the needed-nodes strategy (see below) the phases and their order are
 unchanged. `indexing_nodes` then covers the scan of the way section that finds
 the needed nodes, followed by one read of the node section that keeps their
 coordinates in memory and already writes node features; `extracting_features`
-processes only the blocks holding a selected way or relation. If the scan
+processes only the blocks that can hold a selected way or relation. If the scan
 exceeds the memory budget, `indexing_nodes` simply continues with the ordinary
 node indexing: the phase is not emitted a second time.
 
@@ -81,12 +81,17 @@ node indexing: the phase is not emitted a second time.
 | `selected_relations` | `relations` | `scanning_relations` | relations matched by a relation-enabled table (not all relations read) | always `null` |
 | `indexed_nodes` | `nodes` | `indexing_nodes` | node coordinates written to the node cache | node count from the pre-scan when it read every node, else `null` (explicit cache mode, a sampled input, or `index-nodes`). Under the needed-nodes strategy the store is in memory, only needed coordinates are written, and `total` is `null` |
 | `scanned_way_blocks` | `blocks` | `scanning_relations` | only with `--node-cache-file`, and only when a relation was selected: data blocks read to collect the member ways of selected relations | number of blocks in the way section when the input is sorted by type (`Sort.Type_then_ID`), else `null` |
-| `processed_blocks` | `blocks` | `extracting_features` | decoded PBF data blocks handed to extraction | data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; under the needed-nodes strategy, the number of blocks holding a selected way or relation (established by its scan), which is all it hands to extraction; else `null` |
+| `processed_blocks` | `blocks` | `extracting_features` | decoded PBF data blocks handed to extraction | data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; under the needed-nodes strategy, the number of blocks that hold a way its scan took or a relation (established by that scan), which is all it hands to extraction; else `null` |
 
 On a type-sorted input, extraction reads only the sections its tables can emit
 features from, so damage in a section a job skips is not detected by that job.
+The same holds inside a block: extraction does not parse a way whose own
+strings (tag keys, tag values, user name) cannot satisfy any way-taking
+table's filter, so damage confined to such a way is not detected either. A
+block counts in `processed_blocks` whether or not ways were left out of it.
 Validate a snapshot once at ingest (an `index-nodes` build plus one conversion
-that reads every element type) rather than relying on each job to notice.
+that reads every element type with a filter that requires no tag, such as
+`meta:version>=1`) rather than relying on each job to notice.
 
 Each counter emits a record at `count: 0`, at counter-specific intervals, and a
 final record when its phase ends. Parallel updates may arrive out of count
@@ -107,19 +112,44 @@ and whose layout Cosmo verified, when a table extracts ways or relations, and
 not when `--node-cache <PATH>` or `--node-cache-file` is given. Output is the
 same set of features as with a node cache. It writes no scratch file.
 
-By default it is attempted only for selective way filters, because it reads
-the way section twice and pays off when little of that section is wanted.
-Before the scan Cosmo reads the string tables of up to 32 evenly spaced way
-blocks and attempts the strategy when at most a quarter of them can hold a way
-that some table's filter selects, or, when no table emits node features, when
-that share of the way section's bytes is at most one eighth of the node
-section's bytes (always, when no table takes ways by their own tags and only
-relation member ways need nodes; never, when a way filter names no tag key or
-value a block could lack). Nothing else is read before the decision: a filter
-that is not attempted costs those 32 string tables, not a way scan. The
-decision depends on the input and the filters only, not on the host or on
-timing, and one `INFO` diagnostic states it with the two counts and the two
-section sizes.
+The scan does not parse the way blocks. It walks them and takes the node
+references of every way whose own strings (tag keys, tag values, user name)
+satisfy what the filters of the way-taking tables require of a block's string
+table: every way a table selects, and possibly a few it does not (for
+`highway=motorway`, a way that has a `highway` key and the value `motorway` on
+some other tag). Extraction evaluates the filters themselves, so such a way
+costs the coordinates kept for its nodes and nothing else. A way filter that
+requires no string (`meta:version>=2`, `!name`), a way filter that tests
+metadata while Cosmo is still establishing which metadata the input carries,
+and a block that is not plainly encoded are scanned by parsing, as before.
+
+By default it is attempted only where it is expected to be faster than
+building a node cache: it reads the way section twice and gains what it does
+not read of the node section. Before the scan Cosmo reads up to 32 evenly
+spaced way blocks and, when no table emits node features and the first rule
+below does not already decide, the first node ID of up to 256 evenly spaced
+node blocks. It attempts the strategy when
+
+- at most a quarter of the sampled way blocks can hold a way that some table's
+  filter selects, judged by their string tables, or, when no table emits node
+  features, that share of the way section's bytes is at most one eighth of the
+  node section's bytes; or
+- no table emits node features, the nodes of the candidate ways in the sampled
+  blocks, scaled to the whole way section, fit the memory budget, and the node
+  blocks estimated to hold none of them have at least 5/4 of the way section's
+  bytes. The node blocks are estimated by placing the sampled ways' node IDs
+  between the sampled first node IDs, and by assuming that each doubling of
+  the number of way blocks adds node blocks at the rate seen between half the
+  sample and all of it.
+
+It is always attempted when no table takes ways by their own tags and only
+relation member ways need nodes, and never when a way filter names no tag key
+or value a block could lack. Nothing else is read before the decision: a
+filter that is not attempted costs those samples, not a way scan. The decision
+depends on the input, the filters and the memory budget only, not on the host
+or on timing, and one `INFO` diagnostic states it with the counts, the section
+sizes and the estimates. The estimates decide whether to try, never whether
+the result is correct: the budget is enforced on what the scan measures.
 
 When no table emits node features, the read of the node section decodes only
 the node blocks that can hold a needed node: a block is left undecoded when no
@@ -151,14 +181,15 @@ budget for the memory the strategy itself holds. It is a fixed number, never
 derived from host RAM, and it is anonymous memory: it counts in full against a
 container memory limit. Counted against it:
 
-- 17 bytes per distinct node referenced by a selected way or by a member way of
-  a selected relation (ID, coordinates, presence bit), and
+- 17 bytes per distinct node referenced by a way the scan takes (a selected
+  way, or one that only carries the strings the filters require, see above) or
+  by a member way of a selected relation (ID, coordinates, presence bit), and
 - 8 bytes per node ref plus 64 bytes per member way of selected relations.
 
 Not counted: block decode buffers and feature batches in flight (as in every
 run, proportional to `--jobs`), and the set of member way IDs from the relation
 scan (the normal path holds the same set), and 8 bytes per way block holding a
-selected way.
+way the scan takes.
 
 The 17 bytes per node are what the strategy holds once the scan is over (the
 ID and the coordinate store that the node read fills), so the budget is

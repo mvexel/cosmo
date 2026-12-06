@@ -106,8 +106,21 @@ impl NodeBlob {
         self,
         skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
     ) -> osmpbf::Result<DecodedBlob> {
+        self.decode_reducing(skip, None)
+    }
+
+    /// [`NodeBlob::decode`] for extraction: with `reduce`, the ways of the
+    /// block that no way-processing table can select are left out of what
+    /// `osmpbf` parses (see [`WayReduction`]). The parsed block is otherwise
+    /// the same, element for element and in the same order. A block the
+    /// reduction declines is parsed whole.
+    pub(crate) fn decode_reducing(
+        self,
+        skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
+        reduce: Option<WayReduction<'_>>,
+    ) -> osmpbf::Result<DecodedBlob> {
         if let NodeBlob::Raw(raw) = &self {
-            match raw.decode_block(skip) {
+            match raw.decode_block(skip, reduce) {
                 BlockDecode::Block(block) => return Ok(DecodedBlob::Block(block)),
                 BlockDecode::Skipped => return Ok(DecodedBlob::Skipped),
                 BlockDecode::Declined => {}
@@ -120,6 +133,17 @@ impl NodeBlob {
             BlobDecode::Unknown(name) => DecodedBlob::Unknown(name.to_string()),
         };
         Ok(decoded)
+    }
+
+    /// Which element types this data block holds, as (nodes, ways,
+    /// relations), read from the field tags of its groups without building
+    /// the block. `None` when the block has to be decoded by `osmpbf` to
+    /// tell (see [`RawBlob::element_kinds`]).
+    pub(crate) fn element_kinds(&self) -> Option<(bool, bool, bool)> {
+        match self {
+            NodeBlob::Raw(raw) => raw.element_kinds(),
+            NodeBlob::Osmpbf(_) => None,
+        }
     }
 
     /// The blob as `osmpbf` would have read it.
@@ -178,6 +202,18 @@ impl RawBlob {
                 },
             )
         })
+    }
+
+    /// Whether the block holds nodes, ways and relations, as `osmpbf`'s
+    /// group iterators would report it (`next().is_some()`), from the
+    /// top-level fields of the block and of its groups only: elements are
+    /// not parsed, so damage inside one goes unnoticed here.
+    ///
+    /// `None` for anything but a plain block (not zlib or raw, no string
+    /// table, an unexpected wire type, a `DenseNodes` message whose arrays
+    /// disagree on being empty): the caller decodes it with `osmpbf`.
+    pub(crate) fn element_kinds(&self) -> Option<(bool, bool, bool)> {
+        self.with_block(block_element_kinds)
     }
 
     /// Like [`RawBlob::decode_nodes`] for callers that need only the IDs;
@@ -326,7 +362,11 @@ impl RawBlob {
     /// [`BlockDecode::Declined`] means the block has to be decoded by
     /// `osmpbf` itself: that covers blobs that are not zlib-compressed and
     /// every kind of failure.
-    fn decode_block(&self, skip: Option<&dyn Fn(StringTable<'_>) -> bool>) -> BlockDecode {
+    fn decode_block(
+        &self,
+        skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
+        reduce: Option<WayReduction<'_>>,
+    ) -> BlockDecode {
         if !self.is_data {
             return BlockDecode::Declined;
         }
@@ -337,6 +377,20 @@ impl RawBlob {
         match blob_payload(&self.frame[self.body_start..]) {
             // Stored uncompressed: `osmpbf` parses these bytes directly.
             Some(Payload::Raw(bytes)) if ruled_out(bytes) => BlockDecode::Skipped,
+            // Otherwise only a block that loses ways is parsed here.
+            Some(Payload::Raw(bytes)) => match reduce {
+                Some(reduce) if bytes.len() < MAX_BLOB_MESSAGE_SIZE => INFLATE.with(|cell| {
+                    let reduced = cell
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut scratch| scratch.parse_reduced(bytes, reduce));
+                    match reduced {
+                        Some(block) => BlockDecode::Block(block),
+                        None => BlockDecode::Declined,
+                    }
+                }),
+                _ => BlockDecode::Declined,
+            },
             Some(Payload::Zlib { data, raw_size }) => INFLATE.with(|cell| {
                 let Ok(mut scratch) = cell.try_borrow_mut() else {
                     return BlockDecode::Declined;
@@ -347,7 +401,11 @@ impl RawBlob {
                 if scratch.block(len).is_some_and(ruled_out) {
                     return BlockDecode::Skipped;
                 }
-                match scratch.parse_block(len) {
+                let parsed = match reduce {
+                    Some(reduce) => scratch.parse_reduced_block(len, reduce),
+                    None => scratch.parse_block(len),
+                };
+                match parsed {
                     Some(block) => BlockDecode::Block(block),
                     None => BlockDecode::Declined,
                 }
@@ -531,6 +589,10 @@ pub(crate) struct InflateScratch {
     buffer: Vec<u8>,
     /// The start of a block, for [`RawBlob::first_node_id`].
     prefix: Vec<u8>,
+    /// A block without some of its ways, laid out like `buffer`, and one
+    /// group of it ([`InflateScratch::parse_reduced_block`]).
+    reduced: Vec<u8>,
+    reduced_group: Vec<u8>,
 }
 
 impl InflateScratch {
@@ -540,6 +602,8 @@ impl InflateScratch {
             streaming: Decompress::new(true),
             buffer: Vec::new(),
             prefix: Vec::new(),
+            reduced: Vec::new(),
+            reduced_group: Vec::new(),
         }
     }
 
@@ -557,8 +621,57 @@ impl InflateScratch {
     /// written into the headroom in front of the block, and `osmpbf` reads
     /// and parses that. `None` on any error.
     pub(crate) fn parse_block(&mut self, len: usize) -> Option<PrimitiveBlock> {
+        parse_framed(&mut self.buffer, len)
+    }
+
+    /// [`Self::parse_block`] without the ways `reduce` rules out
+    /// ([`wayblock::reduce_block`]). A block the reduction declines or
+    /// leaves unchanged is parsed as it is.
+    fn parse_reduced_block(
+        &mut self,
+        len: usize,
+        reduce: WayReduction<'_>,
+    ) -> Option<PrimitiveBlock> {
+        let block = self
+            .buffer
+            .get(FRAME_HEADROOM..FRAME_HEADROOM.checked_add(len)?)?;
+        if let Some(block) =
+            parse_reduced_into(block, reduce, &mut self.reduced, &mut self.reduced_group)
+        {
+            return Some(block);
+        }
+        parse_framed(&mut self.buffer, len)
+    }
+
+    /// Parse `block` without the ways `reduce` rules out; `None` when the
+    /// reduction declines it or leaves it unchanged, and on any error.
+    fn parse_reduced(&mut self, block: &[u8], reduce: WayReduction<'_>) -> Option<PrimitiveBlock> {
+        parse_reduced_into(block, reduce, &mut self.reduced, &mut self.reduced_group)
+    }
+}
+
+fn parse_reduced_into(
+    block: &[u8],
+    reduce: WayReduction<'_>,
+    reduced: &mut Vec<u8>,
+    group: &mut Vec<u8>,
+) -> Option<PrimitiveBlock> {
+    reduced.clear();
+    reduced.resize(FRAME_HEADROOM, 0);
+    if wayblock::reduce_block(block, reduce, reduced, group)? != wayblock::Reduced::Rewritten {
+        return None;
+    }
+    // What the reduced block cannot be parsed from, the whole one decides.
+    let len = reduced.len() - FRAME_HEADROOM;
+    parse_framed(reduced, len)
+}
+
+/// Parse with `osmpbf` the serialized block of `len` bytes that starts
+/// `FRAME_HEADROOM` bytes into `buffer`; the headroom is overwritten.
+fn parse_framed(buffer: &mut [u8], len: usize) -> Option<PrimitiveBlock> {
+    {
         let end = FRAME_HEADROOM.checked_add(len)?;
-        if end > self.buffer.len() || len >= MAX_BLOB_MESSAGE_SIZE {
+        if end > buffer.len() || len >= MAX_BLOB_MESSAGE_SIZE {
             return None;
         }
         let mut prefix = [0u8; FRAME_HEADROOM];
@@ -580,8 +693,8 @@ impl InflateScratch {
         at += blob_framing_len;
 
         let start = FRAME_HEADROOM - at;
-        self.buffer[start..FRAME_HEADROOM].copy_from_slice(&prefix[..at]);
-        let frame = &self.buffer[start..end];
+        buffer[start..FRAME_HEADROOM].copy_from_slice(&prefix[..at]);
+        let frame = &buffer[start..end];
         let blob = BlobReader::new(Cursor::new(frame)).next()?.ok()?;
         blob.to_primitiveblock().ok()
     }
@@ -1058,6 +1171,73 @@ fn dense_nodes<V: NodeVisitor>(dense: &[u8], visitor: &mut V) -> Option<u64> {
     Some(count)
 }
 
+/// See [`RawBlob::element_kinds`].
+fn block_element_kinds(block: &[u8]) -> Option<(bool, bool, bool)> {
+    let (mut nodes, mut ways, mut relations) = (false, false, false);
+    let mut has_stringtable = false;
+    let mut cursor = Wire::new(block);
+    while !cursor.is_empty() {
+        match cursor.varint()? {
+            0x0A => {
+                cursor.bytes()?;
+                has_stringtable = true;
+            }
+            0x12 => {
+                let mut group = Wire::new(cursor.bytes()?);
+                while !group.is_empty() {
+                    match group.varint()? {
+                        0x0A => {
+                            group.bytes()?;
+                            nodes = true;
+                        }
+                        0x12 => nodes |= dense_has_nodes(group.bytes()?)?,
+                        0x1A => {
+                            group.bytes()?;
+                            ways = true;
+                        }
+                        0x22 => {
+                            group.bytes()?;
+                            relations = true;
+                        }
+                        0x2A => {
+                            group.bytes()?;
+                        }
+                        tag => group.skip(tag, &[1, 2, 3, 4, 5])?,
+                    }
+                }
+            }
+            // The scalar fields, with the wire type they must have.
+            0x88 | 0x90 | 0x98 | 0xA0 => {
+                cursor.varint()?;
+            }
+            tag => cursor.skip(tag, &[1, 2, 17, 18, 19, 20])?,
+        }
+    }
+    // A required field: osmpbf reports the block as invalid.
+    has_stringtable.then_some((nodes, ways, relations))
+}
+
+/// Whether a `DenseNodes` message holds a node. `None` when its three arrays
+/// are not plainly all empty or all non-empty.
+fn dense_has_nodes(dense: &[u8]) -> Option<bool> {
+    let (mut ids, mut lats, mut lons) = (false, false, false);
+    let mut cursor = Wire::new(dense);
+    while !cursor.is_empty() {
+        let tag = cursor.varint()?;
+        let slot = match tag {
+            0x0A => &mut ids,
+            0x42 => &mut lats,
+            0x4A => &mut lons,
+            _ => {
+                cursor.skip(tag, &[1, 8, 9])?;
+                continue;
+            }
+        };
+        *slot |= !cursor.bytes()?.is_empty();
+    }
+    (ids == lats && ids == lons).then_some(ids)
+}
+
 /// Number of varints in a packed field, without decoding them. `None` when
 /// the data ends inside a varint.
 fn varint_count(packed: &[u8]) -> Option<u64> {
@@ -1115,6 +1295,21 @@ impl NodeBlobs {
                 position: bytes.start,
             },
             remaining: Some(blocks.len()),
+        })
+    }
+
+    /// The one blob that starts at byte `offset` of the file.
+    pub(crate) fn at_offset(path: &Path, offset: u64) -> Result<Self> {
+        let mut file = File::open(path)
+            .with_context(|| format!("Section index: failed to open {}", path.display()))?;
+        file.seek(SeekFrom::Start(offset))
+            .context("Section index: failed to seek to a data block")?;
+        Ok(Self {
+            source: Source::Raw {
+                reader: BufReader::new(file),
+                position: offset,
+            },
+            remaining: Some(1),
         })
     }
 
@@ -1200,7 +1395,7 @@ fn read_frame(reader: &mut BufReader<File>) -> Frame {
 
 /// Parse a `BlobHeader`: whether it announces a data (not header) blob, and
 /// the size of the blob that follows.
-fn blob_header(header: &[u8]) -> Option<(bool, usize)> {
+pub(crate) fn blob_header(header: &[u8]) -> Option<(bool, usize)> {
     let mut cursor = Wire::new(header);
     let mut is_data = None;
     let mut data_size = None;
@@ -1278,7 +1473,7 @@ impl Iterator for NodeBlobs {
 #[path = "wayblock.rs"]
 mod wayblock;
 
-pub(crate) use wayblock::collect_member_ways;
+pub(crate) use wayblock::{collect_member_ways, WayReduction, WayScan, WayScanRequest};
 
 #[cfg(test)]
 #[path = "nodeblock_tests.rs"]

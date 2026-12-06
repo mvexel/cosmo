@@ -314,7 +314,7 @@ fn contains(outer: &Ring, outer_nodes: &HashSet<NodeId>, inner: &Ring) -> bool {
 /// computed in it). See the module docs for the rules.
 pub fn assemble(
     members: &[WayMember],
-    coord: &dyn Fn(NodeId) -> Option<(f64, f64)>,
+    coord: &mut dyn FnMut(NodeId) -> Option<(f64, f64)>,
 ) -> Result<Multipolygon, Problem> {
     let mut seen: HashSet<WayId> = HashSet::new();
     let mut non_inner: Vec<WayEntry> = Vec::new();
@@ -482,7 +482,7 @@ mod tests {
     }
 
     fn run(members: &[WayMember]) -> Result<Multipolygon, Problem> {
-        assemble(members, &grid)
+        assemble(members, &mut grid)
     }
 
     fn tags(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -848,7 +848,7 @@ mod tests {
     #[test]
     fn a_large_ring_split_into_many_ways_assembles() {
         // A 4000-vertex circle split into 40 ways, plus a 2000-vertex hole.
-        let coord = |id: NodeId| -> Option<(f64, f64)> {
+        let mut coord = |id: NodeId| -> Option<(f64, f64)> {
             let (r, k, total) = if id >= 100_000 {
                 (400.0, (id - 100_000) as f64, 2000.0)
             } else {
@@ -877,7 +877,7 @@ mod tests {
             .map(|(i, w)| member(i as i64 + 1, "outer", w))
             .collect();
         members.push(member(1000, "inner", &hole));
-        let mp = assemble(&members, &coord).unwrap();
+        let mp = assemble(&members, &mut coord).unwrap();
         assert_eq!(mp.polygons.len(), 1);
         assert_eq!(mp.polygons[0].outer.len(), 4001);
         assert_eq!(mp.polygons[0].inners.len(), 1);

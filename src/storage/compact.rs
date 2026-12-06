@@ -120,10 +120,23 @@ impl CompactNodeStoreWriter {
 }
 
 impl CompactNodeStoreReader {
-    #[inline]
+    /// The plain lookup: the reference that the hinted lookup must match.
+    #[cfg(test)]
     pub(super) fn get(&self, id: u64) -> Option<(f64, f64)> {
         self.reader
             .get(&self.mmap, id)
+            .map(|(lon, lat)| unpack_coords(pack_fixed(lon, lat)))
+    }
+
+    /// [`Self::get`], reusing the block of the caller's previous lookup.
+    #[inline]
+    pub(super) fn get_hinted(
+        &self,
+        id: u64,
+        hint: &mut Option<super::compressed::BlockHint>,
+    ) -> Option<(f64, f64)> {
+        self.reader
+            .get_hinted(&self.mmap, id, hint)
             .map(|(lon, lat)| unpack_coords(pack_fixed(lon, lat)))
     }
 

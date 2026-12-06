@@ -24,12 +24,12 @@ use crate::metadata::{
     MetadataObservations,
 };
 use crate::sinks::{ColumnType, ColumnValue, FeatureRow};
-use crate::storage::NodeStoreReader;
+use crate::storage::{NodeLookup, NodeStoreReader};
 use crate::utils::build_tag_map;
 
 mod prefilter;
 
-pub use prefilter::{BlockPrefilter, PrefilterScope};
+pub use prefilter::{BlockPrefilter, BlockStrings, PrefilterScope};
 
 /// In-memory store mapping way ID → node ref IDs, used for relation assembly.
 pub type WayStore = HashMap<i64, Vec<i64>>;
@@ -539,7 +539,7 @@ pub fn build_way_geometry(
 /// a Polygon or MultiPolygon.
 fn build_relation_geometry(
     rel: &osmpbf::Relation<'_>,
-    node_store: &NodeStoreReader,
+    nodes: &mut NodeLookup<'_>,
     way_store: &WayStore,
 ) -> Result<Geometry<f64>, crate::multipolygon::Problem> {
     let members: Vec<_> = rel
@@ -551,8 +551,8 @@ fn build_relation_geometry(
             nodes: way_store.get(&member.member_id).map(Vec::as_slice),
         })
         .collect();
-    let assembled = crate::multipolygon::assemble(&members, &|id| {
-        u64::try_from(id).ok().and_then(|id| node_store.get(id))
+    let assembled = crate::multipolygon::assemble(&members, &mut |id| {
+        u64::try_from(id).ok().and_then(|id| nodes.get(id))
     })?;
     let mut polygons = assembled.to_geo();
     // Preserve the existing output type for single-outer relations.
@@ -611,6 +611,8 @@ pub fn process_block_collect(
     let mut tag_buffer = TagBuffer::new();
     // Counted per block, added to the run totals once at the end.
     let mut missing_nodes = MissingNodeCounts::default();
+    // Consecutive refs are mostly neighbours in the node cache.
+    let mut nodes = node_store.lookup();
 
     for element in block.elements() {
         match element {
@@ -756,10 +758,8 @@ pub fn process_block_collect(
 
                     let refs: Vec<i64> = way.refs().collect();
                     let ref_count = refs.len();
-                    let coords: Vec<(f64, f64)> = refs
-                        .iter()
-                        .filter_map(|&id| node_store.get(id as u64))
-                        .collect();
+                    let coords: Vec<(f64, f64)> =
+                        refs.iter().filter_map(|&id| nodes.get(id as u64)).collect();
 
                     if coords.len() < ref_count {
                         static MISSING_NODE_WARNINGS: AtomicU64 = AtomicU64::new(0);
@@ -837,7 +837,7 @@ pub fn process_block_collect(
                     continue;
                 }
                 // Assemble once per relation, then emit one row per selecting table.
-                let geometry = match build_relation_geometry(&rel, node_store, way_store) {
+                let geometry = match build_relation_geometry(&rel, &mut nodes, way_store) {
                     Ok(geometry) => geometry,
                     Err(problem) => {
                         tracing::debug!("Relation {} not assembled: {}", rel.id(), problem);
