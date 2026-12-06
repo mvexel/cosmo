@@ -24,7 +24,6 @@ geojson = "0.24.2"
 geozero = { version = "0.15.1", features = ["with-geo", "with-wkb", "with-wkt"] }
 csv = "1.3"
 memmap2 = "0.9.9"
-libc = "0.2"
 osmpbf = "0.3.8"
 parquet = "57.2.0"
 rayon = "1.10"
@@ -36,3 +35,4 @@ time = { version = "0.3.37", features = ["formatting", "parsing"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 cel = "0.11"
+sha2 = "0.10"

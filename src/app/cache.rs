@@ -14,6 +14,10 @@ pub(crate) struct NodeCacheStats {
     pub node_count: u64,
     pub max_node_id: u64,
     pub node_ids_sorted: bool,
+    /// `node_count` is an estimate and `node_ids_sorted` is the input's
+    /// verified-by-sample declaration, not the result of reading every node
+    /// (see [`NodeSample`]). Never report such a count as a progress total.
+    pub estimated: bool,
     last_node_id: Option<u64>,
 }
 
@@ -23,8 +27,14 @@ impl NodeCacheStats {
             node_count: 0,
             max_node_id: 0,
             node_ids_sorted: true,
+            estimated: false,
             last_node_id: None,
         }
+    }
+
+    /// The node count, when it was counted rather than estimated.
+    pub(crate) fn exact_node_count(&self) -> Option<u64> {
+        (!self.estimated).then_some(self.node_count)
     }
 
     #[cfg(test)]
@@ -33,6 +43,7 @@ impl NodeCacheStats {
             node_count,
             max_node_id,
             node_ids_sorted,
+            estimated: false,
             last_node_id: None,
         }
     }
@@ -146,6 +157,89 @@ impl Default for NodeIdRun {
     }
 }
 
+/// Safety factor applied to the node count estimates of a [`NodeSample`]: the
+/// cache mode is only taken from a sample when every count between the lowest
+/// estimate divided by this and the highest estimate multiplied by this
+/// selects the same mode.
+const SAMPLE_COUNT_MARGIN: f64 = 1.25;
+
+/// What a sample of the node section of a sorted, section-indexed input says
+/// about its nodes. Stands in for the full pre-scan when it is conclusive.
+///
+/// The sampled blocks are evenly spaced over the node section and always
+/// include its last block. "Body" blocks are the sampled blocks other than
+/// that last one, which is usually only partly filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NodeSample {
+    /// Node blocks in the whole section.
+    pub section_blocks: u64,
+    /// Compressed size of the whole section.
+    pub section_bytes: u64,
+    pub body_blocks: u64,
+    pub body_nodes: u64,
+    pub last_block_nodes: u64,
+    /// Compressed size of all sampled blocks, the last one included.
+    pub sampled_bytes: u64,
+    /// Highest node ID in the sampled blocks. For a sorted input this is the
+    /// highest node ID of the file, because the last block is in the sample.
+    pub max_node_id: u64,
+}
+
+impl NodeSample {
+    /// Statistics to select the auto cache mode from, or `None` when the
+    /// sample does not settle the choice and every node has to be counted.
+    ///
+    /// The input is taken to be sorted: the caller only samples inputs that
+    /// declare it, and has checked the sampled IDs. The count is estimated two
+    /// ways (nodes per block, nodes per compressed byte) and the choice must
+    /// hold across both with a safety margin. The margin matters only near
+    /// the dense/sparse break-even, where either cache costs about the same.
+    /// The memory threshold is never crossed on an estimate: the nodes
+    /// actually counted in the sample must already exceed it.
+    ///
+    /// The result is sound for the output regardless of how good the estimate
+    /// is: sparse writes reject out-of-order IDs and dense writes reject IDs
+    /// above the sized maximum, so an input that is not what it declares fails
+    /// in pass 1 instead of losing coordinates.
+    pub(crate) fn estimate(&self, configured_dense_max_nodes: u64) -> Option<NodeCacheStats> {
+        let counted = self.body_nodes.saturating_add(self.last_block_nodes);
+        if counted <= AUTO_MEMORY_MAX_NODES
+            || self.body_blocks == 0
+            || self.sampled_bytes == 0
+            || self.section_blocks == 0
+        {
+            return None;
+        }
+
+        let by_block = self.body_nodes as f64 / self.body_blocks as f64
+            * (self.section_blocks - 1) as f64
+            + self.last_block_nodes as f64;
+        let by_bytes = counted as f64 / self.sampled_bytes as f64 * self.section_bytes as f64;
+        let low = (by_block.min(by_bytes) / SAMPLE_COUNT_MARGIN).max(counted as f64);
+        let high = by_block.max(by_bytes) * SAMPLE_COUNT_MARGIN;
+
+        let stats_for = |node_count: f64| NodeCacheStats {
+            node_count: node_count as u64,
+            max_node_id: self.max_node_id,
+            node_ids_sorted: true,
+            estimated: true,
+            last_node_id: None,
+        };
+        let mode_for = |node_count: f64| {
+            resolve_auto_mode(&stats_for(node_count), configured_dense_max_nodes)
+                .ok()
+                .map(|resolved| resolved.mode)
+        };
+        // The selected mode is monotonic in the node count (memory, sparse,
+        // dense), so agreement at both ends covers everything in between.
+        let mode = mode_for(low)?;
+        if mode_for(high)? != mode {
+            return None;
+        }
+        Some(stats_for(by_block.clamp(low, high)))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedNodeCacheMode {
     pub mode: NodeCacheMode,
@@ -253,13 +347,22 @@ fn resolve_auto_mode(
 
 fn describe_stats(stats: &NodeCacheStats) -> String {
     let order = if stats.node_ids_sorted {
-        "sorted"
+        if stats.estimated {
+            "declared sorted"
+        } else {
+            "sorted"
+        }
     } else {
         "unsorted"
     };
+    let count = if stats.estimated {
+        format!("about {} nodes (estimated from a sample)", stats.node_count)
+    } else {
+        format!("{} nodes", stats.node_count)
+    };
     format!(
-        "{} nodes, max node ID {}, {:.1}% density, {}",
-        stats.node_count,
+        "{}, max node ID {}, {:.1}% density, {}",
+        count,
         stats.max_node_id,
         stats.density() * 100.0,
         order
@@ -374,6 +477,95 @@ mod tests {
         );
         let blocks: &[&[u64]] = &[&[], &[]];
         assert_eq!(combined(blocks), sequential(blocks));
+    }
+
+    /// A sample of `sampled` full blocks plus a half-full last block, from a
+    /// section of `blocks` blocks of `per_block` nodes at 10 bytes a node.
+    fn sample(blocks: u64, per_block: u64, sampled: u64, max_node_id: u64) -> NodeSample {
+        NodeSample {
+            section_blocks: blocks,
+            section_bytes: (blocks - 1) * per_block * 10 + per_block * 5,
+            body_blocks: sampled,
+            body_nodes: sampled * per_block,
+            last_block_nodes: per_block / 2,
+            sampled_bytes: sampled * per_block * 10 + per_block * 5,
+            max_node_id,
+        }
+    }
+
+    #[test]
+    fn sample_selects_sparse_for_an_extract() {
+        // 2,500 blocks of 8,000: 20 M nodes against a 13 G ID space.
+        let stats = sample(2_500, 8_000, 255, 13_000_000_000)
+            .estimate(16_000_000_000)
+            .expect("conclusive");
+        assert!(stats.estimated && stats.node_ids_sorted);
+        assert_eq!(stats.exact_node_count(), None);
+        assert_eq!(stats.node_count, 2_499 * 8_000 + 4_000);
+        assert_eq!(stats.max_node_id, 13_000_000_000);
+        let resolved = resolve_node_cache_mode(NodeCacheMode::Auto, Some(&stats), 16_000_000_000)
+            .expect("auto resolves");
+        assert_eq!(resolved.mode, NodeCacheMode::Sparse);
+        assert!(resolved.description.contains("estimated"));
+    }
+
+    #[test]
+    fn sample_selects_dense_for_a_planet_like_distribution() {
+        // 10 G nodes against a 13.5 G ID space: well above the 50% break-even.
+        let stats = sample(1_250_000, 8_000, 255, 13_500_000_000)
+            .estimate(16_000_000_000)
+            .expect("conclusive");
+        let resolved = resolve_node_cache_mode(NodeCacheMode::Auto, Some(&stats), 16_000_000_000)
+            .expect("auto resolves");
+        assert_eq!(resolved.mode, NodeCacheMode::Dense);
+        assert_eq!(resolved.dense_max_nodes, 13_500_000_001);
+    }
+
+    #[test]
+    fn sample_selects_sparse_when_ids_exceed_the_dense_limit() {
+        let stats = sample(1_250_000, 8_000, 255, 13_500_000_000)
+            .estimate(1_000_000_000)
+            .expect("conclusive");
+        let resolved = resolve_node_cache_mode(NodeCacheMode::Auto, Some(&stats), 1_000_000_000)
+            .expect("auto resolves");
+        assert_eq!(resolved.mode, NodeCacheMode::Sparse);
+    }
+
+    #[test]
+    fn sample_is_inconclusive_near_the_dense_sparse_break_even() {
+        // 800 M nodes; break-even is at max ID = 2 * count = 1.6 G.
+        for max_node_id in [1_400_000_000, 1_600_000_000, 1_900_000_000] {
+            assert_eq!(
+                sample(100_000, 8_000, 255, max_node_id).estimate(16_000_000_000),
+                None,
+                "max node ID {max_node_id}"
+            );
+        }
+        assert!(sample(100_000, 8_000, 255, 1_200_000_000)
+            .estimate(16_000_000_000)
+            .is_some());
+        assert!(sample(100_000, 8_000, 255, 2_100_000_000)
+            .estimate(16_000_000_000)
+            .is_some());
+    }
+
+    #[test]
+    fn sample_never_rules_out_memory_on_an_estimate() {
+        // 255 * 3,000 sampled nodes do not prove more than 1 M nodes, even
+        // though the estimate for the section is far above it.
+        assert_eq!(
+            sample(100_000, 3_000, 255, 13_000_000_000).estimate(16_000_000_000),
+            None
+        );
+    }
+
+    #[test]
+    fn sample_is_inconclusive_when_its_two_estimates_straddle_the_break_even() {
+        // Per block the section looks like 800 M nodes (dense for a 1.2 G ID
+        // space); per byte it looks four times smaller (sparse).
+        let mut skewed = sample(100_000, 8_000, 255, 1_200_000_000);
+        skewed.section_bytes /= 4;
+        assert_eq!(skewed.estimate(16_000_000_000), None);
     }
 
     #[test]

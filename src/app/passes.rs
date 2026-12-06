@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::app::cache::{NodeCacheStats, NodeIdRun};
+use crate::app::cache::{NodeCacheStats, NodeIdRun, NodeSample};
 use crate::config::{CompiledConfig, RuntimeConfig};
 use crate::metadata::MetadataAvailability;
 use crate::pipeline::{BlockProcessor, NodesOnlyProcessor, StandardProcessor, WayStore};
@@ -17,7 +17,7 @@ use crate::storage::{NodeStoreReader, NodeStoreWriter};
 use crate::utils::{CounterKind, ProgressCounter};
 
 use super::reporting::log_sorted_header;
-use super::sections::SectionIndex;
+use super::sections::{Kinds, SectionIndex};
 use super::sink_setup::SinkMap;
 
 type BlobIter = Box<dyn Iterator<Item = osmpbf::Result<Blob>> + Send>;
@@ -50,12 +50,10 @@ pub(crate) fn prescan_node_cache_stats(
     sections: Option<&SectionIndex>,
 ) -> Result<NodeCacheStats> {
     match sections {
-        Some(index) => {
-            let blobs = index
-                .blobs(index.nodes())
-                .context("Pre-scan: failed to open the node section")?;
-            prescan_node_cache_stats_from_blobs(blobs)
-        }
+        // Workers read their own blobs of the node section.
+        Some(index) => prescan_node_cache_stats_from_indexed_blobs(
+            index.par_blobs(std::slice::from_ref(&index.nodes())),
+        ),
         None => {
             let reader = BlobReader::from_path(path)
                 .with_context(|| format!("Pre-scan: failed to open {}", path.display()))?;
@@ -76,6 +74,20 @@ fn prescan_node_cache_stats_from_blobs<I>(blobs: I) -> Result<NodeCacheStats>
 where
     I: Iterator<Item = osmpbf::Result<Blob>> + Send,
 {
+    prescan_node_cache_stats_from_indexed_blobs(
+        blobs
+            .enumerate()
+            .par_bridge()
+            .map(|(index, blob)| Ok((index, blob?))),
+    )
+}
+
+/// Pre-scan blobs that arrive in any order, each with its position in file
+/// order (any strictly increasing numbering works).
+fn prescan_node_cache_stats_from_indexed_blobs<I>(blobs: I) -> Result<NodeCacheStats>
+where
+    I: ParallelIterator<Item = Result<(usize, Blob)>>,
+{
     let progress = ProgressCounter::new(
         "Pre-scan: nodes",
         CounterKind::PRESCANNED_NODES,
@@ -84,10 +96,8 @@ where
     );
 
     let runs = blobs
-        .enumerate()
-        .par_bridge()
-        .try_fold(Vec::new, |mut runs, (index, blob_result)| -> Result<_> {
-            let blob = blob_result.context("Pre-scan: failed to read blob")?;
+        .try_fold(Vec::new, |mut runs, entry| -> Result<_> {
+            let (index, blob) = entry.context("Pre-scan: failed to read blob")?;
             if blob.get_type() != BlobType::OsmData {
                 return Ok(runs);
             }
@@ -116,6 +126,86 @@ where
         stats.node_ids_sorted
     );
     Ok(stats)
+}
+
+/// Node blocks decoded by [`sample_node_section`] in place of the pre-scan.
+pub(crate) const NODE_SAMPLE_BLOCKS: usize = 256;
+
+/// Decode `samples` evenly spaced blocks of the node section of a sorted,
+/// section-indexed input, the last node block always among them.
+///
+/// Returns `Ok(None)` when the section is too small to be worth sampling
+/// (the full pre-scan is cheap then) or when the sample contradicts the
+/// declared order: an empty block, IDs out of order inside a sampled block,
+/// or sampled blocks out of order relative to each other. The caller then
+/// falls back to the full pre-scan, which reads every node ID.
+pub(crate) fn sample_node_section(
+    index: &SectionIndex,
+    samples: usize,
+) -> Result<Option<NodeSample>> {
+    let nodes = index.nodes();
+    let section_blocks = nodes.len();
+    if samples < 2 || section_blocks < samples.saturating_mul(2) {
+        return Ok(None);
+    }
+    let last_block = nodes.end - 1;
+    // Distinct and increasing because there are at least twice as many blocks
+    // as samples; the final one is the last node block.
+    let picks: Vec<usize> = (0..samples)
+        .map(|step| nodes.start + step * (section_blocks - 1) / (samples - 1))
+        .collect();
+
+    let runs = picks
+        .par_iter()
+        .map(|&block_index| -> Result<(usize, NodeIdRun, u64)> {
+            let blocks = block_index..block_index + 1;
+            let bytes = index.byte_range(&blocks)?;
+            let blob = index
+                .blobs(blocks)?
+                .next()
+                .ok_or_else(|| anyhow!("Pre-scan: node block {block_index} is missing"))?
+                .context("Pre-scan: failed to read sampled block")?;
+            let block = blob
+                .to_primitiveblock()
+                .context("Pre-scan: failed to decode sampled block")?;
+            Ok((block_index, prescan_block(&block), bytes.end - bytes.start))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut sample = NodeSample {
+        section_blocks: section_blocks as u64,
+        section_bytes: {
+            let bytes = index.byte_range(&nodes)?;
+            bytes.end - bytes.start
+        },
+        body_blocks: 0,
+        body_nodes: 0,
+        last_block_nodes: 0,
+        sampled_bytes: 0,
+        max_node_id: 0,
+    };
+    for (block_index, run, bytes) in &runs {
+        if run.count == 0 {
+            return Ok(None);
+        }
+        sample.sampled_bytes += bytes;
+        if *block_index == last_block {
+            sample.last_block_nodes = run.count;
+        } else {
+            sample.body_blocks += 1;
+            sample.body_nodes += run.count;
+        }
+    }
+    let observed = NodeCacheStats::from_indexed_runs(
+        runs.into_iter()
+            .map(|(block_index, run, _)| (block_index, run))
+            .collect(),
+    );
+    if !observed.node_ids_sorted {
+        return Ok(None);
+    }
+    sample.max_node_id = observed.max_node_id;
+    Ok(Some(sample))
 }
 
 /// Summarize the node IDs of one block. Ways and relations are never iterated.
@@ -426,17 +516,59 @@ pub(crate) fn pass1_index_nodes(
     })
 }
 
+/// Element types an extraction pass can emit features from: a type no table
+/// takes produces no rows, so its blocks need not be read at all.
+///
+/// Relation geometry is assembled from the node cache and the way refs that
+/// pass 1 stored, so relation tables need nothing from the way blocks here.
+pub(crate) fn extraction_kinds(config: &CompiledConfig) -> Kinds {
+    let mut kinds = Kinds::NONE;
+    for table in config.tables.values() {
+        if table.geometry.node {
+            kinds = kinds.union(Kinds::NODE);
+        }
+        if table.geometry.processes_ways() {
+            kinds = kinds.union(Kinds::WAY);
+        }
+        if table.geometry.relation {
+            kinds = kinds.union(Kinds::RELATION);
+        }
+    }
+    kinds
+}
+
+/// Run `processor` over the input's data blocks and stream its rows to the
+/// sinks.
+///
+/// With a section index only blocks that can hold an element of `kinds` are
+/// read, each exactly once, and the progress total is that number of blocks.
+/// A block at a section boundary may also hold elements of an unwanted type;
+/// the processor sees them as it would when reading the whole file. Without
+/// an index every blob is read.
 pub(crate) fn run_pass<P>(
-    path: &Path,
+    input: ExtractionInput<'_>,
+    kinds: Kinds,
     processor: Arc<P>,
     sinks: SinkMap,
     label: &'static str,
-    total_blocks: Option<u64>,
 ) -> Result<HashMap<String, u64>>
 where
     P: BlockProcessor + 'static,
 {
-    let reader = BlobReader::from_path(path)?;
+    let selected = input
+        .sections
+        .map(|index| (index, index.blocks_with(kinds)));
+    let total_blocks = match &selected {
+        Some((index, ranges)) => {
+            let blocks: usize = ranges.iter().map(|range| range.len()).sum();
+            tracing::info!(
+                "{label}: reading {blocks} of {} data blocks",
+                index.data_blocks()
+            );
+            Some(blocks as u64)
+        }
+        None => input.data_blocks,
+    };
     let (tx, rx) = bounded::<Vec<(String, FeatureRow)>>(64);
     let progress = Arc::new(ProgressCounter::new(
         label,
@@ -466,32 +598,43 @@ where
     });
 
     let processor = processor.clone();
-    let decode_result = reader
-        .par_bridge()
-        .try_for_each(|blob_result| -> Result<()> {
-            let blob = blob_result?;
-            let block = match blob.decode() {
-                Ok(BlobDecode::OsmHeader(_)) => return Ok(()),
-                Ok(BlobDecode::OsmData(block)) => block,
-                Ok(BlobDecode::Unknown(unknown)) => {
-                    tracing::info!("Unknown blob: {}", unknown);
-                    return Ok(());
-                }
-                Err(error) => return Err(error.into()),
-            };
-
-            progress.inc(1);
-            #[cfg(debug_assertions)]
-            crate::events::debug_panic_trigger();
-
-            let batch = processor.process_block(block)?;
-            if !batch.is_empty() {
-                tx.send(batch)
-                    .map_err(|err| anyhow!("Pipeline: Failed to send feature batch: {err}"))?;
+    let process_blob = |blob: Blob| -> Result<()> {
+        let block = match blob.decode() {
+            Ok(BlobDecode::OsmHeader(_)) => return Ok(()),
+            Ok(BlobDecode::OsmData(block)) => block,
+            Ok(BlobDecode::Unknown(unknown)) => {
+                tracing::info!("Unknown blob: {}", unknown);
+                return Ok(());
             }
+            Err(error) => return Err(error.into()),
+        };
 
-            Ok(())
-        });
+        progress.inc(1);
+        #[cfg(debug_assertions)]
+        crate::events::debug_panic_trigger();
+
+        let batch = processor.process_block(block)?;
+        if !batch.is_empty() {
+            tx.send(batch)
+                .map_err(|err| anyhow!("Pipeline: Failed to send feature batch: {err}"))?;
+        }
+
+        Ok(())
+    };
+    let decode_result = match &selected {
+        // Workers read their own blobs.
+        Some((index, ranges)) => index
+            .par_blobs(ranges)
+            .try_for_each(|entry| process_blob(entry?.1)),
+        // One reader feeds the workers.
+        None => BlobReader::from_path(input.path)
+            .map_err(anyhow::Error::from)
+            .and_then(|reader| {
+                reader
+                    .par_bridge()
+                    .try_for_each(|blob_result| process_blob(blob_result?))
+            }),
+    };
 
     drop(tx);
 
@@ -525,11 +668,15 @@ where
     Ok(match_counts)
 }
 
-/// The input file for an extraction pass, with its data block count when an
-/// earlier pass has already read it.
+/// The input file for an extraction pass.
 #[derive(Clone, Copy)]
 pub(crate) struct ExtractionInput<'a> {
     pub path: &'a Path,
+    /// Section index of a sorted input: the pass then reads only the sections
+    /// it can emit features from.
+    pub sections: Option<&'a SectionIndex>,
+    /// Number of data blocks in the file when an earlier pass has counted
+    /// them. Used as the progress total when there is no section index.
     pub data_blocks: Option<u64>,
 }
 
@@ -550,12 +697,13 @@ pub(crate) fn pass2_process(
         way_store,
         metadata_availability,
     });
+    let kinds = extraction_kinds(&processor.config);
     let counts = run_pass(
-        input.path,
+        input,
+        kinds,
         Arc::clone(&processor),
         sinks,
         "Pass 2/2: blocks",
-        input.data_blocks,
     )?;
     let failures = processor
         .relation_failures
@@ -574,13 +722,26 @@ pub(crate) fn pass_nodes_only(
     sinks: SinkMap,
     metadata_availability: Option<Arc<MetadataAvailability>>,
 ) -> Result<HashMap<String, u64>> {
+    // Only nodes are emitted here, whatever else the tables ask for.
+    let kinds = if extraction_kinds(&config).has(Kinds::NODE) {
+        Kinds::NODE
+    } else {
+        Kinds::NONE
+    };
     let processor = Arc::new(NodesOnlyProcessor {
         config,
         runtime,
         metadata_availability,
     });
-    // No earlier pass has read the input, so the block total is unknown.
-    run_pass(path, processor, sinks, "Single pass: blocks", None)
+    // On a sorted input only the node section is read. Otherwise no earlier
+    // pass has read the input, so the block total is unknown.
+    let sections = SectionIndex::try_build(path);
+    let input = ExtractionInput {
+        path,
+        sections: sections.as_ref(),
+        data_blocks: None,
+    };
+    run_pass(input, kinds, processor, sinks, "Single pass: blocks")
 }
 
 #[cfg(test)]
@@ -765,6 +926,223 @@ tables:
                     assert!(sectioned_nodes.get(200).is_some(), "{label}");
                 }
             }
+        }
+    }
+
+    /// Sink that records every row it is given.
+    struct Recorder(Arc<Mutex<Vec<String>>>);
+
+    impl crate::sinks::DataSink for Recorder {
+        fn add_feature(&mut self, row: FeatureRow) -> Result<()> {
+            let mut columns: Vec<_> = row.columns.iter().collect();
+            columns.sort_by_key(|(name, _)| name.as_str());
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{:?} {:?}", row.geometry, columns));
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    type Recorded = HashMap<String, Arc<Mutex<Vec<String>>>>;
+
+    fn recording_sinks(config: &CompiledConfig) -> (SinkMap, Recorded) {
+        let mut sinks = SinkMap::new();
+        let mut recorded = Recorded::new();
+        for name in config.tables.keys() {
+            let rows = Arc::new(Mutex::new(Vec::new()));
+            let sink: Box<dyn crate::sinks::DataSink> = Box::new(Recorder(Arc::clone(&rows)));
+            sinks.insert(name.clone(), Arc::new(Mutex::new(sink)));
+            recorded.insert(name.clone(), rows);
+        }
+        (sinks, recorded)
+    }
+
+    fn sorted_rows(recorded: &Recorded) -> Vec<(String, Vec<String>)> {
+        let mut tables: Vec<(String, Vec<String>)> = recorded
+            .iter()
+            .map(|(name, rows)| {
+                let mut rows = rows.lock().unwrap().clone();
+                rows.sort();
+                (name.clone(), rows)
+            })
+            .collect();
+        tables.sort();
+        tables
+    }
+
+    /// One table per requested element type, each matching everything.
+    fn extraction_config(nodes: bool, ways: bool, relations: bool) -> CompiledConfig {
+        let mut yaml = String::from("tables:\n");
+        let mut table = |name: &str, geometry: &str| {
+            yaml.push_str(&format!(
+                "  {name}:\n    filter: ''\n    geometry: {{ {geometry} }}\n    columns:\n      \
+                 - {{ name: id, source: 'meta:id', type: integer }}\n"
+            ));
+        };
+        if nodes {
+            table("nodes", "node: true, way: false, closed_way: false");
+        }
+        if ways {
+            table("ways", "node: false, way: linestring, closed_way: polygon");
+        }
+        if relations {
+            table(
+                "relations",
+                "node: false, way: false, closed_way: false, relation: true",
+            );
+        }
+        let config: FiltersConfig = serde_yaml::from_str(&yaml).unwrap();
+        config.compile().unwrap()
+    }
+
+    /// 120 nodes on a grid ten wide, 30 closed ways (grid squares) and 4 open
+    /// ways, and 12 multipolygon relations of one closed way each,
+    /// `per_block` elements to a block. With `mixed`, boundary blocks hold
+    /// two element types.
+    fn extraction_blocks(
+        per_block: usize,
+        mixed: bool,
+    ) -> Vec<Vec<crate::app::sections::testpbf::Elem>> {
+        use crate::app::sections::testpbf::Elem;
+        let nodes: Vec<Elem> = (1..=120)
+            .map(|id| Elem::NodeAt(id, (id / 10) * 10_000, (id % 10) * 10_000))
+            .collect();
+        let mut ways: Vec<Elem> = (1..=30)
+            .map(|id| {
+                // Lower-left corner, never in the last grid column.
+                let corner = (id - 1) / 8 * 10 + (id - 1) % 8 + 1;
+                let ring = vec![corner, corner + 1, corner + 11, corner + 10, corner];
+                Elem::Way(id, ring)
+            })
+            .collect();
+        ways.extend((31..=34).map(|id| Elem::Way(id, vec![id, id + 1, id + 5])));
+        let relations: Vec<Elem> = (1..=12)
+            .map(|id| Elem::Relation(id, vec![id * 2]))
+            .collect();
+        if mixed {
+            let all: Vec<Elem> = nodes.into_iter().chain(ways).chain(relations).collect();
+            all.chunks(per_block).map(<[Elem]>::to_vec).collect()
+        } else {
+            [nodes, ways, relations]
+                .iter()
+                .flat_map(|elems| elems.chunks(per_block).map(<[Elem]>::to_vec))
+                .collect()
+        }
+    }
+
+    /// Extraction that skips sections must emit exactly what reading the
+    /// whole file emits, for every combination of table types.
+    #[test]
+    fn sectioned_extraction_matches_whole_file_extraction() {
+        use crate::app::sections::testpbf;
+
+        for mixed in [false, true] {
+            let blocks = extraction_blocks(7, mixed);
+            let file = testpbf::file(true, &blocks);
+            let path = file.path();
+            let index = SectionIndex::build(path)
+                .unwrap()
+                .expect("sorted file should be indexed");
+
+            for mask in 1..8u8 {
+                let (nodes, ways, relations) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+                let label = format!("mixed={mixed} nodes={nodes} ways={ways} rels={relations}");
+                let config = Arc::new(extraction_config(nodes, ways, relations));
+                let kinds = extraction_kinds(&config);
+                assert_eq!(kinds.has(Kinds::NODE), nodes, "{label}");
+                assert_eq!(kinds.has(Kinds::WAY), ways, "{label}");
+                assert_eq!(kinds.has(Kinds::RELATION), relations, "{label}");
+
+                let extract = |sections: Option<&SectionIndex>| {
+                    let way_filter = needs_way_store(&config).then(|| {
+                        Arc::new(pass0_scan_relations(path, sections, &config, None).unwrap())
+                    });
+                    let indexed = pass1_index_nodes(
+                        path,
+                        sections,
+                        NodeStoreWriter::new_memory(),
+                        true,
+                        way_filter,
+                        None,
+                    )
+                    .unwrap();
+                    let (sinks, recorded) = recording_sinks(&config);
+                    let counts = pass2_process(
+                        ExtractionInput {
+                            path,
+                            sections,
+                            data_blocks: Some(indexed.data_blocks),
+                        },
+                        Arc::clone(&config),
+                        Arc::new(RuntimeConfig::default()),
+                        Arc::new(indexed.node_store.finalize().unwrap()),
+                        Arc::new(indexed.way_store),
+                        sinks,
+                        None,
+                    )
+                    .unwrap();
+                    (counts, sorted_rows(&recorded))
+                };
+
+                let (whole_counts, whole_rows) = extract(None);
+                let (section_counts, section_rows) = extract(Some(&index));
+                assert_eq!(section_counts, whole_counts, "{label}");
+                assert_eq!(section_rows, whole_rows, "{label}");
+
+                let count = |table: &str| whole_counts.get(table).copied().unwrap_or(0);
+                assert_eq!(count("nodes"), if nodes { 120 } else { 0 }, "{label}");
+                assert_eq!(count("ways"), if ways { 34 } else { 0 }, "{label}");
+                assert_eq!(
+                    count("relations"),
+                    if relations { 12 } else { 0 },
+                    "{label}"
+                );
+
+                // The skipped sections are really skipped.
+                let read: usize = index.blocks_with(kinds).iter().map(Range::len).sum();
+                if !mixed {
+                    let expected = usize::from(nodes) * index.nodes().len()
+                        + usize::from(ways) * index.ways().len()
+                        + usize::from(relations) * index.relations().len();
+                    assert_eq!(read, expected, "{label}");
+                }
+                assert!(read <= blocks.len(), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn nodes_only_pass_matches_on_sorted_and_undeclared_files() {
+        use crate::app::sections::testpbf;
+
+        let config = Arc::new(extraction_config(true, false, false));
+        for mixed in [false, true] {
+            let blocks = extraction_blocks(7, mixed);
+            let mut results = Vec::new();
+            for declare_sorted in [false, true] {
+                let file = testpbf::file(declare_sorted, &blocks);
+                assert_eq!(
+                    SectionIndex::try_build(file.path()).is_some(),
+                    declare_sorted
+                );
+                let (sinks, recorded) = recording_sinks(&config);
+                let counts = pass_nodes_only(
+                    file.path(),
+                    Arc::clone(&config),
+                    Arc::new(RuntimeConfig::default()),
+                    sinks,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(counts.get("nodes"), Some(&120), "mixed={mixed}");
+                results.push(sorted_rows(&recorded));
+            }
+            assert_eq!(results[0], results[1], "mixed={mixed}");
         }
     }
 

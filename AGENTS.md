@@ -26,7 +26,8 @@ cosmo/
 │   │   ├── geojsonl.rs      # Newline-delimited GeoJSON (streaming to stdout supported)
 │   │   └── geoparquet.rs    # GeoParquet with Arrow/Parquet integration
 │   └── storage/
-│       └── mod.rs           # Node coordinate cache (sparse, dense, memory modes)
+│       ├── mod.rs           # Node coordinate cache (sparse, dense, memory modes)
+│       └── persisted.rs     # Persisted read-only node cache file (index-nodes / --node-cache-file)
 ├── tests/
 │   ├── pbf_integration.rs   # Integration tests using fixture PBF
 │   └── service_contract.rs  # Subprocess contract tests (events, manifest, failure classes)
@@ -64,7 +65,7 @@ cosmo/
 
 - **Auto**: Selects mode based on input file size (default)
 - **Sparse**: Sorted array with binary search - efficient for extracts (<5GB)
-- **Dense**: Memory-mapped file indexed by node ID - best for planet/continent (≥5GB)
+- **Dense**: File indexed by node ID in blocks of 256 IDs, only touched blocks stored - best for planet/continent (≥5GB)
 - **Memory**: In-memory HashMap - no disk usage but high RAM
 
 ## Dependencies
@@ -176,5 +177,5 @@ Environment variables: `COSMO_INPUT`, `COSMO_OUTPUT`, `COSMO_FORMAT`, etc.
 
 - GeoJSONL with `--output -` streams to stdout, enabling `cosmo | tippecanoe` pipelines
 - Sparse mode requires sorted PBF input (`osmium sort`)
-- Dense mode creates sparse files (~128GB virtual, actual size depends on nodes)
+- Dense mode writes 2 KiB per touched block of 256 node IDs (8 bytes/node on a planet, more on extracts whose IDs are scattered)
 - Batch size of 10,000 features for Parquet row groups

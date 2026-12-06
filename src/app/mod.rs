@@ -1,5 +1,6 @@
 mod cache;
 mod cli;
+mod node_cache_file;
 mod passes;
 mod reporting;
 mod runner;
@@ -7,7 +8,10 @@ mod sections;
 mod sink_setup;
 
 pub use crate::sinks::OutputFormat;
-pub use cli::{Cli, Commands, ConvertArgs, ValidateArgs};
+pub use cli::{Cli, Commands, ConvertArgs, IndexNodesArgs, ValidateArgs};
+pub use node_cache_file::{
+    index_nodes, node_cache_report, open_node_cache_file, verify_node_cache,
+};
 pub use reporting::summarize_filters_compiled;
 pub use runner::process_pbf;
 pub use sink_setup::{init_sink, init_sinks, needs_node_store_compiled};

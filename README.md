@@ -99,15 +99,26 @@ OSM ways reference nodes by ID, so Cosmo needs a way to look up node coordinates
 |--------|-------------|---------|
 | `--node-cache-mode <MODE>` | Cache strategy: `auto`, `sparse`, `dense`, `memory` | `auto` |
 | `--node-cache <PATH>` | Custom cache file path (dense mode only) | Temp file in `$TMPDIR` if set, otherwise `/var/tmp` |
+| `--node-cache-file <PATH>` | Read-only node cache built by `cosmo index-nodes` from the same input; skips node pre-scan and indexing | none |
 | `--node-cache-max-nodes <N>` | Maximum node ID to allocate address space for (dense mode) | 16,000,000,000 |
 
 **Cache Modes:**
-- **auto** - Runs a node ID pre-scan, then selects `memory` for small inputs, `sparse` for sorted sparse ID distributions, or `dense` when direct indexing is smaller or sparse is unavailable. If you're converting a large PBF, set `--node-cache-mode` explicitly to avoid the initial node pre-scan.
+- **auto** - Runs a node ID pre-scan, then selects `memory` for small inputs, `sparse` for sorted sparse ID distributions, or `dense` when direct indexing is smaller or sparse is unavailable. Large inputs whose header declares `Sort.Type_then_ID` (anything written by `osmium sort`, Geofabrik and planet files) are sampled instead of pre-scanned. For a large PBF that is unsorted or does not declare its order, Cosmo says so; sort it with `osmium sort`, or set `--node-cache-mode` explicitly to avoid the initial node pre-scan.
 - **sparse** - Sorted array with binary search (O(log n)). Low memory, best for regional extracts with sparse node ID coverage. **Requires sorted input** - PBF files from OSM/GeoFabrik are sorted; use `osmium sort` if unsure
-- **dense** - Direct array indexing by node ID (O(1)). Memory-mapped file using OS sparse file support. Best for dense node ID coverage or unsorted inputs that do not fit memory. Auto mode sizes dense caches from the pre-scanned maximum node ID; explicit dense mode uses `--node-cache-max-nodes`. Use `--node-cache` to place it on a large disk
+- **dense** - Direct array indexing by node ID (O(1)). File of 8 bytes per node ID, stored in blocks of 256 IDs; blocks without any node take no space. Best for dense node ID coverage or unsorted inputs that do not fit memory. Auto mode sizes dense caches from the pre-scanned maximum node ID; explicit dense mode uses `--node-cache-max-nodes`. Use `--node-cache` to place it on a large disk
 - **memory** - In-memory HashMap (O(1)). No disk I/O but high RAM usage (~24+ bytes per node). Auto mode only selects it for inputs with at most 1,000,000 nodes; for planet processing you'd need 384GB+ RAM
 
 **Why these options?** OSM node IDs are globally assigned, so even a small city extract can have IDs scattered across the global range. Auto mode uses real node count, max node ID, and sortedness instead of compressed file size: small inputs avoid disk with memory mode, sorted sparse extracts use compact sparse lookup, and dense ID ranges use O(1) mmap lookup.
+
+**Reusing a node cache across runs.** When the same (unchanged, sorted) PBF is converted many times, build its node cache once and let every run open it read-only:
+
+```bash
+cosmo index-nodes --input utah-latest.osm.pbf --output utah-latest.nodecache
+cosmo convert --input utah-latest.osm.pbf --node-cache-file utah-latest.nodecache \
+  --filters examples/buildings.yaml --output buildings.parquet
+```
+
+The file is 16 bytes per node. It records the length and a sampled digest of the input it was built from, and `convert` refuses a cache that is truncated, corrupt, or built from a different input instead of rebuilding one. Output is the same as with `--node-cache-mode sparse`. See [docs/service-contract.md](docs/service-contract.md#persisted-node-cache) for the format guarantees.
 
 #### Example: Extract POIs from a Region
 

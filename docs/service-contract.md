@@ -9,6 +9,7 @@ binary crate, not an importable Rust library.
 cosmo --json-events validate filters.yaml
 cosmo --json-events convert --input region.osm.pbf --filters filters.yaml \
   --output result.parquet --format parquet --jobs 2 --manifest manifest.json
+cosmo --json-events index-nodes --input region.osm.pbf --output region.nodecache
 ```
 
 `--json-events` is global and opt-in. Stderr contains newline-delimited JSON,
@@ -39,11 +40,16 @@ Terminal record of a successful `validate`.
 when the input/configuration does not need them.
 
 1. `initializing_outputs`
-2. `prescanning_nodes` (only with `--node-cache-mode auto`, the default, when ways or relations are extracted)
+2. `prescanning_nodes` (only with `--node-cache-mode auto`, the default, when ways or relations are extracted; a large input that declares `Sort.Type_then_ID` is sampled here instead of read in full, so the phase can be very short and emit no `prescanned_nodes` progress)
 3. `scanning_relations` (only when a table enables relation geometry)
 4. `indexing_nodes` (only when ways or relations are extracted)
 5. `extracting_features`
 6. `finalizing_outputs`
+
+With `convert --node-cache-file`, `prescanning_nodes` and `indexing_nodes` are
+never emitted (and no phase at all when the file is rejected). `scanning_relations` then also covers reading the member ways of
+the selected relations (which otherwise happens during `indexing_nodes`).
+`index-nodes` emits only `indexing_nodes`.
 
 ### `progress`
 
@@ -63,10 +69,16 @@ when the input/configuration does not need them.
 
 | `counter_id` | `unit` | Phase | Counts | `total` |
 |---|---|---|---|---|
-| `prescanned_nodes` | `nodes` | `prescanning_nodes` | nodes read by the auto-mode pre-scan | always `null` |
+| `prescanned_nodes` | `nodes` | `prescanning_nodes` | nodes read by the auto-mode pre-scan; absent when the input was sampled instead | always `null` |
 | `selected_relations` | `relations` | `scanning_relations` | relations matched by a relation-enabled table (not all relations read) | always `null` |
-| `indexed_nodes` | `nodes` | `indexing_nodes` | node coordinates written to the node cache | node count from the pre-scan when it ran, else `null` |
-| `processed_blocks` | `blocks` | `extracting_features` | decoded PBF data blocks handed to extraction | data block count from `indexing_nodes` when that phase ran, else `null` |
+| `indexed_nodes` | `nodes` | `indexing_nodes` | node coordinates written to the node cache | node count from the pre-scan when it read every node, else `null` (explicit cache mode, a sampled input, or `index-nodes`) |
+| `scanned_way_blocks` | `blocks` | `scanning_relations` | only with `--node-cache-file`, and only when a relation was selected: data blocks read to collect the member ways of selected relations | number of blocks in the way section when the input is sorted by type (`Sort.Type_then_ID`), else `null` |
+| `processed_blocks` | `blocks` | `extracting_features` | decoded PBF data blocks handed to extraction | data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; else `null` |
+
+On a type-sorted input, extraction reads only the sections its tables can emit
+features from, so damage in a section a job skips is not detected by that job.
+Validate a snapshot once at ingest (an `index-nodes` build plus one conversion
+that reads every element type) rather than relying on each job to notice.
 
 Each counter emits a record at `count: 0`, at counter-specific intervals, and a
 final record when its phase ends. Parallel updates may arrive out of count
@@ -100,7 +112,11 @@ Terminal record of a successful `convert`; nothing is emitted after it.
   the writer closed). Paths retain the supplied path's relative/absolute
   convention. Streamed artifacts have null `path` and `bytes`.
 
-There are **no checksums** in `completed` or the manifest. The service computes
+A successful `index-nodes` also ends with `completed`, carrying
+`elapsed_seconds` and a `node_cache` object instead of `format`/`artifacts`;
+see [Persisted node cache](#persisted-node-cache).
+
+There are **no checksums** of outputs in `completed` or the manifest. The service computes
 digests of the artifacts it publishes.
 
 ### `failed`
@@ -134,6 +150,8 @@ bug, but `input` and `environment` are deliberate.
 | `invalid_arguments` | 2 | Clap rejected the command line (unknown option, missing/invalid value). | always `input` |
 | `validation_failed` | 1 | `validate` failed. | `input`, with `diagnostics`; `environment` when the filters file is missing or cannot be read |
 | `conversion_failed` | 1 | `convert` failed at any point after argument parsing. | any |
+| `indexing_failed` | 1 | `index-nodes` failed at any point after argument parsing. | any |
+| `node_cache_unusable` | 1 | The persisted node cache file given to `convert --node-cache-file` or `index-nodes --verify` cannot be used: missing, unreadable, truncated, corrupt, unsupported version or layout, or built from a different input. Takes precedence over the two codes above. | always `environment` |
 | `internal_error` | 101 | A panic. | always `internal` |
 
 `conversion_failed` covers several things that `class` distinguishes:
@@ -153,6 +171,14 @@ bug, but `input` and `environment` are deliberate.
 - A missing input file, a missing or unreadable filters file, a missing or
   unwritable output or manifest directory, an output path that exists but is not
   a directory, and insufficient space for the dense node cache are `environment`.
+- A `--node-cache-file` that is missing, unreadable, truncated, corrupt, of an
+  unsupported version, or built from a different input is not
+  `conversion_failed` but `node_cache_unusable`, class `environment`: the file
+  is provisioned by the operator, not by the request. The run fails before any
+  output is created (an existing output file is not touched) and before any
+  pass over the input, and never falls back to building a cache. Retrying
+  cannot succeed until the file is rebuilt, so treat this code as "this input's
+  cache is unavailable" rather than backing off and retrying.
 
 #### `failed.diagnostics`
 
@@ -189,12 +215,12 @@ With `--json-events` a panic on any thread is reported as `failed`/
 `internal_error` instead of Rust's plain-text panic message, and the process
 then exits immediately with status 101 without unwinding. Because nothing is
 cleaned up on that path, a panic may leave behind temporary files (node cache
-files in the temp directory, the `--node-cache` file) and partial outputs. The
+files in the temp directory, the `--node-cache` file, a `.cosmo-nodecache-*`
+file next to the `index-nodes` output) and partial outputs. The
 caller owns scratch cleanup: give each attempt its own output directory and
 `TMPDIR`, and remove both after a failed attempt.
 
-Process termination by signal (including the bus error an operating system
-raises when a memory-mapped node cache runs out of disk), aborts, or a closed
+Process termination by signal, aborts, or a closed
 stderr pipe may prevent a terminal record. Always inspect the exit status; event
 delivery alone is not proof of success. The worker should map signals, timeouts,
 and missing manifests to its own job errors.
@@ -270,21 +296,169 @@ features and a normal `completed` record. Only truncation inside a blob body is
 detected (class `input`). The service must verify the input's size or digest
 against its source before trusting the result.
 
-## Not yet in the contract
+## Persisted node cache
 
-**Node cache reuse across runs.** Every `convert` that extracts ways or relations
-rebuilds its node cache from the input. There is no way to reuse a cache from an
-earlier run, and nothing keys a cache to an input snapshot:
+A `convert` that extracts ways or relations needs the coordinates of every node
+of the input. By default each run rebuilds that node cache in its scratch space.
+For an immutable input that is converted many times, build the cache once and
+hand it to every run:
 
-- `--node-cache PATH` only chooses where the *dense* cache file is placed. It is
-  ignored by the sparse and memory modes (including when `auto` selects them).
+```sh
+cosmo --json-events index-nodes --input region.osm.pbf --output region.nodecache
+cosmo --json-events convert --input region.osm.pbf --node-cache-file region.nodecache ...
+```
+
+### Building: `index-nodes`
+
+- `--input PATH`: the PBF. Its node IDs must not decrease in file order (any
+  `osmium sort`ed file; class `input` otherwise).
+- `--output PATH`: the cache file. It is written to a temporary sibling
+  (`.cosmo-nodecache-*`, same directory, so that directory must be writable and
+  have room for the file), synced, and renamed into place. The destination never
+  holds a partial file. An existing destination is replaced atomically;
+  processes that have the old file open keep reading the old file. The file
+  gets ordinary permissions (`0666` filtered by the umask).
+- `--input-sha256`: also compute the SHA-256 of the whole input (as `sha256sum`
+  prints it), store it in the file, and report it. Opt-in because it reads the
+  entire input once more; it is for the operator's own bookkeeping and is never
+  checked by `convert`.
+- `--jobs N`: worker threads.
+- `--layout sparse|compressed` (default `sparse`): how the file stores nodes.
+  `sparse` is a sorted array of 16 bytes per node. `compressed` packs nodes in
+  blocks behind a block index; the file is roughly a third of the size (it
+  depends on the data) and every lookup returns exactly the coordinates the
+  sparse layout returns, so job output does not depend on the layout. The
+  compressed layout additionally requires node IDs to be strictly increasing:
+  an input in which a node ID repeats is class `input`.
+- `--codec for|delta` (default `for`) and `--block-size NODES` (default `64`,
+  1 to 1024): the block encoding of the compressed layout. `for` (frame of
+  reference) reads a node directly inside its block; `delta` is smaller and
+  decodes a block from its start on every lookup, so lookups cost more. Both
+  need `--layout compressed`; given without it the build fails with
+  `indexing_failed`, class `input`. They are recorded in the file: `convert`
+  takes no layout options.
+
+The sparse file is 4096 bytes plus 16 bytes per node. A file in either layout
+contains no timestamps or paths: the same input and options give identical
+bytes with the same Cosmo version. While a compressed file is being built, a
+second, unnamed temporary file holds its block index in the same directory
+(16 bytes per block). The build emits the `indexing_nodes` phase,
+`indexed_nodes` progress with a `null` total, and ends with:
+
+```json
+{"event":"completed","elapsed_seconds":41.2,"node_cache":{"path":"region.nodecache","bytes":49908096,"format_version":1,"layout":"sparse","codec":null,"block_size":null,"node_count":3119000,"max_node_id":12345678901,"input_bytes":123456789,"input_sample_digest":"<64 hex>","input_sha256":null},"schema_version":1,"cosmo_version":"0.3.0"}
+```
+
+`layout` is `sparse` or `compressed`; `codec` (`for` or `delta`) and
+`block_size` describe a compressed file and are `null` for a sparse one.
+`input_bytes` and `input_sample_digest` are the identity recorded in the file
+(below); `input_sha256` is `null` unless `--input-sha256` was given. Without
+`--json-events` the `node_cache` object is printed to stdout. Failures use code
+`indexing_failed` with the usual classes.
+
+### Checking: `index-nodes --verify FILE`
+
+```sh
+cosmo --json-events index-nodes --input region.osm.pbf --verify region.nodecache
+```
+
+Runs exactly the verification `convert --node-cache-file` performs before a job
+(below), and nothing else: both files are opened read-only, nothing is created
+or written anywhere, and the cost does not depend on file size. `--verify`
+replaces `--output` and cannot be combined with it, with `--input-sha256`, or
+with the layout options (the layout is read from the file).
+
+On success it emits no phases or progress and ends with the same `completed`
+record as a build: `node_cache` describes the file as its header records it
+(`path` is the `--verify` path; `input_sha256` is the digest stored at build
+time, or `null`; it is reported, not recomputed). On failure it ends with
+`failed`, code `node_cache_unusable`, class `environment`, and the same message
+a job would get. A missing input file is `indexing_failed`/`environment`.
+
+### Using: `convert --node-cache-file PATH`
+
+- The file is opened read-only and memory-mapped shared; Cosmo never writes,
+  locks, or creates anything at or next to it, so it can live on a read-only
+  mount. Concurrent runs mapping the same file share its pages in the page
+  cache.
+- No node cache is built: nothing is written under `TMPDIR` for nodes, and the
+  `prescanning_nodes` and `indexing_nodes` phases do not run.
+  `--node-cache-mode`, `--node-cache`, and `--node-cache-max-nodes` are ignored.
+- Output is the same as with `--node-cache-mode sparse`, whatever the layout
+  of the file (lookups return the same coordinates; a node missing from the
+  input is missing, where the dense mode would report it at 0,0).
+- When a table enables relation geometry, the member ways of the selected
+  relations are still read from the input and held in memory, as before. On an
+  input sorted by type only the way section is read for this.
+- The file is verified whenever the option is given, even if the configured
+  tables turn out not to need node coordinates.
+
+**Verification at open** costs the same for any input size (a few MiB of reads)
+and happens before any output is created. The run fails with code
+`node_cache_unusable`, class `environment`, unless all of the following hold:
+
+1. the file starts with the cache magic, has a supported format version and
+   layout, and its header checksum matches (a compressed file has a second
+   checksum over its layout fields, and a supported codec and block size);
+2. its length is exactly header plus the payload the header describes (so a
+   truncated or over-long file is rejected); for a compressed file the sections
+   must also be exactly where the node count and block size put them;
+3. sparse: its first and last entries agree with the header's maximum node ID;
+   compressed: the first and last block index entries agree with the header,
+   and the minimum and maximum node IDs are found in their blocks;
+4. the input has the recorded byte length;
+5. the input has the recorded sample digest: SHA-256 over the input length and
+   a fixed sample of its bytes: the whole file up to 8 MiB, otherwise the first
+   1 MiB, 64 windows of 64 KiB spread evenly over the interior, and the last
+   1 MiB.
+
+Neither modification times nor paths are part of the identity; a copy or rename
+of the same input matches. The failure `message` states the expected and found
+length and sample digest. It is for operator logs only.
+
+**What this does not prove.** The sample digest is not a content hash: an input
+of identical length that differs only outside the sampled windows is accepted.
+Snapshots from different days differ in length and throughout, so they are
+caught; an input corrupted in place may not be. Payload bytes of the cache are
+not read at open, so bit rot inside a cache file of the right length is not
+detected then. With the sparse layout it is never detected. With the compressed
+layout a lookup checks the block it reads against the block index and the
+block's own header; a contradiction (not every flipped bit is one) makes that
+lookup answer "node missing", is logged once, and fails the run after
+extraction with `node_cache_unusable`, class `environment`: outputs written so
+far are incomplete, are not finalized, and no manifest is written. This is the
+one case in which `node_cache_unusable` arrives after phases have run and
+output files exist. The service should verify full digests of both files where it
+stores them, and must never modify or truncate a cache file that running jobs
+may have mapped (replace by rename instead): truncating a mapped file kills its
+readers with a bus error.
+
+A cache file is tied to its format version. A Cosmo that does not support the
+file's version rejects it (`node_cache_unusable`); rebuild caches when upgrading across
+a format change. Version 1 has two layouts: `sparse` (sorted array, binary
+search) and `compressed` (bit-packed blocks, block index), told apart by a
+header field. A Cosmo that predates the compressed layout rejects such a file
+(`node_cache_unusable`, "unsupported node cache layout kind 3") rather than
+misreading it, so build compressed files only once every Cosmo that will read
+them supports the layout. Sparse files are unchanged and readable by both.
+
+### `--node-cache PATH` is not this
+
+`--node-cache PATH` only chooses where a per-run *dense* cache is placed:
+
+- It is ignored by the sparse and memory modes (including when `auto` selects
+  them).
 - The file at that path is created or truncated at the start of every run and
   fully rewritten during `indexing_nodes`. An existing file is never read.
 - The file has no header, version, or record of which input produced it, and it
-  is not deleted when the run ends. It is a sparse file of 8 bytes per
-  node ID up to the dense limit (`--node-cache-max-nodes`, or the pre-scanned
+  is not deleted when the run ends. It holds 8 bytes per node ID in blocks
+  of 256 consecutive IDs, and only the blocks that contain a node are stored
+  (the table locating them is kept in memory, so the file cannot be read back
+  on its own). Free space is still checked up front against 8 bytes per node
+  ID up to the dense limit (`--node-cache-max-nodes`, or the pre-scanned
   maximum node ID in auto mode).
-- Without `--node-cache`, caches are temporary files that are removed on exit.
+- Without `--node-cache`, per-run caches are temporary files that are removed
+  on exit.
 
 Consequently, do not share a `--node-cache` path between concurrent runs, and
-do not treat a leftover cache file as valid for any input.
+do not treat a leftover `--node-cache` file as valid for any input.

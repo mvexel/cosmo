@@ -722,3 +722,730 @@ fn panic_is_the_terminal_record_and_stops_the_run() {
         .collect();
     assert!(counts.contains(&100) && counts.contains(&300), "{counts:?}");
 }
+
+const RELATIONS: &str = "tables:\n  buildings:\n    filter: 'building'\n    geometry:\n      way: false\n      closed_way: polygon\n      relation: true\n    columns: []\n";
+
+fn index_nodes(input: &Path, cache: &Path) -> Command {
+    let mut command = command();
+    command
+        .args(["index-nodes", "--input"])
+        .arg(input)
+        .arg("--output")
+        .arg(cache);
+    command
+}
+fn index_nodes_verify(input: &Path, cache: &Path) -> Command {
+    let mut command = command();
+    command
+        .args(["index-nodes", "--input"])
+        .arg(input)
+        .arg("--verify")
+        .arg(cache);
+    command
+}
+fn phases(events: &[Value]) -> Vec<&str> {
+    events
+        .iter()
+        .filter(|e| e["event"] == "phase")
+        .map(|e| e["phase"].as_str().unwrap())
+        .collect()
+}
+fn counter_ids(events: &[Value]) -> std::collections::BTreeSet<&str> {
+    events
+        .iter()
+        .filter(|e| e["event"] == "progress")
+        .map(|e| e["counter_id"].as_str().unwrap())
+        .collect()
+}
+fn sorted_lines(path: &Path) -> Vec<String> {
+    let mut lines: Vec<String> = fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    lines
+}
+
+#[test]
+fn node_cache_file_is_built_once_and_replaces_node_indexing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("fixture.nodecache");
+
+    let built = index_nodes(&fixture(), &cache)
+        .arg("--input-sha256")
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{:?}", events(&built));
+    assert!(built.stdout.is_empty());
+    let build_events = events(&built);
+    assert_eq!(phases(&build_events), ["indexing_nodes"]);
+    assert_eq!(
+        counter_ids(&build_events).into_iter().collect::<Vec<_>>(),
+        ["indexed_nodes"]
+    );
+    let completed = build_events.last().unwrap();
+    assert_eq!(completed["event"], "completed");
+    assert!(completed["elapsed_seconds"].is_f64());
+    let report = &completed["node_cache"];
+    assert_eq!(report["path"], cache.to_str().unwrap());
+    assert_eq!(report["bytes"], fs::metadata(&cache).unwrap().len());
+    assert_eq!(report["bytes"], 4096 + 16 * 3119);
+    assert_eq!(
+        (&report["format_version"], &report["layout"]),
+        (&1.into(), &"sparse".into())
+    );
+    assert_eq!(report["node_count"], 3119);
+    assert!(report["max_node_id"].as_u64().unwrap() > 0);
+    assert_eq!(
+        report["input_bytes"],
+        fs::metadata(fixture()).unwrap().len()
+    );
+    for digest in ["input_sample_digest", "input_sha256"] {
+        let hex = report[digest].as_str().unwrap();
+        assert!(hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    let last_indexed = build_events
+        .iter()
+        .rfind(|e| e["counter_id"] == "indexed_nodes")
+        .unwrap();
+    assert_eq!(last_indexed["count"], 3119);
+    assert!(last_indexed["total"].is_null());
+
+    // Rebuilding replaces the file with identical bytes and leaves no temp file;
+    // without --input-sha256 the full digest is null, the sample digest is the same.
+    let first = fs::read(&cache).unwrap();
+    let again = index_nodes(&fixture(), &cache)
+        .arg("--input-sha256")
+        .output()
+        .unwrap();
+    assert!(again.status.success());
+    assert_eq!(first, fs::read(&cache).unwrap());
+    let plain = dir.path().join("plain.nodecache");
+    let plain_built = index_nodes(&fixture(), &plain).output().unwrap();
+    let plain_report = events(&plain_built).last().unwrap()["node_cache"].clone();
+    assert!(plain_report["input_sha256"].is_null());
+    assert_eq!(
+        plain_report["input_sample_digest"],
+        report["input_sample_digest"]
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+
+    // The cache is used strictly read-only, and nothing is written to TMPDIR.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    let scratch = dir.path().join("scratch");
+    for (name, yaml, relations) in [("ways", WAYS, false), ("relations", RELATIONS, true)] {
+        let work = dir.path().join(name);
+        fs::create_dir(&work).unwrap();
+        let filters = filters_in(&work, yaml);
+        let reference = work.join("reference.geojsonl");
+        let output = convert_plain(&fixture(), &filters, &reference)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", events(&output));
+
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir(&scratch).unwrap();
+        let cached = work.join("cached.geojsonl");
+        let output = convert_plain(&fixture(), &filters, &cached)
+            .arg("--node-cache-file")
+            .arg(&cache)
+            .env("TMPDIR", &scratch)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", events(&output));
+        assert_eq!(
+            fs::read_dir(&scratch).unwrap().count(),
+            0,
+            "{name}: scratch"
+        );
+        let run = events(&output);
+        assert_eq!(run.last().unwrap()["event"], "completed");
+        let lines = sorted_lines(&cached);
+        assert!(!lines.is_empty(), "{name}");
+        assert_eq!(lines, sorted_lines(&reference), "{name}");
+
+        let mut expected_phases = vec!["initializing_outputs"];
+        let mut expected_counters = vec!["processed_blocks"];
+        if relations {
+            expected_phases.push("scanning_relations");
+            expected_counters = vec![
+                "processed_blocks",
+                "scanned_way_blocks",
+                "selected_relations",
+            ];
+        }
+        expected_phases.extend(["extracting_features", "finalizing_outputs"]);
+        assert_eq!(phases(&run), expected_phases, "{name}");
+        assert_eq!(
+            counter_ids(&run).into_iter().collect::<Vec<_>>(),
+            expected_counters,
+            "{name}"
+        );
+        for event in run.iter().filter(|e| e["event"] == "progress") {
+            assert!(event["count"].is_u64() && event["unit"].is_string());
+            if let Some(total) = event["total"].as_u64() {
+                assert!(event["count"].as_u64().unwrap() <= total);
+            }
+        }
+        // The fixture has no section index. With relations the member-way read
+        // covered the whole input and so established the block total; without
+        // it nothing read the input before extraction.
+        let blocks = run
+            .iter()
+            .rfind(|e| e["counter_id"] == "processed_blocks")
+            .unwrap();
+        if relations {
+            assert_eq!(blocks["count"], blocks["total"]);
+        } else {
+            assert!(blocks["total"].is_null());
+        }
+    }
+}
+
+#[test]
+fn unusable_node_cache_files_fail_fast_as_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), WAYS);
+    let cache = dir.path().join("fixture.nodecache");
+    assert!(index_nodes(&fixture(), &cache)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let good = fs::read(&cache).unwrap();
+
+    // PBF is a sequence of blobs, so the fixture twice is a valid, different input.
+    let other_input = dir.path().join("other.osm.pbf");
+    fs::write(&other_input, fs::read(fixture()).unwrap().repeat(2)).unwrap();
+
+    let truncated = dir.path().join("truncated.nodecache");
+    fs::write(&truncated, &good[..good.len() - 16]).unwrap();
+    let headerless = dir.path().join("headerless.nodecache");
+    fs::write(&headerless, &good[..100]).unwrap();
+    let garbage = dir.path().join("garbage.nodecache");
+    fs::write(&garbage, vec![7u8; good.len()]).unwrap();
+    let future = dir.path().join("future.nodecache");
+    let mut bytes = good.clone();
+    bytes[8] = 2;
+    fs::write(&future, bytes).unwrap();
+    let missing = dir.path().join("missing.nodecache");
+    let fixture = fixture();
+
+    let cases: [(&str, &Path, &Path, &str); 6] = [
+        ("mismatch", &other_input, &cache, "different input"),
+        ("truncated", &fixture, &truncated, "truncated"),
+        ("headerless", &fixture, &headerless, "truncated"),
+        ("garbage", &fixture, &garbage, "bad magic"),
+        (
+            "future",
+            &fixture,
+            &future,
+            "unsupported node cache format version 2",
+        ),
+        ("missing", &fixture, &missing, "failed to open"),
+    ];
+    for (name, input, cache_file, expected) in cases {
+        let out = dir.path().join(format!("{name}.geojsonl"));
+        fs::write(&out, "an earlier result\n").unwrap();
+        let manifest = dir.path().join(format!("{name}.json"));
+        let output = convert_plain(input, &filters, &out)
+            .arg("--node-cache-file")
+            .arg(cache_file)
+            .arg("--manifest")
+            .arg(&manifest)
+            .output()
+            .unwrap();
+        let failed = failure(&output, 1);
+        assert_eq!(failed["code"], "node_cache_unusable", "{name}");
+        assert_eq!(failed["class"], "environment", "{name}: {failed}");
+        assert_eq!(failed["retryable"], true, "{name}");
+        assert!(failed.get("diagnostics").is_none(), "{name}");
+        let message = failed["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{name}: {message}");
+        // Rejected before any output is created or any pass reads the input,
+        // and never silently rebuilt.
+        let run = events(&output);
+        assert!(phases(&run).is_empty(), "{name}: {:?}", phases(&run));
+        assert!(counter_ids(&run).is_empty(), "{name}");
+        assert!(!manifest.exists(), "{name}");
+        assert_eq!(
+            fs::read_to_string(&out).unwrap(),
+            "an earlier result\n",
+            "{name}: an existing output is left alone"
+        );
+
+        // `index-nodes --verify` is the same check with the same verdict.
+        let verified = index_nodes_verify(input, cache_file).output().unwrap();
+        let verify_failed = failure(&verified, 1);
+        assert_eq!(verify_failed["code"], "node_cache_unusable", "{name}");
+        assert_eq!(verify_failed["class"], "environment", "{name}");
+        assert_eq!(verify_failed["message"], failed["message"], "{name}");
+    }
+
+    // The mismatch message names both identities for the operator.
+    let output = convert_plain(&other_input, &filters, &dir.path().join("m.geojsonl"))
+        .arg("--node-cache-file")
+        .arg(&cache)
+        .output()
+        .unwrap();
+    let message = failure(&output, 1)["message"].as_str().unwrap().to_owned();
+    let expected_len = fs::metadata(&fixture).unwrap().len();
+    assert!(
+        message.contains(&format!("cache expects {expected_len} bytes"))
+            && message.contains(&format!("input has {} bytes", expected_len * 2)),
+        "{message}"
+    );
+
+    // A supplied file is verified even when the tables need no node cache.
+    let nodes_only = dir.path().join("nodes");
+    fs::create_dir(&nodes_only).unwrap();
+    let yaml = FILTERS.replace(
+        "node: true",
+        "node: true\n      way: false\n      closed_way: false",
+    );
+    let filters = filters_in(&nodes_only, &yaml);
+    let output = convert_plain(&fixture, &filters, &nodes_only.join("out.geojsonl"))
+        .arg("--node-cache-file")
+        .arg(&truncated)
+        .output()
+        .unwrap();
+    let failed = failure(&output, 1);
+    assert_eq!(
+        (&failed["code"], &failed["class"]),
+        (&"node_cache_unusable".into(), &"environment".into())
+    );
+    assert!(!nodes_only.join("out.geojsonl").exists());
+    let output = convert_plain(&fixture, &filters, &nodes_only.join("ok.geojsonl"))
+        .arg("--node-cache-file")
+        .arg(&cache)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", events(&output));
+}
+
+#[test]
+fn index_nodes_failures_are_classified_and_publish_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("out.nodecache");
+
+    let missing_input = index_nodes(&dir.path().join("absent.osm.pbf"), &cache)
+        .output()
+        .unwrap();
+    let failed = failure(&missing_input, 1);
+    assert_eq!(
+        (&failed["code"], &failed["class"]),
+        (&"indexing_failed".into(), &"environment".into())
+    );
+
+    let no_dir = index_nodes(&fixture(), &dir.path().join("absent/out.nodecache"))
+        .output()
+        .unwrap();
+    assert_eq!(failure(&no_dir, 1)["class"], "environment");
+
+    let stdout = index_nodes(&fixture(), Path::new("-")).output().unwrap();
+    assert_eq!(failure(&stdout, 1)["class"], "input");
+
+    // Not a PBF: nothing is published and no temporary file is left behind.
+    let junk = dir.path().join("junk.osm.pbf");
+    fs::write(&junk, b"this is not a pbf file at all").unwrap();
+    let failed = failure(&index_nodes(&junk, &cache).output().unwrap(), 1);
+    assert_eq!(failed["class"], "input", "{failed}");
+    assert!(!cache.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    let usage = command().args(["index-nodes", "--nope"]).output().unwrap();
+    assert_eq!(failure(&usage, 2)["code"], "invalid_arguments");
+
+    // Human mode: the result is printed as JSON on stdout.
+    let human = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+        .args(["index-nodes", "--input"])
+        .arg(fixture())
+        .arg("--output")
+        .arg(&cache)
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    let report: Value = serde_json::from_slice(&human.stdout).unwrap();
+    assert_eq!(report["node_count"], 3119);
+}
+
+/// A minimal PBF of plain nodes, one uncompressed data block per entry of
+/// `blocks`, optionally declaring `Sort.Type_then_ID`.
+fn node_pbf(declare_sorted: bool, blocks: &[&[i64]]) -> Vec<u8> {
+    fn varint(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8 & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    fn bytes(out: &mut Vec<u8>, field: u64, payload: &[u8]) {
+        varint(out, field << 3 | 2);
+        varint(out, payload.len() as u64);
+        out.extend_from_slice(payload);
+    }
+    fn sint(out: &mut Vec<u8>, field: u64, value: i64) {
+        varint(out, field << 3);
+        varint(out, ((value << 1) ^ (value >> 63)) as u64);
+    }
+    fn blob(out: &mut Vec<u8>, blob_type: &str, payload: &[u8]) {
+        let mut blob = Vec::new();
+        bytes(&mut blob, 1, payload); // raw
+        let mut header = Vec::new();
+        bytes(&mut header, 1, blob_type.as_bytes());
+        varint(&mut header, 3 << 3);
+        varint(&mut header, blob.len() as u64);
+        out.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&blob);
+    }
+
+    let mut header = Vec::new();
+    bytes(&mut header, 4, b"OsmSchema-V0.6");
+    if declare_sorted {
+        bytes(&mut header, 5, b"Sort.Type_then_ID");
+    }
+    let mut out = Vec::new();
+    blob(&mut out, "OSMHeader", &header);
+    for ids in blocks {
+        let mut strings = Vec::new();
+        bytes(&mut strings, 1, b"");
+        let mut group = Vec::new();
+        for &id in *ids {
+            let mut node = Vec::new();
+            sint(&mut node, 1, id);
+            sint(&mut node, 8, id * 1000);
+            sint(&mut node, 9, -id * 1000);
+            bytes(&mut group, 1, &node);
+        }
+        let mut block = Vec::new();
+        bytes(&mut block, 1, &strings);
+        bytes(&mut block, 2, &group);
+        blob(&mut out, "OSMData", &block);
+    }
+    out
+}
+
+#[test]
+fn input_order_problems_are_reported_as_diagnostics() {
+    const UNSORTED: &str = "Input node IDs are not sorted.";
+    const UNDECLARED: &str = "Input node IDs are sorted, but the file header does not declare";
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), WAYS);
+    // Diagnostics about the input's order, as (level, message), from a
+    // default-mode (auto) run that needs the node cache.
+    let run = |name: &str, declare_sorted: bool, blocks: &[&[i64]], verbose: bool| {
+        let input = dir.path().join(name);
+        fs::write(&input, node_pbf(declare_sorted, blocks)).unwrap();
+        let mut command = convert_plain(&input, &filters, &dir.path().join("out.geojsonl"));
+        if verbose {
+            command.arg("-v");
+        }
+        let output = command.output().unwrap();
+        let events = events(&output);
+        assert!(output.status.success(), "{events:?}");
+        events
+            .iter()
+            .filter(|e| e["event"] == "diagnostic")
+            .filter_map(|e| {
+                let message = e["fields"]["message"].as_str()?;
+                (message.starts_with(UNSORTED) || message.starts_with(UNDECLARED))
+                    .then(|| (e["level"].as_str().unwrap().to_owned(), message.to_owned()))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Unsorted node IDs: a warning, without -v, whatever the header claims.
+    for declare_sorted in [false, true] {
+        let seen = run(
+            "unsorted.osm.pbf",
+            declare_sorted,
+            &[&[1, 2], &[5, 3]],
+            false,
+        );
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let (level, message) = &seen[0];
+        assert_eq!(level, "WARN");
+        assert!(message.starts_with(UNSORTED) && message.contains("osmium sort"));
+        // Forwardable: no input path, no slowdown figure.
+        assert!(!message.contains("unsorted.osm.pbf") && !message.contains('/'));
+        assert!(!message.chars().any(|c| c.is_ascii_digit()), "{message}");
+    }
+
+    // Sorted but undeclared: informational only, so silent without -v.
+    let sorted: &[&[i64]] = &[&[1, 2], &[3, 5]];
+    assert!(run("undeclared.osm.pbf", false, sorted, false).is_empty());
+    let seen = run("undeclared.osm.pbf", false, sorted, true);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, "INFO");
+    assert!(seen[0].1.starts_with(UNDECLARED) && seen[0].1.contains("osmium sort"));
+    assert!(!seen[0].1.contains("undeclared.osm.pbf") && !seen[0].1.contains('/'));
+
+    // Sorted and declared: nothing to say, even with -v.
+    assert!(run("sorted.osm.pbf", true, sorted, true).is_empty());
+    assert!(run("sorted.osm.pbf", true, sorted, false).is_empty());
+}
+
+#[test]
+fn index_nodes_verify_runs_the_job_check_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    fs::create_dir(&store).unwrap();
+    let cache = store.join("fixture.nodecache");
+    let built = index_nodes(&fixture(), &cache)
+        .arg("--input-sha256")
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{:?}", events(&built));
+    let build_report = events(&built).last().unwrap()["node_cache"].clone();
+    let bytes = fs::read(&cache).unwrap();
+
+    // Read-only file in a read-only directory, and an empty scratch directory.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let scratch = dir.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+
+    let verified = index_nodes_verify(&fixture(), &cache)
+        .env("TMPDIR", &scratch)
+        .current_dir(&scratch)
+        .output()
+        .unwrap();
+    assert!(verified.status.success(), "{:?}", events(&verified));
+    assert!(verified.stdout.is_empty());
+    let run = events(&verified);
+    assert!(phases(&run).is_empty() && counter_ids(&run).is_empty());
+    let completed = run.last().unwrap();
+    assert_eq!(completed["event"], "completed");
+    assert!(completed["elapsed_seconds"].is_f64());
+    // The same object the build reported, including the recorded full digest.
+    assert_eq!(completed["node_cache"], build_report);
+    assert!(completed["node_cache"]["input_sha256"].is_string());
+
+    assert_eq!(fs::read(&cache).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+
+    // Human mode prints the same object on stdout.
+    let human = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+        .args(["index-nodes", "--input"])
+        .arg(fixture())
+        .arg("--verify")
+        .arg(&cache)
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    assert!(human.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&human.stdout).unwrap();
+    assert_eq!(report, build_report);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // A missing input is not the cache's fault.
+    let no_input = index_nodes_verify(&dir.path().join("absent.osm.pbf"), &cache)
+        .output()
+        .unwrap();
+    let failed = failure(&no_input, 1);
+    assert_eq!(
+        (&failed["code"], &failed["class"]),
+        (&"indexing_failed".into(), &"environment".into())
+    );
+
+    // Building and verifying are separate invocations; one of them is required.
+    for extra in [vec!["--output", "x.nodecache"], vec!["--input-sha256"]] {
+        let usage = index_nodes_verify(&fixture(), &cache)
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert_eq!(failure(&usage, 2)["code"], "invalid_arguments", "{extra:?}");
+    }
+    let neither = command()
+        .args(["index-nodes", "--input"])
+        .arg(fixture())
+        .output()
+        .unwrap();
+    assert_eq!(failure(&neither, 2)["code"], "invalid_arguments");
+}
+
+#[test]
+fn compressed_node_cache_layouts_are_reported_and_give_identical_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = fixture();
+    let sparse = dir.path().join("sparse.nodecache");
+    let built = index_nodes(&fixture, &sparse).output().unwrap();
+    let sparse_report = events(&built).last().unwrap()["node_cache"].clone();
+    assert_eq!(sparse_report["layout"], "sparse");
+    assert!(sparse_report["codec"].is_null() && sparse_report["block_size"].is_null());
+
+    let references: Vec<_> = [("ways", WAYS), ("relations", RELATIONS)]
+        .into_iter()
+        .map(|(name, yaml)| {
+            let work = dir.path().join(name);
+            fs::create_dir(&work).unwrap();
+            let filters = filters_in(&work, yaml);
+            let reference = work.join("reference.geojsonl");
+            let output = convert_plain(&fixture, &filters, &reference)
+                .arg("--node-cache-file")
+                .arg(&sparse)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", events(&output));
+            (work, filters, sorted_lines(&reference))
+        })
+        .collect();
+
+    let variants: [(&str, &[&str], &str, u64); 4] = [
+        ("default", &[], "for", 64),
+        ("for", &["--codec", "for"], "for", 64),
+        ("delta", &["--codec", "delta"], "delta", 64),
+        (
+            "delta32",
+            &["--codec", "delta", "--block-size", "32"],
+            "delta",
+            32,
+        ),
+    ];
+    for (name, options, codec, block_size) in variants {
+        let cache = dir.path().join(format!("{name}.nodecache"));
+        let build = || {
+            index_nodes(&fixture, &cache)
+                .args(["--layout", "compressed"])
+                .args(options)
+                .output()
+                .unwrap()
+        };
+        let built = build();
+        assert!(built.status.success(), "{name}: {:?}", events(&built));
+        let build_events = events(&built);
+        assert_eq!(phases(&build_events), ["indexing_nodes"], "{name}");
+        let report = build_events.last().unwrap()["node_cache"].clone();
+        assert_eq!(
+            (&report["format_version"], &report["layout"]),
+            (&1.into(), &"compressed".into()),
+            "{name}"
+        );
+        assert_eq!(report["codec"], codec, "{name}");
+        assert_eq!(report["block_size"], block_size, "{name}");
+        assert_eq!(report["bytes"], fs::metadata(&cache).unwrap().len());
+        assert!(
+            report["bytes"].as_u64().unwrap() < sparse_report["bytes"].as_u64().unwrap(),
+            "{name}: {report}"
+        );
+        for key in [
+            "node_count",
+            "max_node_id",
+            "input_bytes",
+            "input_sample_digest",
+        ] {
+            assert_eq!(report[key], sparse_report[key], "{name} {key}");
+        }
+        // Deterministic, atomic replacement.
+        let bytes = fs::read(&cache).unwrap();
+        assert!(build().status.success());
+        assert_eq!(bytes, fs::read(&cache).unwrap(), "{name}");
+
+        // --verify reports the same object, read from the file.
+        let verified = index_nodes_verify(&fixture, &cache).output().unwrap();
+        assert!(verified.status.success(), "{name}");
+        assert_eq!(events(&verified).last().unwrap()["node_cache"], report);
+
+        for (work, filters, reference) in &references {
+            let out = work.join(format!("{name}.geojsonl"));
+            let output = convert_plain(&fixture, filters, &out)
+                .arg("--node-cache-file")
+                .arg(&cache)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{name}: {:?}", events(&output));
+            assert_eq!(&sorted_lines(&out), reference, "{name}");
+        }
+
+        // Truncation is caught at open, like the sparse layout.
+        let truncated = dir.path().join("truncated.nodecache");
+        fs::write(&truncated, &bytes[..bytes.len() - 8]).unwrap();
+        let verified = index_nodes_verify(&fixture, &truncated).output().unwrap();
+        let failed = failure(&verified, 1);
+        assert_eq!(failed["code"], "node_cache_unusable", "{name}");
+        assert!(failed["message"].as_str().unwrap().contains("truncated"));
+
+        // A block index entry damaged where the O(1) open check does not
+        // look: the job fails after extraction instead of dropping vertices.
+        let index_offset = u64::from_le_bytes(bytes[192..200].try_into().unwrap()) as usize;
+        let mut damaged = bytes.clone();
+        let entry = index_offset + 20 * 16 + 8;
+        damaged[entry..entry + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let damaged_cache = dir.path().join("damaged.nodecache");
+        fs::write(&damaged_cache, damaged).unwrap();
+        assert!(index_nodes_verify(&fixture, &damaged_cache)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let (work, filters, _) = &references[0];
+        let manifest = work.join(format!("{name}-damaged.json"));
+        let output = convert_plain(&fixture, filters, &work.join("damaged.geojsonl"))
+            .arg("--node-cache-file")
+            .arg(&damaged_cache)
+            .arg("--manifest")
+            .arg(&manifest)
+            .output()
+            .unwrap();
+        let failed = failure(&output, 1);
+        assert_eq!(
+            (&failed["code"], &failed["class"]),
+            (&"node_cache_unusable".into(), &"environment".into()),
+            "{name}"
+        );
+        assert!(failed["message"].as_str().unwrap().contains("corrupt"));
+        assert!(!manifest.exists(), "{name}");
+        assert!(!phases(&events(&output)).contains(&"finalizing_outputs"));
+    }
+
+    // Codec options describe the compressed layout only.
+    for options in [vec!["--codec", "delta"], vec!["--block-size", "32"]] {
+        let target = dir.path().join("never.nodecache");
+        let output = index_nodes(&fixture, &target)
+            .args(&options)
+            .output()
+            .unwrap();
+        let failed = failure(&output, 1);
+        assert_eq!(
+            (&failed["code"], &failed["class"]),
+            (&"indexing_failed".into(), &"input".into()),
+            "{options:?}"
+        );
+        assert!(!target.exists());
+    }
+    let target = dir.path().join("never.nodecache");
+    let output = index_nodes(&fixture, &target)
+        .args(["--layout", "compressed", "--block-size", "5000"])
+        .output()
+        .unwrap();
+    assert_eq!(failure(&output, 1)["class"], "input");
+    assert!(!target.exists());
+    for options in [vec!["--layout", "dense"], vec!["--codec", "zstd"]] {
+        let output = index_nodes(&fixture, &target)
+            .args(&options)
+            .output()
+            .unwrap();
+        assert_eq!(failure(&output, 2)["code"], "invalid_arguments");
+    }
+    let output = index_nodes_verify(&fixture, &sparse)
+        .args(["--layout", "compressed"])
+        .output()
+        .unwrap();
+    assert_eq!(failure(&output, 2)["code"], "invalid_arguments");
+}

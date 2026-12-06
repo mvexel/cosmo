@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use crate::config::NodeCacheMode;
 use crate::sinks::{GeoParquetVersion, OutputFormat};
+use crate::storage::compressed::{Codec, DEFAULT_BLOCK_SIZE};
+use crate::storage::persisted::NodeCacheLayout;
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -25,6 +27,83 @@ pub enum Commands {
     Convert(ConvertArgs),
     /// Validate filter configuration
     Validate(ValidateArgs),
+    /// Build a reusable node cache file for an input (see convert --node-cache-file)
+    IndexNodes(IndexNodesArgs),
+}
+
+#[derive(Args)]
+pub struct IndexNodesArgs {
+    /// Input PBF file; its nodes must be sorted by ID
+    #[arg(short, long, env = "COSMO_INPUT")]
+    pub input: PathBuf,
+
+    /// Node cache file to write (replaced atomically if it exists)
+    #[arg(short, long, required_unless_present = "verify")]
+    pub output: Option<PathBuf>,
+
+    /// Instead of building, check that this node cache file is usable with the input:
+    /// exactly the check `convert --node-cache-file` runs. Writes nothing
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["output", "input_sha256"])]
+    pub verify: Option<PathBuf>,
+
+    /// Number of parallel jobs (default: all cores)
+    #[arg(short, long, env = "COSMO_JOBS")]
+    pub jobs: Option<usize>,
+
+    /// Also record the SHA-256 of the whole input in the cache file (reads the input once more)
+    #[arg(long)]
+    pub input_sha256: bool,
+
+    /// File layout: `sparse` is 16 bytes per node; `compressed` packs nodes in blocks
+    /// (about a third of the size, same lookups results)
+    #[arg(long, value_enum, default_value = "sparse", conflicts_with = "verify")]
+    pub layout: NodeCacheLayoutArg,
+
+    /// Block codec of the compressed layout: `for` (frame of reference, direct access)
+    /// or `delta` (smaller, slower lookups) [default: for]
+    #[arg(long, value_enum, conflicts_with = "verify")]
+    pub codec: Option<NodeCacheCodecArg>,
+
+    /// Nodes per block of the compressed layout [default: 64]
+    #[arg(long, value_name = "NODES", conflicts_with = "verify")]
+    pub block_size: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum NodeCacheLayoutArg {
+    Sparse,
+    Compressed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum NodeCacheCodecArg {
+    For,
+    Delta,
+}
+
+impl IndexNodesArgs {
+    /// The layout to build. `--codec` and `--block-size` describe the
+    /// compressed layout only, so with `--layout sparse` they are refused
+    /// rather than ignored.
+    pub fn build_layout(&self) -> anyhow::Result<NodeCacheLayout> {
+        match self.layout {
+            NodeCacheLayoutArg::Sparse => {
+                if self.codec.is_some() || self.block_size.is_some() {
+                    return Err(crate::failure::input(anyhow::anyhow!(
+                        "CLI: --codec and --block-size need --layout compressed"
+                    )));
+                }
+                Ok(NodeCacheLayout::Sparse)
+            }
+            NodeCacheLayoutArg::Compressed => Ok(NodeCacheLayout::Compressed {
+                codec: match self.codec {
+                    Some(NodeCacheCodecArg::Delta) => Codec::Delta,
+                    Some(NodeCacheCodecArg::For) | None => Codec::For,
+                },
+                block_size: self.block_size.unwrap_or(DEFAULT_BLOCK_SIZE),
+            }),
+        }
+    }
 }
 
 #[derive(Args)]
@@ -59,6 +138,11 @@ pub struct ConvertArgs {
     /// Dense node cache file path
     #[arg(long, env = "COSMO_NODE_CACHE")]
     pub node_cache: Option<PathBuf>,
+
+    /// Read-only node cache file built by `cosmo index-nodes` from this exact input;
+    /// no node cache is built, and the other node cache options are ignored
+    #[arg(long, env = "COSMO_NODE_CACHE_FILE")]
+    pub node_cache_file: Option<PathBuf>,
 
     /// Maximum nodes for dense cache (default: 16B)
     #[arg(long, env = "COSMO_NODE_CACHE_MAX_NODES")]

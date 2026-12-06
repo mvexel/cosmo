@@ -6,6 +6,8 @@ use crate::config::{CompiledConfig, UserMetadataReferences};
 use crate::metadata::MetadataAvailabilitySnapshot;
 use crate::sinks::OutputFormat;
 
+use super::sections::SORT_FEATURE;
+
 pub fn summarize_filters_compiled(config: &CompiledConfig) -> String {
     let table_count = config.tables.len();
     let mut total_cols = 0;
@@ -29,32 +31,60 @@ pub fn output_format_label(format: &OutputFormat) -> &'static str {
     format.metadata().canonical_name
 }
 
+/// Log, once per run, that the header declares the type-then-ID ordering.
+///
+/// Called for header blobs met while reading a whole file, which happens only
+/// when the input has no section index. (osmium and other writers declare the
+/// order as `Sort.Type_then_ID`; there are no per-type sort features.)
 pub fn log_sorted_header(header: &HeaderBlock, logged: &Arc<AtomicBool>) {
-    let mut found = Vec::new();
-    for feature in header.required_features() {
-        let feature_trim = feature.trim();
-        if ["Sort.Nodes", "Sort.Ways", "Sort.Relations"]
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(feature_trim))
-        {
-            found.push(feature_trim.to_string());
-        }
+    if super::sections::declares_sorted(header) && !logged.swap(true, Ordering::SeqCst) {
+        tracing::info!("Input header declares {}.", SORT_FEATURE);
     }
-    for feature in header.optional_features() {
-        let feature_trim = feature.trim();
-        if ["Sort.Nodes", "Sort.Ways", "Sort.Relations"]
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(feature_trim))
-        {
-            found.push(feature_trim.to_string());
+}
+
+/// Wording of [`SortOrderNotice::UnsortedNodeIds`]. No file paths, no figures.
+pub const UNSORTED_NODE_IDS_WARNING: &str = "Input node IDs are not sorted. Processing will be \
+     slower: every pass reads the whole file and the sparse node cache cannot be used. \
+     Sort the input with `osmium sort` to avoid this.";
+
+/// Wording of [`SortOrderNotice::SortedButUndeclared`]. No file paths.
+pub const UNDECLARED_SORT_ORDER_INFO: &str = "Input node IDs are sorted, but the file header \
+     does not declare the type-then-ID sort order, so every pass reads the whole file. \
+     Rewriting the input with `osmium sort` adds the declaration.";
+
+/// What to tell the user about the input's ordering once the node pre-scan
+/// has read every node ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortOrderNotice {
+    /// Node IDs are out of order: a warning.
+    UnsortedNodeIds,
+    /// Node IDs are in order but the header does not say so: informational.
+    SortedButUndeclared,
+}
+
+impl SortOrderNotice {
+    /// `node_ids_sorted` is the pre-scan's finding. An input with a section
+    /// index is declared and laid out in order, so it is never reported; a
+    /// declared input without an index has already been reported by the index.
+    pub fn for_input(
+        node_ids_sorted: bool,
+        has_section_index: bool,
+        header_declares_sorted: bool,
+    ) -> Option<Self> {
+        if !node_ids_sorted {
+            Some(Self::UnsortedNodeIds)
+        } else if !has_section_index && !header_declares_sorted {
+            Some(Self::SortedButUndeclared)
+        } else {
+            None
         }
     }
 
-    if found.is_empty() {
-        return;
-    }
-    if !logged.swap(true, Ordering::SeqCst) {
-        tracing::info!("Detected PBF sort header(s): {}", found.join(", "));
+    pub fn emit(self) {
+        match self {
+            Self::UnsortedNodeIds => tracing::warn!("{}", UNSORTED_NODE_IDS_WARNING),
+            Self::SortedButUndeclared => tracing::info!("{}", UNDECLARED_SORT_ORDER_INFO),
+        }
     }
 }
 
@@ -99,6 +129,36 @@ pub fn user_metadata_warning(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sort_order_notice_covers_each_input_kind() {
+        use SortOrderNotice::*;
+        // Sorted, declared, indexed: silent.
+        assert_eq!(SortOrderNotice::for_input(true, true, true), None);
+        // Sorted and declared, but the index rejected the layout (it warned).
+        assert_eq!(SortOrderNotice::for_input(true, false, true), None);
+        // Sorted but undeclared.
+        assert_eq!(
+            SortOrderNotice::for_input(true, false, false),
+            Some(SortedButUndeclared)
+        );
+        // Unsorted node IDs, whatever the header says.
+        for (indexed, declared) in [(false, false), (false, true), (true, true)] {
+            assert_eq!(
+                SortOrderNotice::for_input(false, indexed, declared),
+                Some(UnsortedNodeIds)
+            );
+        }
+    }
+
+    #[test]
+    fn sort_order_messages_are_path_free_and_quote_no_figures() {
+        for message in [UNSORTED_NODE_IDS_WARNING, UNDECLARED_SORT_ORDER_INFO] {
+            assert!(message.contains("osmium sort"));
+            assert!(!message.contains('/') && !message.contains(".pbf"));
+            assert!(!message.chars().any(|c| c.is_ascii_digit()));
+        }
+    }
 
     #[test]
     fn user_metadata_warning_mentions_stripped_names_when_user_filter_depends_on_them() {

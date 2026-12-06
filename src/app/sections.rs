@@ -14,6 +14,8 @@
 
 use anyhow::{anyhow, Context, Result};
 use osmpbf::{Blob, BlobDecode, BlobReader, BlobType, ByteOffset, HeaderBlock};
+use rayon::iter::Either;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, SeekFrom};
@@ -22,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Header feature that declares the type-then-ID ordering.
-const SORT_FEATURE: &str = "Sort.Type_then_ID";
+pub(crate) const SORT_FEATURE: &str = "Sort.Type_then_ID";
 
 /// Read-buffer size for the header-only walk. A blob header is ~20 bytes and
 /// every blob body is skipped with a seek (which discards the buffer), so a
@@ -32,6 +34,11 @@ const WALK_BUFFER_BYTES: usize = 64;
 /// Evenly spaced blocks decoded in addition to the binary-search probes, to
 /// catch a file whose sort declaration is wrong.
 const SPOT_CHECKS: usize = 16;
+
+/// Consecutive blocks one task of [`SectionIndex::par_blobs`] reads through
+/// one file handle. Small enough to balance work between threads (a planet
+/// has tens of thousands of blocks), large enough to keep reads sequential.
+const PAR_CHUNK_BLOCKS: usize = 8;
 
 /// Element types present in one data block, as a bit set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,11 +50,11 @@ impl Kinds {
     pub(crate) const WAY: Kinds = Kinds(2);
     pub(crate) const RELATION: Kinds = Kinds(4);
 
-    fn has(self, other: Kinds) -> bool {
+    pub(crate) fn has(self, other: Kinds) -> bool {
         self.0 & other.0 != 0
     }
 
-    fn union(self, other: Kinds) -> Kinds {
+    pub(crate) fn union(self, other: Kinds) -> Kinds {
         Kinds(self.0 | other.0)
     }
 
@@ -328,6 +335,23 @@ impl SectionIndex {
         self.sections.relations.clone()
     }
 
+    /// Every data block that can hold an element of one of `kinds`, as
+    /// disjoint ranges in file order. A boundary block shared by two wanted
+    /// sections is listed once.
+    pub(crate) fn blocks_with(&self, kinds: Kinds) -> Vec<Range<usize>> {
+        let mut wanted = Vec::new();
+        if kinds.has(Kinds::NODE) {
+            wanted.push(self.nodes());
+        }
+        if kinds.has(Kinds::WAY) {
+            wanted.push(self.ways());
+        }
+        if kinds.has(Kinds::RELATION) {
+            wanted.push(self.relations());
+        }
+        merge_ranges(wanted)
+    }
+
     /// Byte range of the file covered by a range of data blocks.
     pub(crate) fn byte_range(&self, blocks: &Range<usize>) -> Result<Range<u64>> {
         self.check(blocks)?;
@@ -347,6 +371,38 @@ impl SectionIndex {
         Ok(reader.take(blocks.len()))
     }
 
+    /// Blobs of the given block ranges with their data-block index, read by
+    /// the rayon workers themselves: the ranges are cut into short runs of
+    /// consecutive blocks and each run is read through its own file handle,
+    /// so no thread waits for a shared reader. Blobs arrive in no particular
+    /// order. `ranges` must not overlap (see [`SectionIndex::blocks_with`]),
+    /// or the shared blocks are yielded more than once.
+    pub(crate) fn par_blobs<'a>(
+        &'a self,
+        ranges: &[Range<usize>],
+    ) -> impl ParallelIterator<Item = Result<(usize, Blob)>> + 'a {
+        let chunks: Vec<Range<usize>> = ranges
+            .iter()
+            .flat_map(|range| {
+                range
+                    .clone()
+                    .step_by(PAR_CHUNK_BLOCKS)
+                    .map(move |start| start..(start + PAR_CHUNK_BLOCKS).min(range.end))
+            })
+            .collect();
+        chunks.into_par_iter().flat_map_iter(move |chunk| {
+            let first = chunk.start;
+            match self.blobs(chunk) {
+                Ok(blobs) => Either::Left(
+                    blobs
+                        .enumerate()
+                        .map(move |(i, blob)| Ok((first + i, blob?))),
+                ),
+                Err(error) => Either::Right(std::iter::once(Err(error))),
+            }
+        })
+    }
+
     fn check(&self, blocks: &Range<usize>) -> Result<()> {
         if blocks.start > blocks.end || blocks.end >= self.offsets.len() {
             return Err(anyhow!(
@@ -360,11 +416,41 @@ impl SectionIndex {
     }
 }
 
+/// Union of block ranges as disjoint ranges in ascending order. Empty ranges
+/// are dropped; overlapping and adjacent ones are joined.
+fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.retain(|range| !range.is_empty());
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
 /// Iterator over the blobs of a block range; `Send`, so usable with
 /// `par_bridge()`.
 pub(crate) type SectionBlobs = std::iter::Take<BlobReader<BufReader<File>>>;
 
-fn declares_sorted(header: &HeaderBlock) -> bool {
+/// Whether the file's header declares `Sort.Type_then_ID`. `false` when the
+/// header cannot be read: callers use this for a hint only.
+pub(crate) fn header_declares_sorted(path: &Path) -> bool {
+    let Ok(mut reader) = BlobReader::from_path(path) else {
+        return false;
+    };
+    let Some(Ok(blob)) = reader.next() else {
+        return false;
+    };
+    match blob.decode() {
+        Ok(BlobDecode::OsmHeader(header)) => declares_sorted(&header),
+        _ => false,
+    }
+}
+
+pub(crate) fn declares_sorted(header: &HeaderBlock) -> bool {
     header
         .required_features()
         .iter()
@@ -400,6 +486,8 @@ pub(crate) mod testpbf {
     #[derive(Clone, Debug)]
     pub(crate) enum Elem {
         Node(i64),
+        /// Node id with explicit latitude and longitude, in 1e-7 degrees.
+        NodeAt(i64, i64, i64),
         /// Way id and node refs.
         Way(i64, Vec<i64>),
         /// Multipolygon relation id and its `outer` member way ids.
@@ -460,10 +548,16 @@ pub(crate) mod testpbf {
         // One group per run of same-typed elements, as the format requires.
         let mut start = 0;
         while start < elems.len() {
-            let kind = std::mem::discriminant(&elems[start]);
+            // Both node variants are plain nodes and share a group.
+            let kind_of = |elem: &Elem| match elem {
+                Elem::Node(_) | Elem::NodeAt(..) => 0,
+                Elem::Way(..) => 1,
+                Elem::Relation(..) => 2,
+            };
+            let kind = kind_of(&elems[start]);
             let mut end = start;
             let mut group = Vec::new();
-            while end < elems.len() && std::mem::discriminant(&elems[end]) == kind {
+            while end < elems.len() && kind_of(&elems[end]) == kind {
                 let mut msg = Vec::new();
                 match &elems[end] {
                     Elem::Node(id) => {
@@ -471,6 +565,13 @@ pub(crate) mod testpbf {
                         // 1e-7 degree units with the default granularity.
                         field_varint(&mut msg, 8, zigzag(*id * 1000));
                         field_varint(&mut msg, 9, zigzag(-*id * 1000));
+                        field_bytes(&mut group, 1, &msg);
+                    }
+                    Elem::NodeAt(id, lat, lon) => {
+                        // Default granularity: 100 nanodegrees per unit.
+                        field_varint(&mut msg, 1, zigzag(*id));
+                        field_varint(&mut msg, 8, zigzag(*lat / 100));
+                        field_varint(&mut msg, 9, zigzag(*lon / 100));
                         field_bytes(&mut group, 1, &msg);
                     }
                     Elem::Way(id, refs) => {
@@ -770,6 +871,87 @@ mod tests {
     }
 
     #[test]
+    fn merged_ranges_are_disjoint_and_sorted() {
+        assert_eq!(merge_ranges(vec![]), Vec::<Range<usize>>::new());
+        assert_eq!(merge_ranges(vec![3..3, 0..0]), Vec::<Range<usize>>::new());
+        assert_eq!(merge_ranges(vec![0..3, 2..5, 4..7]), vec![0..7]);
+        assert_eq!(merge_ranges(vec![0..3, 3..5]), vec![0..5]);
+        assert_eq!(merge_ranges(vec![5..9, 0..3]), vec![0..3, 5..9]);
+        assert_eq!(merge_ranges(vec![0..3, 3..3, 4..7]), vec![0..3, 4..7]);
+        assert_eq!(merge_ranges(vec![0..1, 0..1, 0..1]), vec![0..1]);
+    }
+
+    fn all_kind_sets() -> Vec<Kinds> {
+        (0..8u8).map(Kinds).collect()
+    }
+
+    #[test]
+    fn selected_blocks_cover_wanted_sections_once() {
+        for mixed in [false, true] {
+            let blocks = testpbf::sorted_blocks(50, 23, 9, 8, mixed);
+            let file = testpbf::file(true, &blocks);
+            let index = SectionIndex::build(file.path()).unwrap().unwrap();
+            for kinds in all_kind_sets() {
+                let ranges = index.blocks_with(kinds);
+                let listed: Vec<usize> = ranges.iter().flat_map(|range| range.clone()).collect();
+                let mut expected: Vec<usize> = (0..blocks.len())
+                    .filter(|&block| {
+                        (kinds.has(N) && index.nodes().contains(&block))
+                            || (kinds.has(W) && index.ways().contains(&block))
+                            || (kinds.has(R) && index.relations().contains(&block))
+                    })
+                    .collect();
+                expected.dedup();
+                assert_eq!(listed, expected, "mixed={mixed} kinds={kinds:?}");
+            }
+            assert_eq!(index.blocks_with(NWR), vec![0..blocks.len()]);
+            assert!(index.blocks_with(Kinds::NONE).is_empty());
+            if !mixed {
+                assert_eq!(
+                    index.blocks_with(NR),
+                    vec![index.nodes(), index.relations()]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_blobs_yield_each_selected_block_once() {
+        use std::sync::Mutex;
+        for mixed in [false, true] {
+            // More blocks than one chunk, and a last chunk that is not full.
+            let blocks = testpbf::sorted_blocks(300, 130, 45, 4, mixed);
+            let file = testpbf::file(true, &blocks);
+            let index = SectionIndex::build(file.path()).unwrap().unwrap();
+            for kinds in all_kind_sets() {
+                let ranges = index.blocks_with(kinds);
+                let seen: Mutex<Vec<(usize, Option<u64>)>> = Mutex::new(Vec::new());
+                index
+                    .par_blobs(&ranges)
+                    .try_for_each(|entry| -> Result<()> {
+                        let (block, blob) = entry?;
+                        assert_eq!(blob.get_type(), BlobType::OsmData);
+                        let offset = blob.offset().map(|offset| offset.0);
+                        seen.lock().unwrap().push((block, offset));
+                        Ok(())
+                    })
+                    .unwrap();
+                let mut seen = seen.into_inner().unwrap();
+                seen.sort_unstable();
+                let expected: Vec<(usize, Option<u64>)> = ranges
+                    .iter()
+                    .flat_map(|range| range.clone())
+                    .map(|block| (block, Some(index.offsets[block])))
+                    .collect();
+                assert_eq!(seen, expected, "mixed={mixed} kinds={kinds:?}");
+            }
+            assert!(index
+                .par_blobs(std::slice::from_ref(&(0..blocks.len() + 1)))
+                .any(|entry| entry.is_err()));
+        }
+    }
+
+    #[test]
     fn undeclared_or_misdeclared_files_have_no_index() {
         let sorted = testpbf::sorted_blocks(40, 20, 10, 8, false);
         let file = testpbf::file(false, &sorted);
@@ -823,6 +1005,54 @@ mod tests {
         assert_eq!(index.nodes(), 0..1);
         assert_eq!(index.ways(), 0..1);
         assert_eq!(index.relations(), 0..1);
+    }
+
+    /// Timing aid, not a test: compares one reader feeding the workers
+    /// (`par_bridge`) with workers reading their own blobs (`par_blobs`), with
+    /// and without decoding. `COSMO_SECTIONS_BENCH=<sorted.osm.pbf> cargo test
+    /// --release read_bench -- --ignored --nocapture`; `RAYON_NUM_THREADS`
+    /// sets the thread count.
+    #[test]
+    #[ignore]
+    fn read_bench() {
+        let Some(path) = std::env::var_os("COSMO_SECTIONS_BENCH") else {
+            return;
+        };
+        let index = SectionIndex::build(Path::new(&path)).unwrap().unwrap();
+        let all = 0..index.data_blocks() as usize;
+        let megabytes = {
+            let bytes = index.byte_range(&all).unwrap();
+            (bytes.end - bytes.start) as f64 / (1024.0 * 1024.0)
+        };
+        let work = |blob: &Blob, decode: bool| {
+            if decode {
+                blob.to_primitiveblock().unwrap();
+            }
+        };
+        for round in 0..3 {
+            for decode in [false, true] {
+                let started = Instant::now();
+                index
+                    .blobs(all.clone())
+                    .unwrap()
+                    .par_bridge()
+                    .for_each(|blob| work(&blob.unwrap(), decode));
+                let serial = started.elapsed().as_secs_f64();
+
+                let started = Instant::now();
+                index
+                    .par_blobs(std::slice::from_ref(&all))
+                    .for_each(|entry| work(&entry.unwrap().1, decode));
+                let parallel = started.elapsed().as_secs_f64();
+                println!(
+                    "round {round} decode={decode}: one reader {:.0} MB/s ({serial:.2}s), \
+                     readers per worker {:.0} MB/s ({parallel:.2}s), {} threads",
+                    megabytes / serial,
+                    megabytes / parallel,
+                    rayon::current_num_threads()
+                );
+            }
+        }
     }
 
     /// Timing aid, not a test: `COSMO_SECTIONS_BENCH=<file.osm.pbf> cargo test

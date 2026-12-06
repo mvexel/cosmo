@@ -81,6 +81,9 @@ impl Diagnostic {
 pub struct Failure {
     class: FailureClass,
     diagnostics: Vec<Diagnostic>,
+    /// Replaces the per-command `failed.code` when the cause, not the stage,
+    /// is what a caller has to act on.
+    code: Option<&'static str>,
     inner: anyhow::Error,
 }
 
@@ -109,6 +112,7 @@ fn mark(class: FailureClass, error: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Failure {
         class,
         diagnostics: Vec::new(),
+        code: None,
         inner: error,
     })
 }
@@ -126,8 +130,30 @@ pub fn config(diagnostic: Diagnostic, error: impl Into<anyhow::Error>) -> anyhow
     anyhow::Error::new(Failure {
         class: FailureClass::Input,
         diagnostics: vec![diagnostic],
+        code: None,
         inner: error.into(),
     })
+}
+
+/// `failed.code` for a persisted node cache file that cannot be used.
+pub const NODE_CACHE_UNUSABLE: &str = "node_cache_unusable";
+
+/// A persisted node cache file that is missing, unreadable, damaged, of an
+/// unsupported version, or built from another input: class `environment`
+/// (the operator provisions it) with its own `failed.code`, because retrying
+/// cannot help until the file is rebuilt.
+pub fn node_cache_unusable(error: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(Failure {
+        class: FailureClass::Environment,
+        diagnostics: Vec::new(),
+        code: Some(NODE_CACHE_UNUSABLE),
+        inner: error.into(),
+    })
+}
+
+/// The `failed.code` this error asks for, if any.
+pub fn code(error: &anyhow::Error) -> Option<&'static str> {
+    find(error).and_then(|failure| failure.code)
 }
 
 /// Name the table for a configuration failure raised where the table is not

@@ -1,0 +1,399 @@
+//! Building a persisted node cache file (`index-nodes`) and converting with
+//! one (`convert --node-cache-file`). The file format and its read-only reader
+//! live in `crate::storage::persisted`.
+
+use anyhow::{anyhow, Context, Result};
+use osmpbf::{Blob, BlobDecode, BlobReader};
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use crate::config::{CompiledConfig, RuntimeConfig};
+use crate::metadata::MetadataAvailability;
+use crate::pipeline::WayStore;
+use crate::storage::compressed::NodeCacheBuilder;
+use crate::storage::persisted::{
+    hex, pack_entry_coords, sha256_file, InputIdentity, NodeCacheInfo, NodeCacheLayout,
+};
+use crate::storage::NodeStoreReader;
+use crate::utils::{CounterKind, ProgressCounter};
+
+use super::cli::ConvertArgs;
+use super::passes::{needs_way_store, pass0_scan_relations, pass2_process, ExtractionInput};
+use super::reporting::log_sorted_header;
+use super::sections::SectionIndex;
+use super::sink_setup::SinkMap;
+
+type BlobIter = Box<dyn Iterator<Item = osmpbf::Result<Blob>> + Send>;
+
+fn require_input(input: &Path) -> Result<()> {
+    if !input.exists() {
+        return Err(crate::failure::environment(anyhow!(
+            "Input PBF file not found: {input:?}\n\
+             Hint: Check the path or set COSMO_INPUT environment variable."
+        )));
+    }
+    Ok(())
+}
+
+/// `index-nodes --verify`: the check `convert --node-cache-file` runs before
+/// a job, and nothing else. Opens both files read-only and writes nothing.
+pub fn verify_node_cache(cache: &Path, input: &Path) -> Result<NodeCacheInfo> {
+    require_input(input)?;
+    let store = NodeStoreReader::open_persisted(cache, input)?;
+    store
+        .persisted_info()
+        .cloned()
+        .context("Node cache: opened store is not a persisted cache")
+}
+
+/// Build a node cache file for `input` in `layout` and publish it at `output`.
+pub fn index_nodes(
+    input: &Path,
+    output: &Path,
+    input_sha256: bool,
+    layout: NodeCacheLayout,
+) -> Result<NodeCacheInfo> {
+    require_input(input)?;
+    if output == Path::new("-") {
+        return Err(crate::failure::input(anyhow!(
+            "A node cache must be written to a file, not stdout"
+        )));
+    }
+    if let (Ok(input), Ok(output)) = (input.canonicalize(), output.canonicalize()) {
+        if input == output {
+            return Err(crate::failure::input(anyhow!(
+                "The node cache must not overwrite the input: {}",
+                output.display()
+            )));
+        }
+    }
+
+    // Taken before the nodes are read: the identity describes the file the
+    // cache is about to be built from.
+    let identity = InputIdentity::of_file(input)?;
+    let mut writer = NodeCacheBuilder::create(output, layout)?;
+
+    // The whole-input digest is independent sequential I/O; run it alongside.
+    let digest_thread = input_sha256.then(|| {
+        let input = input.to_path_buf();
+        std::thread::spawn(move || sha256_file(&input))
+    });
+
+    let sections = SectionIndex::try_build(input);
+    let blobs: BlobIter = match sections.as_ref() {
+        Some(index) => Box::new(
+            index
+                .blobs(index.nodes())
+                .context("Node cache: failed to open the node section")?,
+        ),
+        None => Box::new(BlobReader::from_path(input)?),
+    };
+
+    crate::events::phase("indexing_nodes");
+    let progress = ProgressCounter::new(
+        "Indexing nodes",
+        CounterKind::INDEXED_NODES,
+        None,
+        1_000_000,
+    );
+    write_nodes(blobs, &mut writer, &progress)?;
+    progress.finish();
+
+    let input_sha256 = match digest_thread {
+        Some(thread) => Some(
+            thread
+                .join()
+                .map_err(|_| anyhow!("Node cache: input digest thread panicked"))??,
+        ),
+        None => None,
+    };
+    // A file that changed while it was being read would yield a cache that
+    // matches neither version.
+    if InputIdentity::of_file(input)? != identity {
+        return Err(crate::failure::environment(anyhow!(
+            "Input {} changed while the node cache was being built",
+            input.display()
+        )));
+    }
+    writer.finish(identity, input_sha256)
+}
+
+/// Decode node blocks in parallel and append their nodes in file order.
+fn write_nodes(
+    mut blobs: BlobIter,
+    writer: &mut NodeCacheBuilder,
+    progress: &ProgressCounter,
+) -> Result<()> {
+    let batch_size = rayon::current_num_threads().max(1) * 8;
+    loop {
+        let batch: Vec<Blob> = blobs
+            .by_ref()
+            .take(batch_size)
+            .collect::<osmpbf::Result<_>>()?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        // `collect` keeps the batch order, so nodes are committed in file order.
+        let decoded: Vec<Vec<(u64, i64)>> = batch
+            .par_iter()
+            .map(|blob| -> Result<_> {
+                let mut entries = Vec::new();
+                if let BlobDecode::OsmData(block) = blob.decode()? {
+                    for group in block.groups() {
+                        for node in group.nodes() {
+                            entries.push((
+                                node.id() as u64,
+                                pack_entry_coords(node.lat(), node.lon()),
+                            ));
+                        }
+                        for node in group.dense_nodes() {
+                            entries.push((
+                                node.id() as u64,
+                                pack_entry_coords(node.lat(), node.lon()),
+                            ));
+                        }
+                    }
+                }
+                Ok(entries)
+            })
+            .collect::<Result<_>>()?;
+        for entries in decoded {
+            let count = entries.len() as u64;
+            for (id, packed) in entries {
+                writer.put_packed(id, packed)?;
+            }
+            if count > 0 {
+                progress.inc(count);
+            }
+        }
+    }
+}
+
+/// The machine-readable description of a cache file reported by `index-nodes`.
+pub fn node_cache_report(path: &Path, info: &NodeCacheInfo) -> serde_json::Value {
+    serde_json::json!({
+        "path": path.to_string_lossy(),
+        "bytes": info.file_len,
+        "format_version": info.format_version,
+        "layout": info.layout(),
+        "codec": info.codec(),
+        "block_size": info.block_size(),
+        "node_count": info.node_count,
+        "max_node_id": info.max_node_id,
+        "input_bytes": info.input.len,
+        "input_sample_digest": hex(&info.input.sample_digest),
+        "input_sha256": info.input_sha256.as_ref().map(|digest| hex(digest)),
+    })
+}
+
+/// Open and verify `--node-cache-file`, when given. The caller runs this
+/// before creating any output, so an unusable file fails the run immediately.
+pub fn open_node_cache_file(args: &ConvertArgs) -> Result<Option<NodeStoreReader>> {
+    let Some(path) = args.node_cache_file.as_deref() else {
+        return Ok(None);
+    };
+    let store = NodeStoreReader::open_persisted(path, &args.input)?;
+    if let Some(info) = store.persisted_info() {
+        tracing::info!(
+            "Node cache: persisted file {:?} ({} nodes, max node ID {}, {:.1} GiB, read-only)",
+            path,
+            info.node_count,
+            info.max_node_id,
+            info.file_len as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
+    if args.node_cache_mode.is_some() || args.node_cache.is_some() {
+        tracing::info!(
+            "--node-cache-file is set: --node-cache-mode and --node-cache are ignored, no node cache is built"
+        );
+    }
+    Ok(Some(store))
+}
+
+/// Feature extraction for ways and relations with a persisted node cache:
+/// no pre-scan and no node indexing. Relation processing still needs the
+/// member ways of the selected relations, read from the way section alone
+/// when the input has a section index.
+pub(crate) fn extract_with_node_cache(
+    args: &ConvertArgs,
+    config: Arc<CompiledConfig>,
+    runtime: Arc<RuntimeConfig>,
+    sinks: SinkMap,
+    metadata_availability: Option<Arc<MetadataAvailability>>,
+    node_store: NodeStoreReader,
+) -> Result<HashMap<String, u64>> {
+    let sections = SectionIndex::try_build(&args.input);
+    if let Some(index) = sections.as_ref() {
+        log_sorted_header(index.header(), &Arc::new(AtomicBool::new(false)));
+    }
+    let mut data_blocks = sections.as_ref().map(SectionIndex::data_blocks);
+
+    let mut way_store = WayStore::new();
+    if needs_way_store(&config) {
+        tracing::info!("Pass 0: Scanning relations for member way IDs...");
+        crate::events::phase("scanning_relations");
+        let way_ids = pass0_scan_relations(
+            &args.input,
+            sections.as_ref(),
+            &config,
+            metadata_availability.as_deref(),
+        )?;
+        if !way_ids.is_empty() {
+            let (ways, blocks_read) =
+                collect_relation_ways(&args.input, sections.as_ref(), &way_ids)?;
+            way_store = ways;
+            // Without a section index that was a pass over the whole input.
+            data_blocks = data_blocks.or(Some(blocks_read));
+        }
+        tracing::info!("Indexed {} ways for relation assembly.", way_store.len());
+    }
+
+    tracing::info!("Pass 2: Processing elements (parallel)...");
+    crate::events::phase("extracting_features");
+    let node_store = Arc::new(node_store);
+    let counts = pass2_process(
+        ExtractionInput {
+            path: &args.input,
+            sections: sections.as_ref(),
+            data_blocks,
+        },
+        config,
+        runtime,
+        Arc::clone(&node_store),
+        Arc::new(way_store),
+        sinks,
+        metadata_availability,
+    )?;
+    // A block found corrupt during a lookup answered "not found"; the output
+    // would silently miss coordinates, so the run must not succeed.
+    node_store.check_integrity()?;
+    Ok(counts)
+}
+
+/// Node refs of the ways in `way_ids`, plus the number of data blocks read.
+/// Reads only the way section when there is a section index, else the whole
+/// file; nodes and relations in a block are never iterated.
+fn collect_relation_ways(
+    path: &Path,
+    sections: Option<&SectionIndex>,
+    way_ids: &HashSet<i64>,
+) -> Result<(WayStore, u64)> {
+    let (blobs, total): (BlobIter, Option<u64>) = match sections {
+        Some(index) => {
+            let ways = index.ways();
+            let total = ways.len() as u64;
+            (
+                Box::new(
+                    index
+                        .blobs(ways)
+                        .context("Relation ways: failed to open the way section")?,
+                ),
+                Some(total),
+            )
+        }
+        None => (Box::new(BlobReader::from_path(path)?), None),
+    };
+    let progress = ProgressCounter::new(
+        "Pass 0: relation member ways, blocks",
+        CounterKind::SCANNED_WAY_BLOCKS,
+        total,
+        100,
+    );
+    let blocks_read = AtomicU64::new(0);
+
+    let found = blobs
+        .par_bridge()
+        .try_fold(Vec::new, |mut found, blob| -> Result<_> {
+            if let BlobDecode::OsmData(block) = blob?.decode()? {
+                blocks_read.fetch_add(1, Ordering::Relaxed);
+                progress.inc(1);
+                for group in block.groups() {
+                    for way in group.ways() {
+                        let id = way.id();
+                        if way_ids.contains(&id) {
+                            found.push((id, way.refs().collect::<Vec<i64>>()));
+                        }
+                    }
+                }
+            }
+            Ok(found)
+        })
+        .try_reduce(Vec::new, |mut left, mut right| {
+            left.append(&mut right);
+            Ok(left)
+        })?;
+    progress.finish();
+    Ok((found.into_iter().collect(), blocks_read.into_inner()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::passes::pass1_index_nodes;
+    use crate::app::sections::testpbf;
+    use crate::storage::NodeStoreWriter;
+
+    /// The cache file answers every lookup like the per-run cache, and the
+    /// way-only collection finds the ways pass 1 finds, with and without a
+    /// section index and with boundary blocks that mix element types.
+    #[test]
+    fn cache_file_and_way_collection_match_pass1() {
+        let dir = tempfile::tempdir().unwrap();
+        for (case, (declared, mixed)) in [(true, false), (true, true), (false, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let label = format!("declared={declared} mixed={mixed}");
+            let blocks = testpbf::sorted_blocks(200, 90, 30, 16, mixed);
+            let file = testpbf::file(declared, &blocks);
+            let path = file.path();
+            let sections = SectionIndex::try_build(path);
+            assert_eq!(sections.is_some(), declared, "{label}");
+
+            let cache = dir.path().join(format!("{case}.nodecache"));
+            let info = index_nodes(path, &cache, false, NodeCacheLayout::Sparse).unwrap();
+            assert_eq!(verify_node_cache(&cache, path).unwrap(), info, "{label}");
+            assert_eq!(info.node_count, 200, "{label}");
+            let persisted = NodeStoreReader::open_persisted(&cache, path).unwrap();
+
+            let way_ids: HashSet<i64> = (1..=31).collect();
+            let reference = pass1_index_nodes(
+                path,
+                sections.as_ref(),
+                NodeStoreWriter::new_sparse().unwrap(),
+                false,
+                Some(Arc::new(way_ids.clone())),
+                None,
+            )
+            .unwrap();
+            let (ways, blocks_read) =
+                collect_relation_ways(path, sections.as_ref(), &way_ids).unwrap();
+            assert_eq!(ways, reference.way_store, "{label}");
+            assert_eq!(ways.len(), 31, "{label}");
+            match sections.as_ref() {
+                Some(index) => assert_eq!(blocks_read, index.ways().len() as u64, "{label}"),
+                None => assert_eq!(blocks_read, reference.data_blocks, "{label}"),
+            }
+
+            let reference_nodes = reference.node_store.finalize().unwrap();
+            for id in 0..=201u64 {
+                assert_eq!(persisted.get(id), reference_nodes.get(id), "{label} {id}");
+            }
+            assert!(persisted.get(200).is_some(), "{label}");
+        }
+    }
+
+    #[test]
+    fn index_nodes_refuses_to_overwrite_its_input() {
+        let blocks = testpbf::sorted_blocks(20, 9, 3, 16, false);
+        let file = testpbf::file(true, &blocks);
+        let before = std::fs::read(file.path()).unwrap();
+        let error =
+            index_nodes(file.path(), file.path(), false, NodeCacheLayout::Sparse).unwrap_err();
+        assert!(format!("{error:#}").contains("must not overwrite the input"));
+        assert_eq!(std::fs::read(file.path()).unwrap(), before);
+    }
+}
