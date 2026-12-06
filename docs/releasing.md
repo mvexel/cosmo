@@ -9,7 +9,7 @@
 - Run `just ci` (formatting, Clippy, tests, and example validation).
 - Run `cargo test --release --locked` with the declared minimum Rust version (currently 1.88.0).
 - Check the optimized CLI's `--version` and run a fixture-backed conversion.
-- Review representative benchmark results and their output-equivalence checks before making performance claims.
+- Measure the release against the previous one as described under "Adding a release" in `docs/performance.md`, add its section there, and put the raw results in `docs/benchmarks/<version>/` (rename `docs/benchmarks/unreleased/` and update the links to it). Make no performance claim elsewhere that this document does not support.
 
 ## Finalize on main
 

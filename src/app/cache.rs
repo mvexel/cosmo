@@ -19,7 +19,7 @@ pub(crate) const AUTO_MEMORY_MAX_NODES: u64 = 1_000_000;
 /// same on a relation-heavy one, on an 8-core x86 Linux host; at 0.7 GiB
 /// (Alberta) 1 to 10% less and at 0.4 GiB (Utah) between 6% less and 2% more,
 /// on a 10-core arm64 Mac. Below this floor the two are equal within noise
-/// and sparse is the simpler file. At 24.7 GiB (United States) compact is the
+/// and sparse is the simpler file. At 24.1 GiB (United States) compact is the
 /// only one of the two to finish under a 16 GiB memory limit.
 pub(crate) const AUTO_COMPACT_MIN_SPARSE_BYTES: u64 = 512 * 1024 * 1024;
 
