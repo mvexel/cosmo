@@ -907,7 +907,7 @@ Both give the same output, phases, and counters (`indexed_nodes` counts every
 node read, in either mode). The file's pages are charged to the job that wrote
 it, so the smaller file is also the smaller working set under a memory limit.
 `auto` selects `compact` instead of `sparse` when the sparse file would be
-4 GiB or more (about 268 million nodes), and `sparse` below that; the choice
+512 MiB or more (about 33.5 million nodes), and `sparse` below that; the choice
 depends only on the input, never on the host. Size a memory limit for a
 cache-less job from the mode `auto` will pick: 16 bytes per node for `sparse`,
 about 6 bytes per node for `compact` (measured 5.9 on a United States
