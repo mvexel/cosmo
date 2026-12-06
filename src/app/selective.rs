@@ -49,10 +49,10 @@ use super::cli::{ConvertArgs, SelectiveMode};
 use super::nodeblock::{
     par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable, WayScan, WayScanRequest,
 };
-use super::passes::{block_work, for_each_blob_in_order, needs_way_store, BlockSkipper};
+use super::passes::{decoded_work, for_each_blob_in_order, needs_way_store, BlockSkipper};
 use super::sections::{par_chunks, SectionIndex};
 use super::sink_setup::SinkMap;
-use super::sink_writer::{BlockWork, SinkSender, SinkWriter};
+use super::sink_writer::{SinkSender, SinkWriter};
 
 /// Budgeted bytes per needed node: 8 for its ID, 8 for its coordinates and
 /// one presence bit, rounded up. The scan's ID list, duplicates included,
@@ -1317,24 +1317,22 @@ fn extract(
         &processor.config,
         processor.metadata_availability.as_deref(),
         PrefilterScope::Extraction,
-    );
+    )
+    .borrowing_ways();
     for_each_blob_in_order(index, &contiguous_runs(blocks), first_seq, |seq, blob| {
         output.commit_work(seq, || {
-            let block = match skipper.decode(blob?)? {
-                DecodedBlob::Block(block) => Some(block),
-                // What the processor would have returned for it: no rows.
-                DecodedBlob::Skipped => None,
-                _ => return Err(anyhow!("Needed-nodes extraction: expected an OSMData blob")),
+            let decoded = match skipper.decode(blob?)? {
+                DecodedBlob::Header | DecodedBlob::Unknown(_) => {
+                    return Err(anyhow!("Needed-nodes extraction: expected an OSMData blob"))
+                }
+                decoded => decoded,
             };
             progress.inc(1);
             #[cfg(debug_assertions)]
             crate::events::debug_panic_trigger();
             #[cfg(debug_assertions)]
             crate::oom::debug_trigger();
-            match block {
-                Some(block) => block_work(processor, block),
-                None => Ok(BlockWork::Rows(Vec::new())),
-            }
+            decoded_work(processor, decoded)
         })
     })?;
     progress.finish();

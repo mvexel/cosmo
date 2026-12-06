@@ -39,7 +39,7 @@ fn osmpbf_ways(path: &Path) -> Vec<Result<Vec<MemberWay>, String>> {
     blocks
 }
 
-fn raw_data_blobs(path: &Path) -> Vec<RawBlob> {
+pub(super) fn raw_data_blobs(path: &Path) -> Vec<RawBlob> {
     NodeBlobs::from_path(path)
         .unwrap()
         .filter_map(|blob| match blob.unwrap() {
@@ -118,7 +118,7 @@ fn assert_matches_osmpbf(path: &Path, label: &str) -> (usize, usize) {
     (ways, declined)
 }
 
-fn fixture() -> PathBuf {
+pub(super) fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture/library_square.osm.pbf")
 }
 
@@ -151,7 +151,7 @@ fn info() -> Vec<u8> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Shape {
+pub(super) enum Shape {
     /// id, tags, info, refs: the order every writer uses.
     Usual,
     /// refs first, id last.
@@ -162,7 +162,7 @@ enum Shape {
     WithLocations,
 }
 
-fn way(id: i64, refs: &[i64], shape: Shape) -> Vec<u8> {
+pub(super) fn way(id: i64, refs: &[i64], shape: Shape) -> Vec<u8> {
     let mut msg = Vec::new();
     let refs_field = |msg: &mut Vec<u8>| {
         if !refs.is_empty() {
@@ -192,7 +192,7 @@ fn way(id: i64, refs: &[i64], shape: Shape) -> Vec<u8> {
     msg
 }
 
-fn group_of_ways(ways: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn group_of_ways(ways: &[Vec<u8>]) -> Vec<u8> {
     let mut group = Vec::new();
     for way in ways {
         field_bytes(&mut group, 3, way);
@@ -200,7 +200,7 @@ fn group_of_ways(ways: &[Vec<u8>]) -> Vec<u8> {
     group
 }
 
-fn dense_group(ids: &[i64]) -> Vec<u8> {
+pub(super) fn dense_group(ids: &[i64]) -> Vec<u8> {
     let mut dense = Vec::new();
     field_bytes(&mut dense, 1, &deltas(ids));
     field_bytes(&mut dense, 8, &deltas(ids));
@@ -210,7 +210,7 @@ fn dense_group(ids: &[i64]) -> Vec<u8> {
     group
 }
 
-fn relation_group(id: i64) -> Vec<u8> {
+pub(super) fn relation_group(id: i64) -> Vec<u8> {
     let mut relation = Vec::new();
     field_varint(&mut relation, 1, id as u64);
     field_bytes(&mut relation, 9, &packed([zigzag(5)]));
@@ -219,7 +219,7 @@ fn relation_group(id: i64) -> Vec<u8> {
     group
 }
 
-fn block(groups: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn block(groups: &[Vec<u8>]) -> Vec<u8> {
     let mut block = Vec::new();
     field_bytes(&mut block, 1, &string_table());
     for group in groups {
@@ -230,20 +230,20 @@ fn block(groups: &[Vec<u8>]) -> Vec<u8> {
 }
 
 #[derive(Clone, Copy)]
-enum Packing {
+pub(super) enum Packing {
     Raw,
     Zlib,
     /// zlib without the optional `raw_size` hint.
     ZlibNoSize,
 }
 
-fn zlib(data: &[u8]) -> Vec<u8> {
+pub(super) fn zlib(data: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(data).unwrap();
     encoder.finish().unwrap()
 }
 
-fn pbf(blocks: &[Vec<u8>], packing: Packing) -> tempfile::NamedTempFile {
+pub(super) fn pbf(blocks: &[Vec<u8>], packing: Packing) -> tempfile::NamedTempFile {
     let mut bytes = testpbf::header_blob(false);
     for block in blocks {
         let mut blob = Vec::new();
@@ -691,7 +691,7 @@ fn way_section_costs() {
 // ---- the needed-nodes scan and the reduction of blocks for extraction
 
 /// One table taking ways (and nothing else) with `filter`.
-fn way_config(filter: &str) -> CompiledConfig {
+pub(super) fn way_config(filter: &str) -> CompiledConfig {
     let yaml = format!(
         "tables:\n  t:\n    filter: '{filter}'\n    geometry:\n      node: false\n      \
          way: linestring\n      closed_way: polygon\n    columns:\n      - name: id\n        \
@@ -967,9 +967,9 @@ fn filters_that_require_no_string_are_left_to_osmpbf() {
 
 /// A way of a block with its own string table: id, tag index pairs,
 /// `user_sid`, refs.
-type TaggedWay<'a> = (i64, &'a [(u64, u64)], Option<u64>, &'a [i64]);
+pub(super) type TaggedWay<'a> = (i64, &'a [(u64, u64)], Option<u64>, &'a [i64]);
 
-fn tagged_way((id, tags, user, refs): &TaggedWay<'_>) -> Vec<u8> {
+pub(super) fn tagged_way((id, tags, user, refs): &TaggedWay<'_>) -> Vec<u8> {
     let mut msg = Vec::new();
     field_varint(&mut msg, 1, *id as u64);
     if !tags.is_empty() {
@@ -987,7 +987,7 @@ fn tagged_way((id, tags, user, refs): &TaggedWay<'_>) -> Vec<u8> {
     msg
 }
 
-fn tagged_block(strings: &[&str], groups: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn tagged_block(strings: &[&str], groups: &[Vec<u8>]) -> Vec<u8> {
     let mut table = Vec::new();
     for s in strings {
         field_bytes(&mut table, 1, s.as_bytes());
@@ -1001,7 +1001,7 @@ fn tagged_block(strings: &[&str], groups: &[Vec<u8>]) -> Vec<u8> {
 }
 
 // 0 "", 1 highway, 2 primary, 3 name, 4 alice, 5 primary (again), 6 bob.
-const STRINGS: [&str; 7] = ["", "highway", "primary", "name", "alice", "primary", "bob"];
+pub(super) const STRINGS: [&str; 7] = ["", "highway", "primary", "name", "alice", "primary", "bob"];
 
 fn assert_tagged(blocks: &[Vec<u8>], filter: &str, label: &str) -> Checked {
     let config = way_config(filter);

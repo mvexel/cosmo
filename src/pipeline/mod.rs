@@ -28,9 +28,14 @@ use crate::storage::{nanodegrees_to_degrees, NodeLookup, NodeStoreReader};
 use crate::utils::build_tag_map;
 
 mod prefilter;
+mod way_block;
 mod way_store;
 
 pub use prefilter::{BlockPrefilter, BlockStrings, PrefilterScope};
+pub use way_block::WayBlock;
+pub(crate) use way_block::{
+    BorrowedWay, Span, WayBlockBuffers, WayEntry, DEFAULT_DATE_GRANULARITY,
+};
 
 /// In-memory store mapping way ID → node ref IDs, used for relation assembly.
 pub use way_store::WayStore;
@@ -86,6 +91,11 @@ pub enum BlockPlan {
 
 pub trait BlockProcessor: Send + Sync {
     fn process_block(&self, block: PrimitiveBlock) -> Result<Vec<(String, FeatureRow)>>;
+
+    /// [`Self::process_block`] for a block of ways that was not parsed by
+    /// `osmpbf`: the same rows, counts and observations as for the parsed
+    /// block.
+    fn process_way_block(&self, block: &WayBlock) -> Result<Vec<(String, FeatureRow)>>;
 
     /// Called once per block, before any of its rows are produced.
     fn plan(&self, _block: &PrimitiveBlock) -> BlockPlan {
@@ -147,6 +157,16 @@ impl BlockProcessor for StandardProcessor {
         )
     }
 
+    fn process_way_block(&self, block: &WayBlock) -> Result<Vec<(String, FeatureRow)>> {
+        process_way_block_collect(
+            block,
+            &self.config,
+            &self.runtime,
+            &self.node_store,
+            self.metadata_availability.as_deref(),
+        )
+    }
+
     /// Blocks of relations are processed in parts when some table takes
     /// relations: assembling their geometry is what makes a block slow.
     fn plan(&self, block: &PrimitiveBlock) -> BlockPlan {
@@ -202,6 +222,14 @@ impl BlockProcessor for NodesOnlyProcessor {
             &self.runtime,
             self.metadata_availability.as_deref(),
         )
+    }
+
+    /// No table takes ways: the block is counted and has no rows.
+    fn process_way_block(&self, block: &WayBlock) -> Result<Vec<(String, FeatureRow)>> {
+        self.config
+            .block_prefilter
+            .rules_out_table(block.string_table(), PrefilterScope::Extraction);
+        Ok(Vec::new())
     }
 }
 
@@ -862,6 +890,265 @@ fn skip_ruled_out_block(
     ruled_out
 }
 
+/// A way as extraction reads it, whichever way its block was decoded.
+trait WayElement<'b> {
+    type Tags: Iterator<Item = (&'b str, &'b str)>;
+
+    fn id(&self) -> i64;
+    fn tags(&self) -> Self::Tags;
+    /// The node refs; `buffer` is scratch space they may be decoded into.
+    fn refs<'s>(&'s self, buffer: &'s mut Vec<i64>) -> &'s [i64];
+    fn metadata(&self) -> MetadataFields<'b>;
+}
+
+impl<'b> WayElement<'b> for osmpbf::Way<'b> {
+    type Tags = osmpbf::TagIter<'b>;
+
+    fn id(&self) -> i64 {
+        osmpbf::Way::id(self)
+    }
+
+    fn tags(&self) -> Self::Tags {
+        osmpbf::Way::tags(self)
+    }
+
+    fn refs<'s>(&'s self, buffer: &'s mut Vec<i64>) -> &'s [i64] {
+        buffer.clear();
+        buffer.extend(osmpbf::Way::refs(self));
+        buffer
+    }
+
+    fn metadata(&self) -> MetadataFields<'b> {
+        build_metadata_from_info(osmpbf::Way::id(self), ElementType::Way, &self.info())
+    }
+}
+
+impl<'b> WayElement<'b> for BorrowedWay<'b> {
+    type Tags = way_block::BorrowedTags<'b>;
+
+    fn id(&self) -> i64 {
+        BorrowedWay::id(self)
+    }
+
+    fn tags(&self) -> Self::Tags {
+        BorrowedWay::tags(self)
+    }
+
+    fn refs<'s>(&'s self, _buffer: &'s mut Vec<i64>) -> &'s [i64] {
+        BorrowedWay::refs(self)
+    }
+
+    fn metadata(&self) -> MetadataFields<'b> {
+        BorrowedWay::metadata(self)
+    }
+}
+
+/// What decides the rows of a way, the same for every way of a call.
+#[derive(Clone, Copy)]
+struct WayRules<'a> {
+    config: &'a CompiledConfig,
+    runtime: &'a RuntimeConfig,
+    metadata_availability: Option<&'a MetadataObservations>,
+    /// [`untagged_ways_may_match`] for `config`.
+    untagged_may_match: bool,
+}
+
+/// What processing the ways of a block reuses and accumulates.
+struct WayWork<'n> {
+    /// Consecutive refs are mostly neighbours in the node cache.
+    nodes: NodeLookup<'n>,
+    /// The node refs of the way at hand; one buffer for every way.
+    refs: Vec<i64>,
+    /// Counted per block, added to the run totals once at the end.
+    missing_nodes: MissingNodeCounts,
+}
+
+/// Append the rows of one way: one per way-processing table that selects it
+/// and writes its geometry.
+fn process_way<'b, W: WayElement<'b>>(
+    way: &W,
+    rules: &WayRules<'_>,
+    tag_buffer: &mut TagBuffer<'b>,
+    work: &mut WayWork<'_>,
+    rows: &mut Vec<(String, FeatureRow)>,
+) {
+    let WayRules {
+        config,
+        runtime,
+        metadata_availability,
+        untagged_may_match,
+    } = *rules;
+    let WayWork {
+        nodes,
+        refs: ref_buffer,
+        missing_nodes,
+    } = work;
+    let tag_map = ElementTags::read(tag_buffer, way.tags());
+    if tag_map.is_empty() && !untagged_may_match {
+        return;
+    }
+    let mut metadata: Option<MetadataFields> = None;
+    let mut missing_nodes_counted = false;
+    let mut drop_counted = false;
+
+    for (table_name, table) in &config.tables {
+        if !table.geometry.processes_ways() {
+            continue;
+        }
+
+        let matches_filter = if table.filter_uses_metadata {
+            let metadata_ref =
+                get_or_insert_observed_metadata(&mut metadata, metadata_availability, || {
+                    way.metadata()
+                });
+            table_filter_matches(table, &tag_map, Some(metadata_ref))
+        } else {
+            table_filter_matches(table, &tag_map, None)
+        };
+
+        if !matches_filter {
+            continue;
+        }
+
+        let refs = way.refs(ref_buffer);
+        let ref_count = refs.len();
+        // Sized for the usual case, every node found.
+        let mut coords: Vec<(f64, f64)> = Vec::with_capacity(ref_count);
+        coords.extend(refs.iter().filter_map(|&id| nodes.get(id as u64)));
+
+        if coords.len() < ref_count {
+            static MISSING_NODE_WARNINGS: AtomicU64 = AtomicU64::new(0);
+            let count = MISSING_NODE_WARNINGS.fetch_add(1, Ordering::Relaxed);
+            let missing = ref_count - coords.len();
+            // Once per way, however many tables selected it.
+            if !missing_nodes_counted {
+                missing_nodes_counted = true;
+                missing_nodes.ways_with_missing_nodes += 1;
+                missing_nodes.missing_node_refs += missing as u64;
+            }
+            if count < 5 {
+                tracing::warn!(
+                    "Way {} has {}/{} missing node references",
+                    way.id(),
+                    missing,
+                    ref_count
+                );
+            } else if count == 5 {
+                tracing::warn!(
+                    "Way {} has {}/{} missing node references (suppressing further warnings)",
+                    way.id(),
+                    missing,
+                    ref_count
+                );
+            }
+        }
+        let geometry =
+            match way_geometry(runtime.missing_node_policy, &table.geometry, refs, coords) {
+                WayGeometry::Written(geometry)
+                    if geometry_intersects_bbox(&geometry, runtime.bbox) =>
+                {
+                    geometry
+                }
+                WayGeometry::Withheld(geometry) => {
+                    // Once per way, however many tables selected it.
+                    if !drop_counted && geometry_intersects_bbox(&geometry, runtime.bbox) {
+                        drop_counted = true;
+                        missing_nodes.ways_dropped_missing_nodes += 1;
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+        let row_metadata = if columns_need_metadata(&table.columns) {
+            let metadata_ref =
+                get_or_insert_observed_metadata(&mut metadata, metadata_availability, || {
+                    way.metadata()
+                });
+            Some(metadata_ref)
+        } else {
+            None
+        };
+        let row = build_row(
+            geometry,
+            &tag_map,
+            &table.columns,
+            runtime,
+            row_metadata,
+            Some(refs),
+            config,
+        );
+        rows.push((table_name.clone(), row));
+    }
+}
+
+/// [`process_block_collect`] for a block of ways read without `osmpbf`.
+pub fn process_way_block_collect(
+    block: &WayBlock,
+    config: &CompiledConfig,
+    runtime: &RuntimeConfig,
+    node_store: &NodeStoreReader,
+    metadata_availability: Option<&MetadataAvailability>,
+) -> Result<Vec<(String, FeatureRow)>> {
+    if config
+        .block_prefilter
+        .rules_out_table(block.string_table(), PrefilterScope::Extraction)
+    {
+        observe_skipped_ways(block, config, metadata_availability);
+        return Ok(Vec::new());
+    }
+    let mut rows = Vec::new();
+    // Counted per call and added once, not per element on shared counters.
+    let metadata_observations = metadata_availability.map(|_| MetadataObservations::default());
+    let rules = WayRules {
+        config,
+        runtime,
+        metadata_availability: metadata_observations.as_ref(),
+        untagged_may_match: untagged_ways_may_match(config),
+    };
+    let mut tag_buffer = TagBuffer::new();
+    let mut work = WayWork {
+        nodes: node_store.lookup(),
+        refs: Vec::new(),
+        missing_nodes: MissingNodeCounts::default(),
+    };
+    for way in block.ways() {
+        process_way(&way, &rules, &mut tag_buffer, &mut work, &mut rows);
+    }
+    if let (Some(totals), Some(observations)) = (metadata_availability, &metadata_observations) {
+        totals.record_all(observations);
+    }
+    runtime.missing_nodes.add(work.missing_nodes);
+    Ok(rows)
+}
+
+/// [`observe_skipped_block`] for a block of ways read without `osmpbf`, in
+/// extraction: the metadata of every way is observed while some
+/// way-processing table's filter uses metadata.
+fn observe_skipped_ways(
+    block: &WayBlock,
+    config: &CompiledConfig,
+    metadata_availability: Option<&MetadataAvailability>,
+) {
+    let Some(availability) = metadata_availability else {
+        return;
+    };
+    if availability.is_saturated() {
+        return;
+    }
+    if !config
+        .tables
+        .values()
+        .any(|table| table.filter_uses_metadata && table.geometry.processes_ways())
+    {
+        return;
+    }
+    let observations = MetadataObservations::default();
+    for way in block.ways() {
+        observations.observe(Some(&way.metadata()));
+    }
+    availability.record_all(&observations);
+}
+
 /// The rows of `elements`, which are all or some of the elements of a block
 /// that the block prefilter did not rule out, in their order.
 fn process_elements<'a>(
@@ -884,17 +1171,18 @@ fn process_elements<'a>(
         .tables
         .values()
         .any(|table| table.geometry.node && table.may_match_untagged);
-    let untagged_ways_may_match = config
-        .tables
-        .values()
-        .any(|table| table.geometry.processes_ways() && table.may_match_untagged);
+    let ways = WayRules {
+        config,
+        runtime,
+        metadata_availability,
+        untagged_may_match: untagged_ways_may_match(config),
+    };
     let mut tag_buffer = TagBuffer::new();
-    // Counted per block, added to the run totals once at the end.
-    let mut missing_nodes = MissingNodeCounts::default();
-    // Consecutive refs are mostly neighbours in the node cache.
-    let mut nodes = node_store.lookup();
-    // The node refs of the way at hand; one buffer for every way.
-    let mut refs: Vec<i64> = Vec::new();
+    let mut work = WayWork {
+        nodes: node_store.lookup(),
+        refs: Vec::new(),
+        missing_nodes: MissingNodeCounts::default(),
+    };
 
     for element in elements {
         match element {
@@ -1017,107 +1305,7 @@ fn process_elements<'a>(
                 }
             }
             Element::Way(way) => {
-                let tag_map = ElementTags::read(&mut tag_buffer, way.tags());
-                if tag_map.is_empty() && !untagged_ways_may_match {
-                    continue;
-                }
-                let mut metadata: Option<MetadataFields> = None;
-                let mut missing_nodes_counted = false;
-                let mut drop_counted = false;
-
-                for (table_name, table) in &config.tables {
-                    if !table.geometry.processes_ways() {
-                        continue;
-                    }
-
-                    let matches_filter = if table.filter_uses_metadata {
-                        let metadata_ref = get_or_insert_observed_metadata(
-                            &mut metadata,
-                            metadata_availability,
-                            || build_metadata_from_info(way.id(), ElementType::Way, &way.info()),
-                        );
-                        table_filter_matches(table, &tag_map, Some(metadata_ref))
-                    } else {
-                        table_filter_matches(table, &tag_map, None)
-                    };
-
-                    if !matches_filter {
-                        continue;
-                    }
-
-                    refs.clear();
-                    refs.extend(way.refs());
-                    let ref_count = refs.len();
-                    // Sized for the usual case, every node found.
-                    let mut coords: Vec<(f64, f64)> = Vec::with_capacity(ref_count);
-                    coords.extend(refs.iter().filter_map(|&id| nodes.get(id as u64)));
-
-                    if coords.len() < ref_count {
-                        static MISSING_NODE_WARNINGS: AtomicU64 = AtomicU64::new(0);
-                        let count = MISSING_NODE_WARNINGS.fetch_add(1, Ordering::Relaxed);
-                        let missing = ref_count - coords.len();
-                        // Once per way, however many tables selected it.
-                        if !missing_nodes_counted {
-                            missing_nodes_counted = true;
-                            missing_nodes.ways_with_missing_nodes += 1;
-                            missing_nodes.missing_node_refs += missing as u64;
-                        }
-                        if count < 5 {
-                            tracing::warn!(
-                                "Way {} has {}/{} missing node references",
-                                way.id(),
-                                missing,
-                                ref_count
-                            );
-                        } else if count == 5 {
-                            tracing::warn!(
-                                "Way {} has {}/{} missing node references (suppressing further warnings)",
-                                way.id(), missing, ref_count
-                            );
-                        }
-                    }
-                    let geometry = match way_geometry(
-                        runtime.missing_node_policy,
-                        &table.geometry,
-                        &refs,
-                        coords,
-                    ) {
-                        WayGeometry::Written(geometry)
-                            if geometry_intersects_bbox(&geometry, runtime.bbox) =>
-                        {
-                            geometry
-                        }
-                        WayGeometry::Withheld(geometry) => {
-                            // Once per way, however many tables selected it.
-                            if !drop_counted && geometry_intersects_bbox(&geometry, runtime.bbox) {
-                                drop_counted = true;
-                                missing_nodes.ways_dropped_missing_nodes += 1;
-                            }
-                            continue;
-                        }
-                        _ => continue,
-                    };
-                    let row_metadata = if columns_need_metadata(&table.columns) {
-                        let metadata_ref = get_or_insert_observed_metadata(
-                            &mut metadata,
-                            metadata_availability,
-                            || build_metadata_from_info(way.id(), ElementType::Way, &way.info()),
-                        );
-                        Some(metadata_ref)
-                    } else {
-                        None
-                    };
-                    let row = build_row(
-                        geometry,
-                        &tag_map,
-                        &table.columns,
-                        runtime,
-                        row_metadata,
-                        Some(&refs),
-                        config,
-                    );
-                    rows.push((table_name.clone(), row));
-                }
+                process_way(&way, &ways, &mut tag_buffer, &mut work, &mut rows);
             }
             Element::Relation(rel) => {
                 let tag_map = ElementTags::read(&mut tag_buffer, rel.tags());
@@ -1133,7 +1321,7 @@ fn process_elements<'a>(
                     continue;
                 }
                 // Assemble once per relation, then emit one row per selecting table.
-                let geometry = match build_relation_geometry(&rel, &mut nodes, way_store) {
+                let geometry = match build_relation_geometry(&rel, &mut work.nodes, way_store) {
                     Ok(geometry) => geometry,
                     Err(problem) => {
                         tracing::debug!("Relation {} not assembled: {}", rel.id(), problem);
@@ -1194,7 +1382,7 @@ fn process_elements<'a>(
     if let (Some(totals), Some(observations)) = (metadata_totals, metadata_observations.as_ref()) {
         totals.record_all(observations);
     }
-    runtime.missing_nodes.add(missing_nodes);
+    runtime.missing_nodes.add(work.missing_nodes);
     Ok(rows)
 }
 

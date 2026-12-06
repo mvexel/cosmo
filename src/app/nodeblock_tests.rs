@@ -815,6 +815,8 @@ fn block_outline(block: &PrimitiveBlock) -> Vec<String> {
 fn outline_of(decoded: osmpbf::Result<DecodedBlob>) -> Result<Vec<String>, String> {
     match decoded {
         Ok(DecodedBlob::Block(block)) => Ok(block_outline(&block)),
+        // Only `decode_borrowing_ways` gives one.
+        Ok(DecodedBlob::Ways(_)) => Ok(vec!["way block".to_string()]),
         Ok(DecodedBlob::Skipped) => Ok(vec!["skipped".to_string()]),
         Ok(DecodedBlob::Header) => Ok(vec!["header".to_string()]),
         Ok(DecodedBlob::Unknown(name)) => Ok(vec![format!("unknown {name}")]),
