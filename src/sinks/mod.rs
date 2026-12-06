@@ -135,10 +135,26 @@ pub enum ColumnValue {
 
 pub use crate::config::ColumnType;
 
+/// What a column's source says about how often its values repeat. Known
+/// from the configuration alone, never from the data, so a sink that chooses
+/// an encoding by it writes the same bytes for the same rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cardinality {
+    /// Values may repeat: tags, mappings, constants, expressions and every
+    /// metadata field but the ID.
+    #[default]
+    Repeating,
+    /// A different value in every row, or nearly, by construction: the
+    /// element ID (`meta:id`), and what contains it or is as particular to
+    /// the element (`meta`, `refs`).
+    Distinct,
+}
+
 #[derive(Clone, Debug)]
 pub struct ColumnSpec {
     pub name: String,
     pub col_type: ColumnType,
+    pub cardinality: Cardinality,
 }
 
 #[derive(Clone, Debug)]
@@ -362,10 +378,12 @@ mod tests {
             ColumnSpec {
                 name: "name".to_string(),
                 col_type: ColumnType::String,
+                cardinality: Cardinality::Repeating,
             },
             ColumnSpec {
                 name: "value".to_string(),
                 col_type: ColumnType::Integer,
+                cardinality: Cardinality::Repeating,
             },
         ]
     }

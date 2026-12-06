@@ -149,6 +149,7 @@ impl DataSink for CsvWktSink {
 mod tests {
     use super::*;
     use crate::config::ColumnType;
+    use crate::sinks::Cardinality;
     use geo_types::{LineString, Point, Polygon};
     use serde_json::Map;
     use std::collections::HashMap;
@@ -159,10 +160,12 @@ mod tests {
             ColumnSpec {
                 name: "name".to_string(),
                 col_type: ColumnType::String,
+                cardinality: Cardinality::Repeating,
             },
             ColumnSpec {
                 name: "value".to_string(),
                 col_type: ColumnType::Integer,
+                cardinality: Cardinality::Repeating,
             },
         ]
     }
@@ -306,10 +309,12 @@ mod tests {
             ColumnSpec {
                 name: "name".to_string(),
                 col_type: ColumnType::String,
+                cardinality: Cardinality::Repeating,
             },
             ColumnSpec {
                 name: "missing".to_string(),
                 col_type: ColumnType::String,
+                cardinality: Cardinality::Repeating,
             },
         ];
         let mut sink = CsvWktSink::new(temp_file.path(), columns).unwrap();

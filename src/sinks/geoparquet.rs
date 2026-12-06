@@ -1,6 +1,6 @@
 use super::{
-    BatchEncoder, ColumnSpec, ColumnType, ColumnValue, DataSink, EncodedBatch, EncodedPayload,
-    FeatureRow,
+    BatchEncoder, Cardinality, ColumnSpec, ColumnType, ColumnValue, DataSink, EncodedBatch,
+    EncodedPayload, FeatureRow,
 };
 use anyhow::{anyhow, Context, Result};
 use arrow_array::builder::{BinaryBuilder, StringBuilder};
@@ -15,11 +15,13 @@ use parquet::arrow::arrow_writer::{
     ArrowWriterOptions,
 };
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
-use parquet::basic::{Compression, LogicalType, Repetition, Type as PhysicalType, ZstdLevel};
+use parquet::basic::{
+    Compression, Encoding, LogicalType, Repetition, Type as PhysicalType, ZstdLevel,
+};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
-use parquet::schema::types::{SchemaDescriptor, Type};
+use parquet::schema::types::{ColumnPath, SchemaDescriptor, Type};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::path::Path;
@@ -154,6 +156,9 @@ pub struct GeoParquetSink {
     /// Bit `i` set: `GEOMETRY_TYPE_NAMES[i]` occurs in the output.
     geometry_types: u8,
 }
+
+/// Name of the geometry column.
+const GEOMETRY_COLUMN: &str = "geometry";
 
 /// Pending batches merged at a time; see `compact_pending`.
 const COMPACT_PIECES: usize = 64;
@@ -306,16 +311,13 @@ impl BatchEncoder for GeoParquetEncoder {
     }
 }
 
-/// Arrow schema and Parquet writer options of an output file with at most
-/// `row_group_rows` rows per row group.
-fn writer_options(
+/// Arrow schema and Parquet schema of an output file.
+fn output_schema(
     columns: &[ColumnSpec],
     include_properties: bool,
     version: GeoParquetVersion,
-    compression: ParquetCompression,
-    row_group_rows: usize,
-) -> Result<(Arc<Schema>, ArrowWriterOptions)> {
-    let mut fields = vec![Field::new("geometry", DataType::Binary, false)];
+) -> Result<(Arc<Schema>, SchemaDescriptor)> {
+    let mut fields = vec![Field::new(GEOMETRY_COLUMN, DataType::Binary, false)];
     for col in columns {
         let data_type = match col.col_type {
             ColumnType::String => DataType::Utf8,
@@ -337,7 +339,7 @@ fn writer_options(
     let mut parquet_fields = converted.root_schema().get_fields().to_vec();
     if version == GeoParquetVersion::V2_0 {
         parquet_fields[0] = Arc::new(
-            Type::primitive_type_builder("geometry", PhysicalType::BYTE_ARRAY)
+            Type::primitive_type_builder(GEOMETRY_COLUMN, PhysicalType::BYTE_ARRAY)
                 .with_repetition(Repetition::REQUIRED)
                 .with_logical_type(Some(LogicalType::Geometry {
                     crs: Some(EPSG_4326_PROJJSON.to_owned()),
@@ -350,18 +352,70 @@ fn writer_options(
             .with_fields(parquet_fields)
             .build()?,
     ));
+    Ok((schema, parquet_schema))
+}
+
+/// Parquet writer properties of an output file with at most `row_group_rows`
+/// rows per row group: the page compression and the encoding of each column.
+///
+/// The Parquet writer starts every column chunk with a dictionary and gives
+/// it up for plain values once the dictionary page reaches 1 MiB. That suits
+/// a column whose values repeat (a `highway` or `building` tag: a few dozen
+/// values and one or two bits per row) and it is harmless where they repeat
+/// less (names, timestamps, tag objects: the chunk falls back). For a column
+/// that is different in every row it only costs: every value is hashed into
+/// a dictionary that saves nothing, and a chunk that ends before the limit
+/// (131,072 eight-byte IDs are exactly 1 MiB) is stored as that dictionary
+/// plus an index per row, about a quarter larger than the values alone and
+/// worse for the page compression. So the columns known to be distinct are
+/// written plain: the geometry, and the columns of [`Cardinality::Distinct`].
+///
+/// The choice follows from the configuration, never from the data, so it is
+/// the same for every row group and does not depend on `--jobs`. Plain
+/// values in version 1 data pages are what every Parquet reader reads;
+/// `DELTA_BINARY_PACKED` would make an ID column smaller still (by under 1%
+/// of a file with geometry), which is not worth a file that some readers
+/// reject.
+fn writer_properties(
+    columns: &[ColumnSpec],
+    compression: ParquetCompression,
+    row_group_rows: usize,
+) -> Result<WriterProperties> {
     // The builder panics on a row group size of zero.
     if row_group_rows == 0 {
         return Err(anyhow!("Parquet: a row group holds at least one row"));
     }
-    // `none` uses exactly the writer's default properties.
-    let properties = match compression {
+    let mut properties = match compression {
         ParquetCompression::None => WriterProperties::builder(),
         _ => WriterProperties::builder().set_compression(compression.codec()?),
     }
     .set_max_row_group_size(row_group_rows);
+    let distinct = columns
+        .iter()
+        .filter(|col| col.cardinality == Cardinality::Distinct)
+        .map(|col| col.name.as_str());
+    for name in std::iter::once(GEOMETRY_COLUMN).chain(distinct) {
+        // A path of one part, whatever characters the name has.
+        let path = ColumnPath::new(vec![name.to_owned()]);
+        properties = properties
+            .set_column_dictionary_enabled(path.clone(), false)
+            .set_column_encoding(path, Encoding::PLAIN);
+    }
+    Ok(properties.build())
+}
+
+/// Arrow schema and Parquet writer options of an output file with at most
+/// `row_group_rows` rows per row group.
+fn writer_options(
+    columns: &[ColumnSpec],
+    include_properties: bool,
+    version: GeoParquetVersion,
+    compression: ParquetCompression,
+    row_group_rows: usize,
+) -> Result<(Arc<Schema>, ArrowWriterOptions)> {
+    let (schema, parquet_schema) = output_schema(columns, include_properties, version)?;
     let options = ArrowWriterOptions::new()
-        .with_properties(properties.build())
+        .with_properties(writer_properties(columns, compression, row_group_rows)?)
         .with_parquet_schema(parquet_schema);
     Ok((schema, options))
 }
@@ -1280,6 +1334,7 @@ mod tests {
                 .map(|name| ColumnSpec {
                     name: name.into(),
                     col_type: ColumnType::String,
+                    cardinality: Cardinality::Repeating,
                 })
                 .collect();
             assert!(GeoParquetSink::new_with_properties(file.path(), columns, properties).is_err());
@@ -1330,6 +1385,7 @@ mod tests {
         let spec = |name: &str, col_type| ColumnSpec {
             name: name.to_string(),
             col_type,
+            cardinality: Cardinality::Repeating,
         };
         let columns = vec![
             spec("tags", ColumnType::Json),
@@ -1502,10 +1558,12 @@ mod tests {
             ColumnSpec {
                 name: "name".to_string(),
                 col_type: ColumnType::String,
+                cardinality: Cardinality::Repeating,
             },
             ColumnSpec {
                 name: "population".to_string(),
                 col_type: ColumnType::Integer,
+                cardinality: Cardinality::Repeating,
             },
         ];
 
@@ -1562,6 +1620,7 @@ mod tests {
         let columns = vec![ColumnSpec {
             name: "name".to_string(),
             col_type: ColumnType::String,
+            cardinality: Cardinality::Repeating,
         }];
 
         let mut sink = GeoParquetSink::new(temp_file.path(), columns).unwrap();
@@ -1593,6 +1652,7 @@ mod tests {
         let columns = vec![ColumnSpec {
             name: "highway".to_string(),
             col_type: ColumnType::String,
+            cardinality: Cardinality::Repeating,
         }];
 
         let mut sink = GeoParquetSink::new(temp_file.path(), columns).unwrap();
@@ -1620,6 +1680,7 @@ mod tests {
         let columns = vec![ColumnSpec {
             name: "building".to_string(),
             col_type: ColumnType::String,
+            cardinality: Cardinality::Repeating,
         }];
 
         let mut sink = GeoParquetSink::new(temp_file.path(), columns).unwrap();
@@ -1657,14 +1718,17 @@ mod tests {
             ColumnSpec {
                 name: "name".to_string(),
                 col_type: ColumnType::String,
+                cardinality: Cardinality::Repeating,
             },
             ColumnSpec {
                 name: "population".to_string(),
                 col_type: ColumnType::Integer,
+                cardinality: Cardinality::Repeating,
             },
             ColumnSpec {
                 name: "area".to_string(),
                 col_type: ColumnType::Float,
+                cardinality: Cardinality::Repeating,
             },
         ];
 
@@ -1693,10 +1757,12 @@ mod tests {
             ColumnSpec {
                 name: "name".to_string(),
                 col_type: ColumnType::String,
+                cardinality: Cardinality::Repeating,
             },
             ColumnSpec {
                 name: "population".to_string(),
                 col_type: ColumnType::Integer,
+                cardinality: Cardinality::Repeating,
             },
         ];
 
@@ -1747,6 +1813,7 @@ mod tests {
         let columns = vec![ColumnSpec {
             name: "name".to_string(),
             col_type: ColumnType::String,
+            cardinality: Cardinality::Repeating,
         }];
 
         let mut sink = GeoParquetSink::new(temp_file.path(), columns).unwrap();
@@ -1777,12 +1844,17 @@ mod tests {
         .map(|(name, col_type)| ColumnSpec {
             name: name.to_string(),
             col_type,
+            // As the pipeline declares a `meta:id` column.
+            cardinality: match name {
+                "id" => Cardinality::Distinct,
+                _ => Cardinality::Repeating,
+            },
         })
         .collect()
     }
 
-    /// Rows whose geometry column outgrows a dictionary and a data page
-    /// within one test row group: unique names, a repeated kind, nulls.
+    /// Rows whose geometry column fills several data pages within one test
+    /// row group: unique names, a repeated kind, nulls.
     fn pipeline_row(index: usize) -> FeatureRow {
         let x = index as f64 * 1e-4;
         let points = 40 + (index * 37) % 160;
@@ -1850,7 +1922,8 @@ mod tests {
         writer.close().unwrap();
 
         // The reference has what the tests are about: several row groups,
-        // and a geometry column chunk that left dictionary encoding.
+        // a plain geometry column chunk of several data pages, plain IDs,
+        // and column chunks with a dictionary.
         let reader = SerializedFileReader::new(file.reopen().unwrap()).unwrap();
         let metadata = reader.metadata();
         assert_eq!(
@@ -1858,9 +1931,17 @@ mod tests {
             rows.len().div_ceil(row_group_rows)
         );
         if row_group_rows == 1_000 {
-            let geometry = metadata.row_group(0).column(0);
-            assert!(geometry.dictionary_page_offset().is_some());
+            let group = metadata.row_group(0);
+            let geometry = group.column(0);
+            assert!(geometry.dictionary_page_offset().is_none());
             assert!(geometry.uncompressed_size() > 1 << 20);
+            let dictionary: Vec<bool> = group
+                .columns()
+                .iter()
+                .map(|column| column.dictionary_page_offset().is_some())
+                .collect();
+            // geometry, name, kind, id, height, properties
+            assert_eq!(dictionary, [false, true, true, false, true, true]);
         }
         std::fs::read(file.path()).unwrap()
     }
@@ -1928,6 +2009,317 @@ mod tests {
         }
     }
 
+    // ============================================
+    // Column encodings
+    // ============================================
+
+    /// A column of every type and cardinality, with nulls in each.
+    fn encoding_columns() -> Vec<ColumnSpec> {
+        use Cardinality::{Distinct, Repeating};
+        [
+            ("name", ColumnType::String, Repeating),
+            ("kind", ColumnType::String, Repeating),
+            ("id", ColumnType::Integer, Distinct),
+            ("id.text", ColumnType::String, Distinct),
+            ("levels", ColumnType::Integer, Repeating),
+            ("height", ColumnType::Float, Repeating),
+            ("score", ColumnType::Float, Distinct),
+            ("meta", ColumnType::Json, Distinct),
+            ("tags", ColumnType::Json, Repeating),
+        ]
+        .into_iter()
+        .map(|(name, col_type, cardinality)| ColumnSpec {
+            name: name.to_string(),
+            col_type,
+            cardinality,
+        })
+        .collect()
+    }
+
+    fn encoding_row(index: usize) -> FeatureRow {
+        let mut row = pipeline_row(index);
+        let columns = &mut row.columns;
+        // Some IDs are missing, one repeats, and they are not all ascending.
+        columns.remove("id");
+        if index % 11 != 0 {
+            let id = match index % 50 {
+                7 => -(index as i64),
+                8 => 42,
+                _ => 1_000_000_007 * index as i64,
+            };
+            columns.insert("id".to_string(), ColumnValue::Integer(id));
+        }
+        if index % 7 != 0 {
+            columns.insert(
+                "id.text".to_string(),
+                ColumnValue::String(format!("way/{index}")),
+            );
+        }
+        if index % 2 == 0 {
+            columns.insert(
+                "levels".to_string(),
+                ColumnValue::Integer((index % 5) as i64),
+            );
+        }
+        if index % 3 != 1 {
+            columns.insert(
+                "score".to_string(),
+                ColumnValue::Float(index as f64 * 0.37 - 100.0),
+            );
+        }
+        // A JSON column holds what the pipeline hands it as text.
+        if index % 4 != 0 {
+            columns.insert(
+                "meta".to_string(),
+                ColumnValue::String(format!(r#"{{"id":{index},"version":{}}}"#, index % 9)),
+            );
+        }
+        if index % 5 != 0 {
+            let building = ["yes", "house"][index % 2];
+            columns.insert(
+                "tags".to_string(),
+                ColumnValue::String(format!(r#"{{"building":"{building}"}}"#)),
+            );
+        }
+        row
+    }
+
+    /// The rows as the writer's own default encodings store them, which is
+    /// how every column was written before the encodings followed the
+    /// columns: a dictionary for each column chunk until it is too large.
+    fn write_with_default_encodings(
+        path: &Path,
+        rows: &[FeatureRow],
+        version: GeoParquetVersion,
+        compression: ParquetCompression,
+        row_group_rows: usize,
+    ) {
+        let columns = encoding_columns();
+        let (schema, parquet_schema) = output_schema(&columns, true, version).unwrap();
+        let properties = match compression {
+            ParquetCompression::None => WriterProperties::builder(),
+            _ => WriterProperties::builder().set_compression(compression.codec().unwrap()),
+        }
+        .set_max_row_group_size(row_group_rows)
+        .build();
+        let options = ArrowWriterOptions::new()
+            .with_properties(properties)
+            .with_parquet_schema(parquet_schema);
+        let mut writer =
+            ArrowWriter::try_new_with_options(File::create(path).unwrap(), schema.clone(), options)
+                .unwrap();
+        let encoder = GeoParquetEncoder {
+            schema,
+            columns,
+            include_properties: true,
+        };
+        let mut geometry_types = 0;
+        for chunk in rows.chunks(10_000) {
+            let payload = encoder.encode_rows(chunk).unwrap();
+            geometry_types |= payload.geometry_types;
+            writer.write(&payload.batch).unwrap();
+        }
+        writer.append_key_value_metadata(geo_key_value(version, geometry_types).unwrap());
+        writer.close().unwrap();
+    }
+
+    fn read_all(path: &Path) -> RecordBatch {
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            File::open(path).unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let batches: Vec<RecordBatch> = reader.map(|batch| batch.unwrap()).collect();
+        concat_batches(&batches[0].schema(), &batches).unwrap()
+    }
+
+    /// Encodings of the data pages of a column chunk, and whether it has a
+    /// dictionary page.
+    fn chunk_encodings(
+        reader: &SerializedFileReader<File>,
+        row_group: usize,
+        column: usize,
+    ) -> (BTreeSet<Encoding>, bool) {
+        use parquet::column::page::Page;
+        let group = reader.get_row_group(row_group).unwrap();
+        let mut pages = group.get_column_page_reader(column).unwrap();
+        let mut encodings = BTreeSet::new();
+        let mut dictionary = false;
+        while let Some(page) = pages.get_next_page().unwrap() {
+            match page {
+                Page::DictionaryPage { .. } => dictionary = true,
+                // Version 1 data pages, which every reader reads.
+                Page::DataPage { encoding, .. } => {
+                    encodings.insert(encoding);
+                }
+                Page::DataPageV2 { .. } => panic!("version 2 data page"),
+            }
+        }
+        (encodings, dictionary)
+    }
+
+    #[test]
+    fn distinct_columns_are_plain_and_read_back_as_with_default_encodings() {
+        // Three row groups, the last one partial.
+        const ROWS: usize = 2_600;
+        const GROUP: usize = 1_000;
+        let rows: Vec<FeatureRow> = (0..ROWS).map(encoding_row).collect();
+        let columns = encoding_columns();
+        let plain_columns: Vec<bool> = std::iter::once(true)
+            .chain(
+                columns
+                    .iter()
+                    .map(|column| column.cardinality == Cardinality::Distinct),
+            )
+            .chain([false])
+            .collect();
+
+        for version in [GeoParquetVersion::V1_1, GeoParquetVersion::V2_0] {
+            for compression in [
+                ParquetCompression::None,
+                ParquetCompression::Snappy,
+                ParquetCompression::Zstd(1),
+                ParquetCompression::Zstd(ParquetCompression::DEFAULT_ZSTD_LEVEL),
+                ParquetCompression::Zstd(22),
+            ] {
+                let case = format!("{version:?} {compression}");
+                let before = NamedTempFile::with_suffix(".parquet").unwrap();
+                write_with_default_encodings(before.path(), &rows, version, compression, GROUP);
+                let after = NamedTempFile::with_suffix(".parquet").unwrap();
+                let mut sink = GeoParquetSink::create(
+                    after.path(),
+                    columns.clone(),
+                    true,
+                    version,
+                    compression,
+                    GROUP,
+                )
+                .unwrap();
+                for row in &rows {
+                    sink.add_feature(row.clone()).unwrap();
+                }
+                sink.finish().unwrap();
+
+                // Every value of every column, nulls included, and the
+                // Arrow schema.
+                let (old, new) = (read_all(before.path()), read_all(after.path()));
+                assert_eq!(new.num_rows(), ROWS, "{case}");
+                assert_eq!(new.schema(), old.schema(), "{case}");
+                assert_eq!(new, old, "{case}");
+                for column in new.columns() {
+                    if column.is_nullable() {
+                        assert!(column.null_count() > 0, "{case}");
+                    }
+                    assert!(column.null_count() < ROWS, "{case}");
+                }
+
+                // The same Parquet schema, `geo` metadata, row groups and
+                // column statistics.
+                let old = SerializedFileReader::new(before.reopen().unwrap()).unwrap();
+                let new = SerializedFileReader::new(after.reopen().unwrap()).unwrap();
+                let (old_meta, new_meta) = (old.metadata(), new.metadata());
+                assert_eq!(
+                    new_meta.file_metadata().schema_descr().root_schema(),
+                    old_meta.file_metadata().schema_descr().root_schema(),
+                    "{case}"
+                );
+                assert_eq!(
+                    new_meta.file_metadata().key_value_metadata(),
+                    old_meta.file_metadata().key_value_metadata(),
+                    "{case}"
+                );
+                assert_eq!(geo_metadata(&new)["version"], version.as_str());
+                assert_eq!(new_meta.num_row_groups(), 3, "{case}");
+                assert_eq!(old_meta.num_row_groups(), 3, "{case}");
+                for group in 0..3 {
+                    let (old_group, new_group) =
+                        (old_meta.row_group(group), new_meta.row_group(group));
+                    assert_eq!(new_group.num_rows(), old_group.num_rows(), "{case}");
+                    for (index, plain) in plain_columns.iter().enumerate() {
+                        let (old_chunk, new_chunk) =
+                            (old_group.column(index), new_group.column(index));
+                        let name = new_chunk.column_path().string();
+                        let case = format!("{case}, row group {group}, column {name}");
+                        assert_eq!(new_chunk.statistics(), old_chunk.statistics(), "{case}");
+                        assert_eq!(new_chunk.num_values(), old_chunk.num_values(), "{case}");
+                        assert_eq!(new_chunk.compression(), old_chunk.compression(), "{case}");
+
+                        // Before, every chunk started with a dictionary.
+                        let (_, dictionary) = chunk_encodings(&old, group, index);
+                        assert!(dictionary, "{case}");
+                        // Now only the columns whose values may repeat.
+                        let (encodings, dictionary) = chunk_encodings(&new, group, index);
+                        assert_eq!(dictionary, !plain, "{case}");
+                        let expected = if *plain {
+                            Encoding::PLAIN
+                        } else {
+                            Encoding::RLE_DICTIONARY
+                        };
+                        assert_eq!(encodings, BTreeSet::from([expected]), "{case}");
+                    }
+                }
+                assert_ne!(
+                    std::fs::read(after.path()).unwrap(),
+                    std::fs::read(before.path()).unwrap(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_distinct_column_never_gets_a_dictionary_whatever_the_row_group_size() {
+        // 131,072 eight-byte IDs are exactly the dictionary page limit: with
+        // a dictionary, a row group of that size never left it.
+        let columns = vec![
+            ColumnSpec {
+                name: "id".to_string(),
+                col_type: ColumnType::Integer,
+                cardinality: Cardinality::Distinct,
+            },
+            ColumnSpec {
+                name: "kind".to_string(),
+                col_type: ColumnType::String,
+                cardinality: Cardinality::Repeating,
+            },
+        ];
+        let file = NamedTempFile::with_suffix(".parquet").unwrap();
+        let mut sink = GeoParquetSink::new(file.path(), columns).unwrap();
+        const ROWS: usize = DEFAULT_ROW_GROUP_ROWS + 10;
+        for index in 0..ROWS {
+            let mut columns = HashMap::new();
+            columns.insert("id".to_string(), ColumnValue::Integer(index as i64 * 3));
+            let kind = ["residential", "service"][index % 2].to_string();
+            columns.insert("kind".to_string(), ColumnValue::String(kind));
+            sink.add_feature(FeatureRow {
+                geometry: Point::new(index as f64 * 1e-5, 51.0).into(),
+                columns,
+                extras: Map::new(),
+            })
+            .unwrap();
+        }
+        sink.finish().unwrap();
+        let reader = SerializedFileReader::new(file.reopen().unwrap()).unwrap();
+        assert_eq!(reader.metadata().num_row_groups(), 2);
+        for group in 0..2 {
+            for (column, plain) in [(0, true), (1, true), (2, false)] {
+                let (encodings, dictionary) = chunk_encodings(&reader, group, column);
+                let expected = if plain {
+                    Encoding::PLAIN
+                } else {
+                    Encoding::RLE_DICTIONARY
+                };
+                assert_eq!(encodings, BTreeSet::from([expected]));
+                assert_eq!(dictionary, !plain);
+            }
+        }
+        // Eight bytes a value and nothing else, but for the page headers.
+        let ids = reader.metadata().row_group(0).column(1);
+        let values = DEFAULT_ROW_GROUP_ROWS as i64 * 8;
+        assert!((values..values + values / 100).contains(&ids.uncompressed_size()));
+    }
+
     #[test]
     fn row_group_rows_are_validated() {
         assert_eq!(parse_row_group_rows("1000"), Ok(1_000));
@@ -1978,6 +2370,7 @@ mod tests {
         let columns = vec![ColumnSpec {
             name: "id".to_string(),
             col_type: ColumnType::Integer,
+            cardinality: Cardinality::Repeating,
         }];
         let mut sink = GeoParquetSink::new(file.path(), columns).unwrap();
         let writer = sink.writer.as_ref().unwrap();
