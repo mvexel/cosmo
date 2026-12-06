@@ -317,8 +317,8 @@ fn bench_node_cache_lookups() {
 }
 
 /// Not a test of cosmo: measures whether a coordinate that goes through the
-/// node cache (`f64` from osmpbf, truncated to 1e-7 fixed point, back to
-/// `f64`) equals the `f64` the same node gets when emitted as a point.
+/// node cache (`f64` from the PBF integer, rounded to 1e-7 fixed point, back
+/// to `f64`) equals the `f64` the same node gets when emitted as a point.
 #[test]
 #[ignore = "report; needs COSMO_TEST_PBF; run in release mode"]
 fn report_coordinate_round_trip() {
@@ -327,10 +327,11 @@ fn report_coordinate_round_trip() {
         let mut worst = 0f64;
         let mut examples: Vec<String> = Vec::new();
         let mut off_grid = 0u64;
-        let mut check = |id: i64, nano: i64, direct: f64, axis: &str| {
+        let mut check = |id: i64, nano: i64, axis: &str| {
+            let direct = super::nanodegrees_to_degrees(nano);
             // What pack_coords stores, and what unpack_coords returns.
-            let stored = (direct * super::SCALE_FACTOR) as i32;
-            let cached = stored as f64 / super::SCALE_FACTOR;
+            let stored = super::degrees_to_fixed(direct);
+            let cached = super::fixed_to_degrees(stored);
             off_grid += (nano % 100 != 0) as u64;
             let exact = nano.div_euclid(100);
             let fixed_differs = stored as i64 != exact;
@@ -352,19 +353,19 @@ fn report_coordinate_round_trip() {
             .for_each(|element| match element {
                 Element::Node(node) => {
                     nodes += 1;
-                    check(node.id(), node.nano_lat(), node.lat(), "lat");
-                    check(node.id(), node.nano_lon(), node.lon(), "lon");
+                    check(node.id(), node.nano_lat(), "lat");
+                    check(node.id(), node.nano_lon(), "lon");
                 }
                 Element::DenseNode(node) => {
                     nodes += 1;
-                    check(node.id(), node.nano_lat(), node.lat(), "lat");
-                    check(node.id(), node.nano_lon(), node.lon(), "lon");
+                    check(node.id(), node.nano_lat(), "lat");
+                    check(node.id(), node.nano_lon(), "lon");
                 }
                 _ => {}
             })
             .unwrap();
         println!(
-            "{}: {nodes} nodes, {} coordinates\n  off the 1e-7 grid in the PBF: {off_grid}\n  fixed-point value differs from the PBF integer (truncation): {wrong_fixed}\n  f64 from the cache differs in bits from the f64 of a point feature: {different_f64} ({:.2}%)\n  largest absolute difference: {worst:e} degrees",
+            "{}: {nodes} nodes, {} coordinates\n  off the 1e-7 grid in the PBF: {off_grid}\n  fixed-point value differs from the PBF integer: {wrong_fixed}\n  f64 from the cache differs in bits from the f64 of a point feature: {different_f64} ({:.2}%)\n  largest absolute difference: {worst:e} degrees",
             input.display(),
             nodes * 2,
             different_f64 as f64 * 100.0 / (nodes * 2) as f64

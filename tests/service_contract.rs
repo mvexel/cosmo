@@ -1319,6 +1319,24 @@ fn node_pbf(declare_sorted: bool, blocks: &[&[i64]]) -> Vec<u8> {
 /// [`node_pbf`] followed by one block of ways. Each way is (id, tagged, node
 /// refs); a tagged way carries `highway=road`.
 fn test_pbf(declare_sorted: bool, blocks: &[&[i64]], ways: &[(i64, bool, &[i64])]) -> Vec<u8> {
+    let blocks: Vec<Vec<(i64, i64, i64)>> = blocks
+        .iter()
+        .map(|ids| ids.iter().map(|&id| (id, id * 1000, -id * 1000)).collect())
+        .collect();
+    let blocks: Vec<&[(i64, i64, i64)]> = blocks.iter().map(Vec::as_slice).collect();
+    test_pbf_of(declare_sorted, &blocks, ways, None)
+}
+
+/// [`test_pbf`] with each node given as (id, raw lat, raw lon) and,
+/// optionally, the node blocks' (granularity, lat_offset, lon_offset) in
+/// nanodegrees. Without it the blocks leave the defaults (100, 0, 0), under
+/// which a raw value is in units of 1e-7 degrees.
+fn test_pbf_of(
+    declare_sorted: bool,
+    blocks: &[&[(i64, i64, i64)]],
+    ways: &[(i64, bool, &[i64])],
+    scale: Option<(i64, i64, i64)>,
+) -> Vec<u8> {
     fn varint(out: &mut Vec<u8>, mut value: u64) {
         while value >= 0x80 {
             out.push((value as u8 & 0x7f) | 0x80);
@@ -1354,20 +1372,26 @@ fn test_pbf(declare_sorted: bool, blocks: &[&[i64]], ways: &[(i64, bool, &[i64])
     }
     let mut out = Vec::new();
     blob(&mut out, "OSMHeader", &header);
-    for ids in blocks {
+    for nodes in blocks {
         let mut strings = Vec::new();
         bytes(&mut strings, 1, b"");
         let mut group = Vec::new();
-        for &id in *ids {
+        for &(id, lat, lon) in *nodes {
             let mut node = Vec::new();
             sint(&mut node, 1, id);
-            sint(&mut node, 8, id * 1000);
-            sint(&mut node, 9, -id * 1000);
+            sint(&mut node, 8, lat);
+            sint(&mut node, 9, lon);
             bytes(&mut group, 1, &node);
         }
         let mut block = Vec::new();
         bytes(&mut block, 1, &strings);
         bytes(&mut block, 2, &group);
+        if let Some((granularity, lat_offset, lon_offset)) = scale {
+            for (field, value) in [(17, granularity), (19, lat_offset), (20, lon_offset)] {
+                varint(&mut block, field << 3);
+                varint(&mut block, value as u64);
+            }
+        }
         blob(&mut out, "OSMData", &block);
     }
     if !ways.is_empty() {
@@ -1517,6 +1541,224 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
     let completed = events.last().unwrap();
     assert_eq!(completed["missing_node_refs"].as_u64(), Some(0));
     assert_eq!(completed["ways_with_missing_nodes"].as_u64(), Some(0));
+}
+
+/// Every node as a point and every way as a line; no columns.
+const POINTS_AND_LINES: &str =
+    "tables:\n  features:\n    filter: {}\n    geometry:\n      node: true\n      way: linestring\n    columns: []\n";
+const FINER_THAN_CACHE: &str =
+    "coordinates finer than 1e-7 degrees are rounded for way and relation geometry";
+
+/// The text of the `coordinates` member of each GeoJSONL line: numbers are
+/// written in their shortest form that reads back as the same `f64`, so equal
+/// text is equal bits.
+fn coordinate_texts(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (_, rest) = line.split_once("\"coordinates\":").expect(line);
+            rest.chars()
+                .take_while(|c| "[]-+.,e0123456789".contains(*c))
+                .collect()
+        })
+        .collect()
+}
+
+/// The options of every way node coordinates reach a way: each node cache
+/// mode, the needed-nodes strategy, and a persisted cache.
+fn node_store_options(cache: &Path) -> Vec<Vec<&str>> {
+    vec![
+        vec![],
+        vec!["--selective", "off"],
+        vec!["--selective", "on"],
+        vec!["--selective", "off", "--node-cache-mode", "sparse"],
+        vec!["--selective", "off", "--node-cache-mode", "compact"],
+        vec!["--selective", "off", "--node-cache-mode", "dense"],
+        vec!["--selective", "off", "--node-cache-mode", "memory"],
+        vec!["--node-cache-file", cache.to_str().unwrap()],
+    ]
+}
+
+#[test]
+fn a_node_has_the_same_coordinates_as_a_point_and_as_a_way_vertex() {
+    // (lat, lon) in the PBF's units of 1e-7 degrees, and the text of the
+    // nearest f64 of each. `1e-9 * nanodegrees` is one bit off for most of
+    // these (1e-7 would be written 1.0000000000000001e-7, 40.7127753 as
+    // 40.712775300000004), and truncating into the node cache instead of
+    // rounding would move several by a whole 1e-7.
+    type Node = ((i64, i64), (&'static str, &'static str));
+    let nodes: [Node; 10] = [
+        ((1, -1), ("1e-7", "-1e-7")),
+        ((3, 7), ("3e-7", "7e-7")),
+        ((1_000_000, -1_000_000), ("0.1", "-0.1")),
+        ((3_000_000, 407_127_753), ("0.3", "40.7127753")),
+        ((450_000_000, 1_799_999_999), ("45.0", "179.9999999")),
+        ((-900_000_000, -1_800_000_000), ("-90.0", "-180.0")),
+        ((899_999_999, 0), ("89.9999999", "0.0")),
+        ((0, 1_234_567), ("0.0", "0.1234567")),
+        ((515_073_509, -1_277_583), ("51.5073509", "-0.1277583")),
+        (
+            (-338_688_197, 1_512_092_955),
+            ("-33.8688197", "151.2092955"),
+        ),
+    ];
+    let raw: Vec<(i64, i64, i64)> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, ((lat, lon), _))| (index as i64 + 1, *lat, *lon))
+        .collect();
+    let refs: Vec<i64> = (1..=nodes.len() as i64).collect();
+    let points: Vec<String> = nodes
+        .iter()
+        .map(|(_, (lat, lon))| format!("[{lon},{lat}]"))
+        .collect();
+    let line = format!("[{}]", points.join(","));
+
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), POINTS_AND_LINES);
+    let input = dir.path().join("grid.osm.pbf");
+    fs::write(
+        &input,
+        test_pbf_of(true, &[&raw[..4], &raw[4..]], &[(100, true, &refs)], None),
+    )
+    .unwrap();
+    let cache = dir.path().join("grid.nodecache");
+    let built = index_nodes(&input, &cache).output().unwrap();
+    assert!(built.status.success(), "{:?}", events(&built));
+
+    for (run, options) in node_store_options(&cache).iter().enumerate() {
+        let output = dir.path().join(format!("out-{run}.geojsonl"));
+        let result = convert_plain(&input, &filters, &output)
+            .env_remove("COSMO_SELECTIVE")
+            .args(options)
+            .output()
+            .unwrap();
+        let events = events(&result);
+        assert!(result.status.success(), "{options:?}: {events:?}");
+        let mut expected = points.clone();
+        expected.push(line.clone());
+        assert_eq!(coordinate_texts(&output), expected, "{options:?}");
+        // Default granularity: nothing is rounded, nothing to say.
+        assert!(
+            !events.iter().any(|e| e["fields"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(FINER_THAN_CACHE))),
+            "{options:?}"
+        );
+    }
+}
+
+#[test]
+fn fixture_coordinates_have_at_most_seven_decimals() {
+    const FEATURES: &str = "tables:\n  features:\n    filter: {}\n    geometry:\n      node: true\n      way: linestring\n      closed_way: polygon\n      relation: true\n    columns: []\n";
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), FEATURES);
+    let output = dir.path().join("features.geojsonl");
+    let result = convert_plain(&fixture(), &filters, &output)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", events(&result));
+    let lines = fs::read_to_string(&output).unwrap();
+    let (mut points, mut numbers) = (0, 0);
+    for (line, coordinates) in lines.lines().zip(coordinate_texts(&output)) {
+        points += usize::from(line.contains("\"type\":\"Point\""));
+        for number in coordinates
+            .split(|c| "[],".contains(c))
+            .filter(|n| !n.is_empty())
+        {
+            numbers += 1;
+            // The fixture is nowhere near 0, so no exponent form.
+            let decimals = number.split_once('.').map_or(0, |(_, d)| d.len());
+            assert!(decimals <= 7 && !number.contains('e'), "{number} in {line}");
+        }
+    }
+    assert!(points > 100 && numbers > 2 * points, "{points} {numbers}");
+}
+
+#[test]
+fn coordinates_finer_than_the_node_cache_are_rounded_for_ways_with_one_warning() {
+    // Nanodegrees. Points keep them; way vertices are the nearest 1e-7
+    // degrees (truncation would give 0.1234567, -0.1234567, 1e-7, -1e-7, 1.0).
+    let nodes: [(i64, i64, i64); 3] = [
+        (1, 123_456_751, -123_456_789),
+        (2, 151, -189),
+        (3, 1_000_000_051, 211),
+    ];
+    let points = [
+        "[-0.123456789,0.123456751]",
+        "[-1.89e-7,1.51e-7]",
+        "[2.11e-7,1.000000051]",
+    ];
+    let line = "[[-0.1234568,0.1234568],[-2e-7,2e-7],[2e-7,1.0000001]]";
+
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), POINTS_AND_LINES);
+    let warnings = |events: &[Value]| -> Vec<Value> {
+        events
+            .iter()
+            .filter(|e| {
+                e["fields"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(FINER_THAN_CACHE))
+            })
+            .cloned()
+            .collect()
+    };
+    // The same coordinates at granularity 1, and at the default granularity
+    // with offsets that are not multiples of 100 nanodegrees.
+    let by_offset: Vec<(i64, i64, i64)> = nodes
+        .iter()
+        .map(|&(id, lat, lon)| (id, (lat - 51) / 100, (lon - 11).div_euclid(100)))
+        .collect();
+    assert!(by_offset
+        .iter()
+        .zip(&nodes)
+        .all(|(raw, node)| raw.1 * 100 + 51 == node.1 && raw.2 * 100 + 11 == node.2));
+    let inputs = [
+        ("granularity", nodes.to_vec(), (1, 0, 0)),
+        ("offsets", by_offset, (100, 51, 11)),
+    ];
+    for (name, raw, scale) in inputs {
+        let input = dir.path().join(format!("{name}.osm.pbf"));
+        // Two node blocks: still one warning.
+        fs::write(
+            &input,
+            test_pbf_of(
+                true,
+                &[&raw[..2], &raw[2..]],
+                &[(100, true, &[1, 2, 3])],
+                Some(scale),
+            ),
+        )
+        .unwrap();
+        let cache = dir.path().join(format!("{name}.nodecache"));
+        let built = index_nodes(&input, &cache).output().unwrap();
+        let built_events = events(&built);
+        assert!(built.status.success(), "{built_events:?}");
+        assert_eq!(warnings(&built_events).len(), 1, "{name}: {built_events:?}");
+
+        for (run, options) in node_store_options(&cache).iter().enumerate() {
+            let output = dir.path().join(format!("{name}-{run}.geojsonl"));
+            let result = convert_plain(&input, &filters, &output)
+                .env_remove("COSMO_SELECTIVE")
+                .args(options)
+                .output()
+                .unwrap();
+            let events = events(&result);
+            assert!(result.status.success(), "{name} {options:?}: {events:?}");
+            let mut expected: Vec<&str> = points.to_vec();
+            expected.push(line);
+            assert_eq!(coordinate_texts(&output), expected, "{name} {options:?}");
+
+            // Whoever reads the node coordinates says so, once: with a
+            // persisted cache that was `index-nodes`, above.
+            let seen = warnings(&events);
+            let reads_nodes = !options.contains(&"--node-cache-file");
+            assert_eq!(seen.len(), usize::from(reads_nodes), "{name} {options:?}");
+            assert!(seen.iter().all(|warning| warning["level"] == "WARN"));
+        }
+    }
 }
 
 #[test]

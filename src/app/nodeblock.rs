@@ -180,7 +180,11 @@ impl RawBlob {
     }
 
     /// Call `visit(id, lat, lon)` for every node of this data block, in the
-    /// order and with exactly the values `osmpbf`'s `elements()` yields.
+    /// order `osmpbf`'s `elements()` yields them. `lat` and `lon` are in the
+    /// node caches' units of 1e-7 degrees: `osmpbf`'s `nano_lat()` and
+    /// `nano_lon()` divided by 100, exactly for a block of the default
+    /// granularity and otherwise rounded to the nearest (see
+    /// [`crate::storage::nanodegrees_to_fixed`]).
     ///
     /// Returns `None` when the block has to go through `osmpbf` instead:
     /// nothing reliable was produced and whatever `visit` has seen must be
@@ -188,20 +192,9 @@ impl RawBlob {
     pub(crate) fn decode_nodes(
         &self,
         need_ways: bool,
-        mut visit: impl FnMut(i64, f64, f64),
+        mut visit: impl FnMut(i64, i32, i32),
     ) -> Option<BlockSummary> {
-        self.with_block(|block| {
-            walk_block(
-                block,
-                need_ways,
-                &mut Coordinates {
-                    visit: &mut visit,
-                    granularity: 0,
-                    lat_offset: 0,
-                    lon_offset: 0,
-                },
-            )
-        })
+        self.with_block(|block| walk_block(block, need_ways, &mut Coordinates::new(&mut visit)))
     }
 
     /// Whether the block holds nodes, ways and relations, as `osmpbf`'s
@@ -234,7 +227,7 @@ impl RawBlob {
     /// whatever `visit` has seen must then be discarded.
     pub(crate) fn decode_nodes_and_block(
         &self,
-        mut visit: impl FnMut(i64, f64, f64),
+        mut visit: impl FnMut(i64, i32, i32),
         skip: Option<&dyn Fn(StringTable<'_>) -> bool>,
     ) -> Option<(BlockSummary, Option<PrimitiveBlock>)> {
         if !self.is_data {
@@ -247,16 +240,7 @@ impl RawBlob {
             let mut scratch = cell.try_borrow_mut().ok()?;
             let len = inflate_zlib(data, raw_size, &mut scratch)?;
             let block = scratch.block(len)?;
-            let summary = walk_block(
-                block,
-                false,
-                &mut Coordinates {
-                    visit: &mut visit,
-                    granularity: 0,
-                    lat_offset: 0,
-                    lon_offset: 0,
-                },
-            )?;
+            let summary = walk_block(block, false, &mut Coordinates::new(&mut visit))?;
             let ruled_out = match (skip, StringTable::of_block(block)) {
                 (Some(skip), Some(strings)) => skip(strings),
                 _ => false,
@@ -951,33 +935,73 @@ trait NodeVisitor {
     fn node(&mut self, id: i64, lat: i64, lon: i64);
 }
 
+/// Hands each node to `visit` as `(id, lat, lon)` in the node caches' units
+/// of 1e-7 degrees, computed from the block's integers without going
+/// through `f64`.
 struct Coordinates<'f, F> {
     visit: &'f mut F,
-    granularity: i64,
-    lat_offset: i64,
-    lon_offset: i64,
+    /// How the block's raw values become fixed-point values; see
+    /// [`Coordinates::start`].
+    exact: bool,
+    step: i64,
+    lat_base: i64,
+    lon_base: i64,
 }
 
-impl<F: FnMut(i64, f64, f64)> NodeVisitor for Coordinates<'_, F> {
+impl<'f, F> Coordinates<'f, F> {
+    fn new(visit: &'f mut F) -> Self {
+        Self {
+            visit,
+            exact: true,
+            step: 1,
+            lat_base: 0,
+            lon_base: 0,
+        }
+    }
+}
+
+impl<F: FnMut(i64, i32, i32)> NodeVisitor for Coordinates<'_, F> {
     const COORDINATES: bool = true;
 
     fn start(&mut self, granularity: i64, lat_offset: i64, lon_offset: i64) {
-        self.granularity = granularity;
-        self.lat_offset = lat_offset;
-        self.lon_offset = lon_offset;
+        // A coordinate is `offset + granularity * raw` nanodegrees. When all
+        // three are multiples of 100 (the default is 100, 0, 0) that is
+        // `offset / 100 + granularity / 100 * raw` in units of 1e-7 degrees,
+        // exactly. Otherwise the nanodegrees are rounded to the nearest
+        // 1e-7, and the run says so once. Decided per block, not per node.
+        self.exact =
+            !crate::storage::block_is_finer_than_cache(granularity, lat_offset, lon_offset);
+        if self.exact {
+            self.step = granularity / 100;
+            self.lat_base = lat_offset / 100;
+            self.lon_base = lon_offset / 100;
+        } else {
+            self.step = granularity;
+            self.lat_base = lat_offset;
+            self.lon_base = lon_offset;
+            crate::storage::warn_finer_than_cache();
+        }
     }
 
     #[inline(always)]
     fn node(&mut self, id: i64, lat: i64, lon: i64) {
-        // Exactly osmpbf's `lat()`/`lon()`: integer nanodegrees first (its
-        // release build wraps on overflow), then one multiplication by 1e-9.
-        let nano_lat = self
-            .lat_offset
-            .wrapping_add(self.granularity.wrapping_mul(lat));
-        let nano_lon = self
-            .lon_offset
-            .wrapping_add(self.granularity.wrapping_mul(lon));
-        (self.visit)(id, 1e-9 * nano_lat as f64, 1e-9 * nano_lon as f64);
+        // Wrapping, as osmpbf's release build computes its nanodegrees: a
+        // value that overflows is not a coordinate. What does not fit the
+        // cache's 32 bits saturates.
+        let lat = self.lat_base.wrapping_add(self.step.wrapping_mul(lat));
+        let lon = self.lon_base.wrapping_add(self.step.wrapping_mul(lon));
+        let (lat, lon) = if self.exact {
+            (
+                crate::storage::saturate_fixed(lat),
+                crate::storage::saturate_fixed(lon),
+            )
+        } else {
+            (
+                crate::storage::nanodegrees_to_fixed(lat),
+                crate::storage::nanodegrees_to_fixed(lon),
+            )
+        };
+        (self.visit)(id, lat, lon);
     }
 }
 

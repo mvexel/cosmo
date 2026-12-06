@@ -75,7 +75,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 use super::compressed::{self, Codec, CompressedReader};
-use super::{pack_coords, unpack_coords, SPARSE_ENTRY_SIZE};
+use super::{unpack_coords, SPARSE_ENTRY_SIZE};
 use crate::failure;
 
 const MAGIC: [u8; 8] = *b"COSMONC\0";
@@ -377,8 +377,9 @@ pub(super) fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
 
 /// Coordinates as stored in a sparse entry; lets decoding workers do the
 /// packing before handing entries to the single writer.
+#[cfg(test)]
 pub fn pack_entry_coords(lat: f64, lon: f64) -> i64 {
-    pack_coords(lat, lon)
+    super::pack_coords(lat, lon)
 }
 
 /// The directory a cache file's temporary siblings are created in.

@@ -580,6 +580,35 @@ features and a normal `completed` record. Only truncation inside a blob body is
 detected (class `input`). The service must verify the input's size or digest
 against its source before trusting the result.
 
+## Coordinate precision
+
+Coordinates are converted from the PBF's integers (nanodegrees: `offset +
+granularity x raw`) and never pass through a lossy intermediate:
+
+- A point feature gets the double nearest to its nanodegree value (one
+  correctly rounded division by 1e9).
+- Node caches (every `--node-cache-mode`, a `--node-cache-file`, and the
+  needed-nodes strategy) hold integers in units of 1e-7 degrees, computed from
+  the PBF's integers in integer arithmetic. A way or relation vertex is the
+  double nearest to that value.
+
+At the default granularity (100, with offsets that are multiples of 100
+nanodegrees: every ordinary OSM extract and planet file) both are the double
+nearest to the same decimal number with at most 7 decimals. The same node
+therefore has bit-identical coordinates as a point and as a vertex, and text
+formats write at most 7 decimals.
+
+A block whose granularity or offsets are not multiples of 100 nanodegrees can
+hold coordinates finer than 1e-7 degrees. Point features keep them. For way
+and relation geometry they are rounded to the nearest 1e-7 degrees (a
+coordinate exactly halfway goes away from zero), so a vertex can differ from
+the point feature of the same node by up to 5e-8 degrees. The run that reads
+the node coordinates emits exactly one `WARN` diagnostic whose message contains
+`coordinates finer than 1e-7 degrees are rounded for way and relation
+geometry`: a `convert` that builds its own cache or uses the needed-nodes
+strategy, or the `index-nodes` that builds a persisted cache. A `convert` that
+only opens a `--node-cache-file` does not repeat it.
+
 ## Persisted node cache
 
 A `convert` that extracts ways or relations needs the coordinates of every node

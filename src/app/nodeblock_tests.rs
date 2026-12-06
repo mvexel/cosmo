@@ -9,8 +9,15 @@ use osmpbf::{BlobDecode, Element};
 use std::io::Write;
 use std::path::PathBuf;
 
-/// `(id, lat bits, lon bits)`: coordinates are compared bit for bit.
-type Nodes = Vec<(i64, u64, u64)>;
+/// `(id, lat, lon)`, the coordinates in units of 1e-7 degrees.
+type Nodes = Vec<(i64, i32, i32)>;
+
+/// What a node cache has to hold for `osmpbf`'s integer nanodegrees: the
+/// nearest 1e-7 degrees. For a block of the default granularity the decoder
+/// gets there without the nanodegrees, as `offset / 100 + raw`.
+fn fixed(nano: i64) -> i32 {
+    crate::storage::nanodegrees_to_fixed(nano)
+}
 
 /// What `osmpbf` yields for each data blob of a file.
 fn osmpbf_nodes(path: &Path) -> Vec<Nodes> {
@@ -21,10 +28,10 @@ fn osmpbf_nodes(path: &Path) -> Vec<Nodes> {
             for element in block.elements() {
                 match element {
                     Element::Node(node) => {
-                        nodes.push((node.id(), node.lat().to_bits(), node.lon().to_bits()))
+                        nodes.push((node.id(), fixed(node.nano_lat()), fixed(node.nano_lon())))
                     }
                     Element::DenseNode(node) => {
-                        nodes.push((node.id(), node.lat().to_bits(), node.lon().to_bits()))
+                        nodes.push((node.id(), fixed(node.nano_lat()), fixed(node.nano_lon())))
                     }
                     _ => {}
                 }
@@ -48,9 +55,7 @@ fn raw_data_blobs(path: &Path) -> Vec<RawBlob> {
 
 fn decode(raw: &RawBlob, need_ways: bool) -> Option<(Nodes, BlockSummary)> {
     let mut nodes = Nodes::new();
-    let summary = raw.decode_nodes(need_ways, |id, lat, lon| {
-        nodes.push((id, lat.to_bits(), lon.to_bits()))
-    })?;
+    let summary = raw.decode_nodes(need_ways, |id, lat, lon| nodes.push((id, lat, lon)))?;
     Some((nodes, summary))
 }
 

@@ -1240,10 +1240,16 @@ impl NodeRead<'_> {
             };
             for group in block.groups() {
                 for node in group.nodes() {
-                    nodes.see(node.id() as u64, node.lat(), node.lon());
+                    nodes.see_packed(
+                        node.id() as u64,
+                        crate::storage::packed_node(node.nano_lat(), node.nano_lon()),
+                    );
                 }
                 for node in group.dense_nodes() {
-                    nodes.see(node.id() as u64, node.lat(), node.lon());
+                    nodes.see_packed(
+                        node.id() as u64,
+                        crate::storage::packed_node(node.nano_lat(), node.nano_lon()),
+                    );
                 }
             }
             if let Some((config, runtime)) = emit_nodes {
@@ -1257,8 +1263,8 @@ impl NodeRead<'_> {
         }
 
         let mut kept = 0u64;
-        for (slot, lat, lon) in nodes.hits {
-            kept += u64::from(coords.put_at(slot, lat, lon));
+        for (slot, packed) in nodes.hits {
+            kept += u64::from(coords.put_packed_at(slot, packed));
         }
         if kept > 0 {
             self.progress.inc(kept);
@@ -1351,7 +1357,7 @@ fn contiguous_runs(blocks: &BTreeSet<usize>) -> Vec<Range<usize>> {
 struct BlockNodes<'a> {
     run: NodeIdRun,
     cursor: Cursor<'a>,
-    hits: Vec<(usize, f64, f64)>,
+    hits: Vec<(usize, i64)>,
 }
 
 impl<'a> BlockNodes<'a> {
@@ -1364,10 +1370,16 @@ impl<'a> BlockNodes<'a> {
     }
 
     #[inline]
-    fn see(&mut self, id: u64, lat: f64, lon: f64) {
+    fn see(&mut self, id: u64, lat: i32, lon: i32) {
+        self.see_packed(id, crate::storage::pack_fixed_coords(lat, lon));
+    }
+
+    /// [`Self::see`] for coordinates already packed for the store.
+    #[inline]
+    fn see_packed(&mut self, id: u64, packed: i64) {
         self.run.observe_node_id(id);
         if let Some(slot) = self.cursor.find(id) {
-            self.hits.push((slot, lat, lon));
+            self.hits.push((slot, packed));
         }
     }
 }

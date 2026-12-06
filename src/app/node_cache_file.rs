@@ -14,9 +14,7 @@ use crate::config::{CompiledConfig, RuntimeConfig};
 use crate::metadata::MetadataAvailability;
 use crate::pipeline::WayStore;
 use crate::storage::compressed::NodeCacheBuilder;
-use crate::storage::persisted::{
-    hex, pack_entry_coords, sha256_file, InputIdentity, NodeCacheInfo, NodeCacheLayout,
-};
+use crate::storage::persisted::{hex, sha256_file, InputIdentity, NodeCacheInfo, NodeCacheLayout};
 use crate::storage::NodeStoreReader;
 use crate::utils::{CounterKind, ProgressCounter};
 
@@ -156,7 +154,7 @@ fn write_nodes(
                     if raw.is_data() {
                         entries.reserve(NODE_BLOCK_CAPACITY);
                         let decoded = raw.decode_nodes(false, |id, lat, lon| {
-                            entries.push((id as u64, pack_entry_coords(lat, lon)));
+                            entries.push((id as u64, crate::storage::pack_fixed_coords(lat, lon)));
                         });
                         if decoded.is_some() {
                             return Ok(entries);
@@ -170,13 +168,13 @@ fn write_nodes(
                         for node in group.nodes() {
                             entries.push((
                                 node.id() as u64,
-                                pack_entry_coords(node.lat(), node.lon()),
+                                crate::storage::packed_node(node.nano_lat(), node.nano_lon()),
                             ));
                         }
                         for node in group.dense_nodes() {
                             entries.push((
                                 node.id() as u64,
-                                pack_entry_coords(node.lat(), node.lon()),
+                                crate::storage::packed_node(node.nano_lat(), node.nano_lon()),
                             ));
                         }
                     }
