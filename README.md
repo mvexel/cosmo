@@ -278,6 +278,20 @@ MapRoulette is a platform for creating and managing OSM mapping tasks. Cosmo's `
 
 For asynchronous workers and other automation, see the [versioned subprocess contract](docs/service-contract.md). Use `--json-events` for JSON Lines on stderr (phases, progress counters, diagnostics, and one terminal record) and `convert --manifest PATH` for an atomic completion manifest with per-table feature counts, file sizes and peak memory. A failure record carries a stable code and a class (`input`, `environment`, `internal`) for retry decisions. The contract also covers building and verifying reusable node caches with `cosmo index-nodes`.
 
+## Agent skill
+
+`skills/cosmo-filters` is an [Agent Skill](https://agentskills.io) that teaches a coding agent to write, translate (from Overpass QL) and explain Cosmo filter configurations.
+
+In Claude Code, install it as a plugin from this repository:
+
+```
+/plugin install cosmo-filters --marketplace mvexel/cosmo
+```
+
+On Claude Code older than 2.1.275, use two steps: `/plugin marketplace add mvexel/cosmo`, then `/plugin install cosmo-filters@cosmo`.
+
+For other agents that read Agent Skills, copy the `skills/cosmo-filters` directory into the agent's skills directory.
+
 ## Documentation
 
 - **[Filter YAML Guide](docs/filter_yaml_guide.md)** - Complete reference for filter syntax, mappings, CEL expressions, and examples
