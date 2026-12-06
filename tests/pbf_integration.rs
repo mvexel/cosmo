@@ -1581,7 +1581,8 @@ tables:
 
 /// `fixture/missing_node.osm.pbf`: way 10 references nodes 1, 2, 3, 4 and
 /// way 11 references nodes 4, 5, 400, 700. Nodes 3 and 400 are not in the
-/// file; node 5 really is at lat 0, lon 0.
+/// file; node 5 really is at lat 0, lon 0. Under `--missing-nodes shorten`
+/// both ways are written from the nodes that were found.
 #[test]
 fn missing_way_nodes_are_dropped_the_same_way_by_every_node_cache() {
     let filters_path = write_temp_filters(
@@ -1607,6 +1608,7 @@ tables:
             .arg("-")
             .args(["--format", "geojsonl", "--node-cache-mode", mode])
             .args(["--node-cache-max-nodes", "1000"])
+            .args(["--missing-nodes", "shorten"])
             .arg("--filters")
             .arg(&filters_path)
             .output()

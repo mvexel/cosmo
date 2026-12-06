@@ -236,7 +236,9 @@ fn filters_in(dir: &Path, yaml: &str) -> std::path::PathBuf {
 ///
 /// The fixture has three data blocks, too few for threads to finish them out
 /// of order often, so the same is asked of a generated file with many small
-/// node blocks, where arrival order differs from input order on most runs.
+/// node blocks, where arrival order differs from input order on most runs,
+/// and of a copy of it whose ways miss nodes, under every `--missing-nodes`
+/// policy.
 #[test]
 fn output_bytes_do_not_depend_on_jobs() {
     const FIXTURE_FILTERS: &str = "tables:\n  features:\n    filter: 'natural=tree | highway | building'\n    geometry:\n      node: true\n      way: linestring\n      closed_way: polygon\n      relation: true\n    columns:\n      - name: id\n        source: 'meta:id'\n        type: integer\n";
@@ -265,48 +267,111 @@ fn output_bytes_do_not_depend_on_jobs() {
     let generated = dir.path().join("generated.osm.pbf");
     fs::write(&generated, test_pbf(true, &node_blocks, &ways)).unwrap();
 
-    let inputs = [
+    // The same, with every third way missing a node in the middle and every
+    // tenth left with a single node. Of the others, one in ten is closed
+    // and complete, one in ten closed with a node missing in the middle and
+    // one in ten closed with its closing node missing.
+    let clipped_refs: Vec<Vec<i64>> = (0..200i64)
+        .map(|way| {
+            let (a, b, c) = (1 + way * 7, 2 + way * 11, 3 + way * 13);
+            match (way % 10, way % 3) {
+                (0, _) => vec![800_000 + way, b],
+                (_, 0) => vec![a, 900_000 + way, c],
+                (4, _) => vec![a, b, c, a],
+                (5, _) => vec![a, b, 900_000 + way, c, a],
+                (7, _) => vec![800_000 + way, a, b, c, 800_000 + way],
+                _ => vec![a, b, c],
+            }
+        })
+        .collect();
+    let clipped_ways: Vec<(i64, bool, &[i64])> = clipped_refs
+        .iter()
+        .enumerate()
+        .map(|(index, refs)| (index as i64 + 1, true, refs.as_slice()))
+        .collect();
+    let clipped = dir.path().join("clipped.osm.pbf");
+    fs::write(&clipped, test_pbf(true, &node_blocks, &clipped_ways)).unwrap();
+
+    let everything = dir.path().join("everything.yaml");
+    fs::write(&everything, EVERYTHING).unwrap();
+    let inputs: [(&str, _, _, &[Option<&str>]); 3] = [
         (
             "fixture",
             fixture(),
             filters_in(dir.path(), FIXTURE_FILTERS),
+            &[None],
         ),
-        ("generated", generated, {
-            let path = dir.path().join("everything.yaml");
-            fs::write(&path, EVERYTHING).unwrap();
-            path
-        }),
+        ("generated", generated, everything.clone(), &[None]),
+        (
+            "clipped",
+            clipped,
+            everything,
+            &[Some("shorten"), Some("drop"), Some("drop-areas")],
+        ),
     ];
-    for (name, input, filters) in &inputs {
-        for selective in [None, Some("off"), Some("on")] {
-            for extension in ["geojsonl", "parquet"] {
-                let run = |jobs: &str| {
-                    let output = dir.path().join(format!(
-                        "{name}-{}-j{jobs}.{extension}",
-                        selective.unwrap_or("default")
-                    ));
-                    let mut command = convert_plain(input, filters, &output);
-                    command.env_remove("COSMO_SELECTIVE").args(["--jobs", jobs]);
-                    if let Some(selective) = selective {
-                        command.args(["--selective", selective]);
+    let mut clipped_outputs = Vec::new();
+    for (name, input, filters, policies) in &inputs {
+        for policy in *policies {
+            for selective in [None, Some("off"), Some("on")] {
+                for extension in ["geojsonl", "parquet"] {
+                    let run = |jobs: &str| {
+                        let output = dir.path().join(format!(
+                            "{name}-{}-j{jobs}.{extension}",
+                            selective.unwrap_or("default")
+                        ));
+                        let mut command = convert_plain(input, filters, &output);
+                        command
+                            .env_remove("COSMO_SELECTIVE")
+                            .env_remove("COSMO_MISSING_NODES")
+                            .args(["--jobs", jobs]);
+                        if let Some(selective) = selective {
+                            command.args(["--selective", selective]);
+                        }
+                        if let Some(policy) = policy {
+                            command.args(["--missing-nodes", policy]);
+                        }
+                        let result = command.output().unwrap();
+                        assert!(result.status.success(), "{:?}", events(&result));
+                        let bytes = fs::read(&output).unwrap();
+                        fs::remove_file(&output).unwrap();
+                        bytes
+                    };
+                    let single = run("1");
+                    assert!(!single.is_empty());
+                    for jobs in ["4", "4", "4", "8"] {
+                        assert!(
+                            run(jobs) == single,
+                            "{name} {extension} at --jobs {jobs} differs from --jobs 1 (selective: {selective:?}, missing nodes: {policy:?})"
+                        );
                     }
-                    let result = command.output().unwrap();
-                    assert!(result.status.success(), "{:?}", events(&result));
-                    let bytes = fs::read(&output).unwrap();
-                    fs::remove_file(&output).unwrap();
-                    bytes
-                };
-                let single = run("1");
-                assert!(!single.is_empty());
-                for jobs in ["4", "4", "4", "8"] {
-                    assert!(
-                        run(jobs) == single,
-                        "{name} {extension} at --jobs {jobs} differs from --jobs 1 (selective: {selective:?})"
-                    );
+                    if let Some(policy) = policy {
+                        clipped_outputs.push((*policy, extension, selective, single));
+                    }
                 }
             }
         }
     }
+    // The policy changes the output, and the needed-nodes strategy does not.
+    for (policy, extension, selective, bytes) in &clipped_outputs {
+        let (.., reference) = clipped_outputs
+            .iter()
+            .find(|(p, e, s, _)| p == policy && e == extension && s.is_none())
+            .unwrap();
+        assert!(
+            bytes == reference,
+            "{policy} {extension}: --selective {selective:?} differs from the default"
+        );
+        for (other_policy, .., other) in clipped_outputs
+            .iter()
+            .filter(|(p, e, s, _)| p != policy && e == extension && s == selective)
+        {
+            assert!(
+                bytes != other,
+                "{extension}: {policy} and {other_policy} agree"
+            );
+        }
+    }
+    assert_eq!(clipped_outputs.len(), 3 * 3 * 2);
 }
 
 /// A convert command with no manifest and explicit input/output.
@@ -1438,8 +1503,8 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
     let input = dir.path().join("clipped.osm.pbf");
     let ways: &[(i64, bool, &[i64])] = &[
         (10, true, &[1, 2, 3]),      // complete
-        (11, true, &[1, 99, 2, 98]), // two refs missing: written from nodes 1 and 2
-        (12, true, &[97, 3]),        // one ref missing: one node left, dropped
+        (11, true, &[1, 99, 2, 98]), // two refs missing: nodes 1 and 2 left, withheld
+        (12, true, &[97, 3]),        // one ref missing: one node left, never written
         (13, false, &[96, 95]),      // selected by no table: never looked up
     ];
     fs::write(&input, test_pbf(true, &[&[1, 2], &[3, 4]], ways)).unwrap();
@@ -1472,7 +1537,9 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
     for (run, options) in store_options.iter().enumerate() {
         let outputs = dir.path().join(format!("out-{run}"));
         let manifest = dir.path().join(format!("manifest-{run}.json"));
+        // No `--missing-nodes`: the default policy, `drop`.
         let output = convert_plain(&input, &filters, &outputs)
+            .env_remove("COSMO_MISSING_NODES")
             .args(["--format", "geojsonl", "--manifest"])
             .arg(&manifest)
             .args(*options)
@@ -1485,13 +1552,16 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
         assert_eq!(completed["event"], "completed");
         assert_eq!(completed["ways_with_missing_nodes"], 2, "{options:?}");
         assert_eq!(completed["missing_node_refs"], 3, "{options:?}");
+        // The default policy, recorded; it withholds way 11, which two
+        // tables selected and which counts once.
+        assert_eq!(completed["missing_nodes"], "drop", "{options:?}");
+        assert_eq!(completed["ways_dropped_missing_nodes"], 1, "{options:?}");
         let manifest: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
         assert_eq!(completed, &manifest);
 
-        // Reporting changes nothing about what is written: per table, the
-        // complete way and the shortened one.
+        // Per table, the complete way and nothing else.
         for artifact in completed["artifacts"].as_array().unwrap() {
-            assert_eq!(artifact["features"], 2, "{options:?}");
+            assert_eq!(artifact["features"], 1, "{options:?}");
             let lines = sorted_lines(Path::new(artifact["path"].as_str().unwrap()));
             let lengths: Vec<usize> = lines
                 .iter()
@@ -1500,10 +1570,7 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
                     feature["geometry"]["coordinates"].as_array().unwrap().len()
                 })
                 .collect();
-            assert!(
-                lengths == [2, 3] || lengths == [3, 2],
-                "{options:?}: {lines:?}"
-            );
+            assert_eq!(lengths, [3], "{options:?}: {lines:?}");
         }
 
         let seen = summaries(&events);
@@ -1520,6 +1587,7 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
     // A clean run: both totals present as the number 0, and no summary.
     let manifest = dir.path().join("clean.json");
     let clean = convert(&filters, &dir.path().join("clean"), &manifest)
+        .env_remove("COSMO_MISSING_NODES")
         .output()
         .unwrap();
     let events = events(&clean);
@@ -1527,6 +1595,8 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
     let completed = events.last().unwrap();
     assert_eq!(completed["missing_node_refs"].as_u64(), Some(0));
     assert_eq!(completed["ways_with_missing_nodes"].as_u64(), Some(0));
+    assert_eq!(completed["ways_dropped_missing_nodes"].as_u64(), Some(0));
+    assert_eq!(completed["missing_nodes"], "drop");
     assert!(summaries(&events).is_empty());
     let manifest: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     assert_eq!(completed, &manifest);
@@ -1541,6 +1611,241 @@ fn missing_way_nodes_are_totalled_in_completed_and_summarized_once() {
     let completed = events.last().unwrap();
     assert_eq!(completed["missing_node_refs"].as_u64(), Some(0));
     assert_eq!(completed["ways_with_missing_nodes"].as_u64(), Some(0));
+}
+
+/// `--missing-nodes`: what is written, counted and recorded under each
+/// policy, identically whatever supplies the node coordinates.
+#[test]
+fn missing_nodes_policy_decides_what_is_written_and_is_recorded() {
+    // Open ways as lines and closed ways as polygons in one table, every
+    // way as a centroid in the second, every way as a line in the third.
+    const TABLES: &str = "tables:\n  shapes:\n    filter: 'highway'\n    geometry:\n      way: linestring\n      closed_way: polygon\n    columns:\n      - name: id\n        source: 'meta:id'\n        type: integer\n  centres:\n    filter: 'highway'\n    geometry:\n      way: centroid\n      closed_way: centroid\n    columns:\n      - name: id\n        source: 'meta:id'\n        type: integer\n  lines:\n    filter: 'highway'\n    geometry:\n      way: linestring\n      closed_way: linestring\n    columns:\n      - name: id\n        source: 'meta:id'\n        type: integer\n";
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), TABLES);
+    let input = dir.path().join("clipped.osm.pbf");
+    let ways: &[(i64, bool, &[i64])] = &[
+        (10, true, &[1, 2, 3]),         // complete
+        (11, true, &[1, 99, 2, 98]),    // two refs missing, nodes 1 and 2 left
+        (12, true, &[97, 3]),           // one node left: never written
+        (13, false, &[96, 95]),         // selected by no table: never looked up
+        (14, true, &[1, 2, 4, 1]),      // complete, closed
+        (15, true, &[1, 2, 94, 4, 1]),  // closed, an inner node missing
+        (16, true, &[93, 2, 3, 4, 93]), // closed, its closing node missing
+    ];
+    fs::write(&input, test_pbf(true, &[&[1, 2], &[3, 4]], ways)).unwrap();
+    let cache = dir.path().join("clipped.nodecache");
+    let built = index_nodes(&input, &cache).output().unwrap();
+    assert!(built.status.success(), "{:?}", events(&built));
+
+    // (id, geometry type, number of positions) of each feature of a table.
+    let features = |path: &str| -> Vec<(i64, String, usize)> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let feature: Value = serde_json::from_str(line).unwrap();
+                let geometry = &feature["geometry"];
+                let coordinates = &geometry["coordinates"];
+                let positions = match geometry["type"].as_str().unwrap() {
+                    "Point" => 1,
+                    "Polygon" => coordinates[0].as_array().unwrap().len(),
+                    _ => coordinates.as_array().unwrap().len(),
+                };
+                (
+                    feature["properties"]["id"].as_i64().unwrap(),
+                    geometry["type"].as_str().unwrap().to_owned(),
+                    positions,
+                )
+            })
+            .collect()
+    };
+    let shape = |id: i64, kind: &str, positions: usize| (id, kind.to_owned(), positions);
+
+    let mut outputs_by_store: Vec<(String, Vec<u8>)> = Vec::new();
+    for policy in ["shorten", "drop", "drop-areas"] {
+        for (run, options) in node_store_options(&cache).iter().enumerate() {
+            for (format, by_env) in [("geojsonl", false), ("geojsonl", true), ("parquet", false)] {
+                let outputs = dir.path().join(format!("{policy}-{run}-{format}-{by_env}"));
+                let manifest = dir
+                    .path()
+                    .join(format!("{policy}-{run}-{format}-{by_env}.json"));
+                let mut command = convert_plain(&input, &filters, &outputs);
+                command
+                    .env_remove("COSMO_SELECTIVE")
+                    .env_remove("COSMO_MISSING_NODES")
+                    .args(["--format", format, "--manifest"])
+                    .arg(&manifest)
+                    .args(options);
+                if by_env {
+                    command.env("COSMO_MISSING_NODES", policy);
+                } else {
+                    command.args(["--missing-nodes", policy]);
+                }
+                let output = command.output().unwrap();
+                let events = events(&output);
+                let context = format!("{policy} {options:?} {format}");
+                assert!(output.status.success(), "{context}: {events:?}");
+
+                let completed = events.last().unwrap();
+                assert_eq!(completed["event"], "completed");
+                assert_eq!(completed["missing_nodes"], policy, "{context}");
+                // Counted the same under both policies: ways 11, 12, 15, 16.
+                assert_eq!(completed["ways_with_missing_nodes"], 4, "{context}");
+                assert_eq!(completed["missing_node_refs"], 6, "{context}");
+                // Written by `shorten` and withheld by `drop`: 11, 15, 16; by
+                // `drop-areas`, from the tables that do not take closed ways
+                // as lines: 15, 16.
+                let dropped = match policy {
+                    "drop" => 3,
+                    "drop-areas" => 2,
+                    _ => 0,
+                };
+                assert_eq!(
+                    completed["ways_dropped_missing_nodes"], dropped,
+                    "{context}"
+                );
+                let manifest: Value =
+                    serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+                assert_eq!(completed, &manifest);
+
+                let summary: Vec<&str> = events
+                    .iter()
+                    .filter_map(|e| e["fields"]["message"].as_str())
+                    .filter(|message| message.contains("way(s) reference"))
+                    .collect();
+                assert_eq!(summary.len(), 1, "{context}: {summary:?}");
+                assert!(
+                    summary[0]
+                        .starts_with("4 way(s) reference 6 node(s) that are not in the input"),
+                    "{}",
+                    summary[0]
+                );
+                assert_eq!(
+                    summary[0].contains(
+                        "None of those ways was written (--missing-nodes drop); 3 of them"
+                    ),
+                    policy == "drop",
+                    "{}",
+                    summary[0]
+                );
+                assert_eq!(
+                    summary[0].contains(
+                        "2 of those ways are closed ways that were not written as areas \
+                         (--missing-nodes drop-areas)"
+                    ),
+                    policy == "drop-areas",
+                    "{}",
+                    summary[0]
+                );
+
+                let artifacts = completed["artifacts"].as_array().unwrap();
+                let path_of = |table: &str| {
+                    let artifact = artifacts.iter().find(|a| a["table"] == table).unwrap();
+                    (
+                        artifact["path"].as_str().unwrap().to_owned(),
+                        artifact["features"].as_u64().unwrap(),
+                    )
+                };
+                let (shapes, shape_count) = path_of("shapes");
+                let (centres, centre_count) = path_of("centres");
+                let (lines, line_count) = path_of("lines");
+                // The areas table and the centroid table agree; the table
+                // that takes closed ways as lines differs under `drop-areas`.
+                let (written, written_lines) = match policy {
+                    "drop" => (2, 2),
+                    "drop-areas" => (3, 5),
+                    _ => (5, 5),
+                };
+                assert_eq!(
+                    (shape_count, centre_count, line_count),
+                    (written, written, written_lines),
+                    "{context}"
+                );
+                if format == "geojsonl" {
+                    let expected_shapes = match policy {
+                        "drop" => vec![shape(10, "LineString", 3), shape(14, "Polygon", 4)],
+                        // The open way is shortened; of the closed ways only
+                        // the complete one is written.
+                        "drop-areas" => vec![
+                            shape(10, "LineString", 3),
+                            shape(11, "LineString", 2),
+                            shape(14, "Polygon", 4),
+                        ],
+                        _ => vec![
+                            shape(10, "LineString", 3),
+                            // What is left of each way with missing nodes:
+                            shape(11, "LineString", 2),
+                            shape(14, "Polygon", 4),
+                            // still closed, so a polygon with one corner less;
+                            shape(15, "Polygon", 4),
+                            // no longer closed, so a line.
+                            shape(16, "LineString", 3),
+                        ],
+                    };
+                    assert_eq!(features(&shapes), expected_shapes, "{context}");
+                    let ids: Vec<i64> = features(&centres).iter().map(|f| f.0).collect();
+                    let expected_ids: Vec<i64> = expected_shapes.iter().map(|f| f.0).collect();
+                    assert_eq!(ids, expected_ids, "{context}");
+                    assert!(features(&centres).iter().all(|f| f.1 == "Point"));
+                    // `closed_way: linestring`: `drop-areas` is `shorten`.
+                    let expected_lines = if policy == "drop" {
+                        vec![shape(10, "LineString", 3), shape(14, "LineString", 4)]
+                    } else {
+                        vec![
+                            shape(10, "LineString", 3),
+                            shape(11, "LineString", 2),
+                            shape(14, "LineString", 4),
+                            shape(15, "LineString", 4),
+                            shape(16, "LineString", 3),
+                        ]
+                    };
+                    assert_eq!(features(&lines), expected_lines, "{context}");
+                }
+                if !by_env {
+                    for (table, path) in [
+                        ("shapes", &shapes),
+                        ("centres", &centres),
+                        ("lines", &lines),
+                    ] {
+                        outputs_by_store.push((
+                            format!("{policy} {format} {table}"),
+                            fs::read(path).unwrap(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    // Every policy gives the same bytes with every node cache mode, with the
+    // needed-nodes strategy off and on, and with a persisted cache.
+    assert_eq!(
+        outputs_by_store.len(),
+        3 * node_store_options(&cache).len() * 2 * 3
+    );
+    for (label, bytes) in &outputs_by_store {
+        let (_, first) = outputs_by_store.iter().find(|(l, _)| l == label).unwrap();
+        assert!(bytes == first, "{label} differs between node stores");
+    }
+    // Under `drop-areas` the table of lines is the one `shorten` writes.
+    for format in ["geojsonl", "parquet"] {
+        let of = |policy: &str| {
+            let label = format!("{policy} {format} lines");
+            &outputs_by_store
+                .iter()
+                .find(|(l, _)| *l == label)
+                .unwrap()
+                .1
+        };
+        assert!(of("drop-areas") == of("shorten"), "{format}");
+        assert!(of("drop-areas") != of("drop"), "{format}");
+    }
+
+    // Anything else is rejected by argument parsing.
+    let output = convert_plain(&input, &filters, &dir.path().join("never"))
+        .args(["--missing-nodes", "polygons"])
+        .output()
+        .unwrap();
+    assert_eq!(failure(&output, 2)["code"], "invalid_arguments");
 }
 
 /// Every node as a point and every way as a line; no columns.

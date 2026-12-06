@@ -1088,7 +1088,12 @@ pub(crate) fn log_extraction_summaries(processor: &StandardProcessor) -> Result<
         tracing::warn!("Skipped {} relation(s): {}", count, reason);
     }
     // One summary per run; the per-way warnings above it stop after a few.
-    if let Some(summary) = processor.runtime.missing_nodes.snapshot().summary() {
+    if let Some(summary) = processor
+        .runtime
+        .missing_nodes
+        .snapshot()
+        .summary(processor.runtime.missing_node_policy)
+    {
         tracing::warn!("{}", summary);
     }
     Ok(())

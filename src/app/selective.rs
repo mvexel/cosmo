@@ -2072,7 +2072,10 @@ tables:
             blocks[10].insert(8, node);
         });
         let config = config_with("meta:id<40", false);
-        let runtime = runtime_with(NodeCacheMode::Sparse);
+        let runtime = Arc::new(RuntimeConfig {
+            missing_node_policy: crate::config::MissingNodePolicy::Shorten,
+            ..(*runtime_with(NodeCacheMode::Sparse)).clone()
+        });
 
         // The normal path rejects this input with its sparse cache.
         let indexed = pass1_index_nodes(
@@ -2101,6 +2104,7 @@ tables:
             crate::config::MissingNodeCounts {
                 missing_node_refs: 1,
                 ways_with_missing_nodes: 1,
+                ways_dropped_missing_nodes: 0,
             }
         );
     }
