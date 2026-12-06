@@ -26,7 +26,7 @@ fn finish(&mut self) -> Result<()>;
 ```
 
 That is a complete sink: rows are passed to `add_feature` one at a time on the
-single writer thread, in arrival order.
+single writer thread, in input order.
 
 ### Encoding off the writer thread (optional)
 
@@ -54,8 +54,10 @@ pub trait BatchEncoder: Send + Sync {
   anything that depends on the position in the file (a header, the separator
   between features, row-group boundaries) belongs in `write_encoded`, not in
   the encoder.
-- `EncodedBatch { rows, payload }`: `rows` feeds the per-table feature counts
-  and must be exact. `payload` is `EncodedPayload::Bytes(Vec<u8>)` for text
+- `EncodedBatch { rows, bytes, payload }`: `rows` feeds the per-table feature
+  counts and must be exact. `bytes` is the approximate memory the payload
+  holds; it bounds how much finished output may wait for its turn to be
+  written. `payload` is `EncodedPayload::Bytes(Vec<u8>)` for text
   formats (appended verbatim; `expect_bytes` unwraps it) or
   `EncodedPayload::Other(Box<dyn Any + Send>)` for a sink-private type.
 - `add_feature` must keep working (tests and sinks used without the pipeline

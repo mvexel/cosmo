@@ -43,14 +43,21 @@ impl GeoParquetVersion {
 }
 
 /// Page compression for GeoParquet output (`--parquet-compression`).
-/// The default writes uncompressed pages.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The default is Zstandard level 1: on a United States buildings extract it
+/// made the file 36% smaller than uncompressed at no cost in wall time
+/// (level 3 cost 20 to 30% more time for another 4%).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParquetCompression {
-    #[default]
     None,
     Snappy,
     /// Zstandard at the given level (1-22).
     Zstd(i32),
+}
+
+impl Default for ParquetCompression {
+    fn default() -> Self {
+        Self::Zstd(1)
+    }
 }
 
 impl ParquetCompression {
@@ -357,8 +364,7 @@ impl GeoParquetSink {
                 .with_fields(parquet_fields)
                 .build()?,
         ));
-        // Without `--parquet-compression` these are exactly the default
-        // properties, so default output is unchanged.
+        // `none` uses exactly the writer's default properties.
         let properties = match compression {
             ParquetCompression::None => WriterProperties::builder().build(),
             _ => WriterProperties::builder().set_compression(codec).build(),

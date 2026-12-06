@@ -1020,3 +1020,197 @@ fn damaged_blocks_fail_like_osmpbf() {
         assert!(decoded_outlines(file.path()) == expected, "{label}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// First node ID from the start of a block
+
+/// First ID according to the prefix reader, and according to the full
+/// decoder, for the single block of a file.
+fn first_ids(block: &[u8], packing: Packing) -> (Option<i64>, Option<i64>) {
+    let file = pbf(&[block.to_vec()], packing);
+    let raw = raw_data_blobs(file.path());
+    assert_eq!(raw.len(), 1);
+    let full = decode(&raw[0], false).and_then(|(nodes, _)| nodes.first().map(|node| node.0));
+    (raw[0].first_node_id(), full)
+}
+
+#[test]
+fn first_node_id_matches_the_full_decoder() {
+    // Every node block of the fixture.
+    let mut found = 0;
+    for raw in raw_data_blobs(&fixture()) {
+        let full = decode(&raw, false).and_then(|(nodes, _)| nodes.first().map(|node| node.0));
+        if let Some(first) = raw.first_node_id() {
+            assert_eq!(Some(first), full);
+            found += 1;
+        }
+    }
+    assert!(found > 0);
+
+    let scales = [
+        DEFAULT_SCALE,
+        Scale {
+            granularity: Some(1000),
+            lat_offset: Some(-5),
+            lon_offset: Some(9),
+            scalars_first: true,
+        },
+    ];
+    let mut plain = Vec::new();
+    field_bytes(&mut plain, 1, &plain_node(-42, 1, 2, true));
+    field_bytes(&mut plain, 1, &plain_node(7, 3, 4, false));
+    let many: Vec<i64> = (0..9000).map(|i| 13_000_000_000 + i * 3).collect();
+    let groups: [(&str, Vec<Vec<u8>>, i64); 6] = [
+        (
+            "dense",
+            vec![dense_group(&[5, 6, 9], &[1, 2, 3], &[4, 5, 6], false)],
+            5,
+        ),
+        (
+            "dense with extras",
+            vec![dense_group(&[-3, 6], &[1, 2], &[4, 5], true)],
+            -3,
+        ),
+        (
+            "large IDs",
+            vec![dense_group(&many, &many, &many, true)],
+            13_000_000_000,
+        ),
+        ("plain", vec![plain.clone()], -42),
+        (
+            "two groups",
+            vec![
+                dense_group(&[8], &[1], &[1], false),
+                dense_group(&[2], &[1], &[1], false),
+            ],
+            8,
+        ),
+        (
+            "plain then dense group",
+            vec![plain, dense_group(&[1], &[1], &[1], false)],
+            -42,
+        ),
+    ];
+    for (label, groups, expected) in groups {
+        for scale in scales {
+            for packing in PACKINGS {
+                let (first, full) = first_ids(&block(&groups, scale), packing);
+                assert_eq!(first, Some(expected), "{label}");
+                assert_eq!(first, full, "{label}");
+            }
+        }
+    }
+}
+
+#[test]
+fn first_node_id_gives_up_on_blocks_it_cannot_read_cheaply() {
+    let node_group = dense_group(&[5, 6], &[1, 2], &[3, 4], false);
+    let mut ways = Vec::new();
+    field_bytes(&mut ways, 3, &way(77, &[1, 5, 6]));
+    // An empty dense message in front of a real one.
+    let empty_dense = group_of(&[]);
+    // A dense message whose ID array is not its first field.
+    let mut reordered = Vec::new();
+    field_bytes(&mut reordered, 8, &deltas(&[1]));
+    field_bytes(&mut reordered, 1, &deltas(&[5]));
+    field_bytes(&mut reordered, 9, &deltas(&[1]));
+
+    for (label, groups) in [
+        ("ways first", vec![ways.clone(), node_group.clone()]),
+        ("only ways", vec![ways]),
+        ("no groups", vec![]),
+        ("empty group first", vec![Vec::new(), node_group.clone()]),
+        ("empty dense first", vec![empty_dense, node_group.clone()]),
+        ("IDs not first", vec![group_of(&reordered)]),
+    ] {
+        for packing in PACKINGS {
+            let (first, _) = first_ids(&block(&groups, DEFAULT_SCALE), packing);
+            assert_eq!(first, None, "{label}");
+        }
+    }
+
+    // A string table larger than the prefix cap: not worth a partial inflate.
+    // Incompressible, so that the stream really is that long.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let noise: Vec<u8> = (0..FIRST_ID_PREFIX_CAP + 4096)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    for (size, readable) in [(FIRST_ID_PREFIX_CAP / 2, true), (noise.len(), false)] {
+        let mut table = Vec::new();
+        field_bytes(&mut table, 1, &noise[..size]);
+        let mut big = Vec::new();
+        field_bytes(&mut big, 1, &table);
+        field_bytes(&mut big, 2, &node_group);
+        for packing in [Packing::Zlib, Packing::ZlibNoSize] {
+            let (first, full) = first_ids(&big, packing);
+            assert_eq!(full, Some(5));
+            assert_eq!(first, readable.then_some(5), "string table of {size} bytes");
+        }
+    }
+
+    // Damaged or unsupported data is left to the full decoder as well.
+    let bytes = block(&[node_group], DEFAULT_SCALE);
+    let stream = zlib(&bytes);
+    let mut truncated = Vec::new();
+    field_bytes(&mut truncated, 3, &stream[..8]);
+    let mut garbage = Vec::new();
+    field_bytes(&mut garbage, 3, b"this is not a zlib stream");
+    let mut zstd = Vec::new();
+    field_bytes(&mut zstd, 7, &bytes);
+    for (label, blob) in [
+        ("truncated", truncated),
+        ("garbage", garbage),
+        ("zstd", zstd),
+    ] {
+        let file = pbf_of_blobs(&[blob]);
+        let raw = raw_data_blobs(file.path());
+        assert_eq!(raw[0].first_node_id(), None, "{label}");
+    }
+}
+
+/// Cost of reading a block's first node ID relative to decoding the block.
+/// Run by hand: `COSMO_BENCH_PBF=<sorted.osm.pbf> cargo test --release
+/// first_node_id_cost -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn first_node_id_cost() {
+    let Ok(path) = std::env::var("COSMO_BENCH_PBF") else {
+        return;
+    };
+    let index = SectionIndex::try_build(Path::new(&path)).expect("a sorted input");
+    let blobs: Vec<RawBlob> = NodeBlobs::from_section(&index, index.nodes())
+        .unwrap()
+        .filter_map(|blob| match blob.unwrap() {
+            NodeBlob::Raw(raw) => Some(raw),
+            NodeBlob::Osmpbf(_) => None,
+        })
+        .collect();
+    let time = |label: &str, f: &dyn Fn(&RawBlob) -> bool| {
+        let started = std::time::Instant::now();
+        let ok = blobs.iter().filter(|blob| f(blob)).count();
+        let seconds = started.elapsed().as_secs_f64();
+        println!(
+            "{label:16} {:8.1} us/block, {ok} of {} blocks",
+            seconds * 1e6 / blobs.len() as f64,
+            blobs.len()
+        );
+        seconds
+    };
+    for _ in 0..2 {
+        let full = time("decode_nodes", &|blob| {
+            blob.decode_nodes(false, |_, _, _| {}).is_some()
+        });
+        let ids = time("node_ids", &|blob| blob.node_ids(|_| {}).is_some());
+        let first = time("first_node_id", &|blob| blob.first_node_id().is_some());
+        println!(
+            "first_node_id costs {:.1}% of decode_nodes, {:.1}% of node_ids",
+            100.0 * first / full,
+            100.0 * first / ids
+        );
+    }
+}

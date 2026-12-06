@@ -45,9 +45,9 @@ use crate::storage::SubsetNodeStore;
 use crate::utils::{CounterKind, ProgressCounter};
 
 use super::cli::{ConvertArgs, SelectiveMode};
-use super::nodeblock::{par_node_blobs, DecodedBlob, NodeBlob};
-use super::passes::{needs_way_store, BlockSkipper};
-use super::sections::SectionIndex;
+use super::nodeblock::{par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable};
+use super::passes::{for_each_blob_in_order, needs_way_store, BlockSkipper};
+use super::sections::{par_chunks, SectionIndex};
 use super::sink_setup::SinkMap;
 use super::sink_writer::{SinkSender, SinkWriter};
 
@@ -61,7 +61,53 @@ const BYTES_PER_WAY_REF: u64 = 8;
 const BYTES_PER_WAY: u64 = 64;
 /// The needed list is deduplicated whenever it has at least doubled, and at
 /// least every this many new IDs.
+#[cfg(not(test))]
 const MIN_DEDUP_GROWTH: usize = 1 << 18;
+/// Low in tests, so that small inputs deduplicate many times during a scan.
+#[cfg(test)]
+const MIN_DEDUP_GROWTH: usize = 1 << 12;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// Whether this thread holds the lock on the state of the way scan.
+    static HOLDS_SCAN_STATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks, in debug builds, the time a thread holds the scan state lock.
+///
+/// Nothing may hand the thread to rayon during that time (a parallel sort,
+/// a join, a nested parallel iterator): rayon could give it another task of
+/// the scan, which would wait for the lock the thread already holds, forever.
+/// `not_holding_scan_state` turns that into a panic where it can be checked.
+struct HoldsScanState;
+
+impl HoldsScanState {
+    fn new() -> Self {
+        #[cfg(debug_assertions)]
+        HOLDS_SCAN_STATE.with(|held| held.set(true));
+        Self
+    }
+}
+
+impl Drop for HoldsScanState {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        HOLDS_SCAN_STATE.with(|held| held.set(false));
+    }
+}
+
+/// Debug builds: panic if this thread holds the scan state lock.
+fn not_holding_scan_state(doing: &str) {
+    #[cfg(debug_assertions)]
+    HOLDS_SCAN_STATE.with(|held| {
+        assert!(
+            !held.get(),
+            "Needed-nodes scan: {doing} while holding the scan state lock"
+        );
+    });
+    #[cfg(not(debug_assertions))]
+    let _ = doing;
+}
 
 /// What became of the attempt.
 pub(crate) enum Attempt {
@@ -106,6 +152,9 @@ pub(crate) fn attempt(
                 // supplied a persisted one (which wins over this strategy).
                 return Ok(Attempt::NotTried);
             }
+            if !auto_rule_attempts(input.index, config)? {
+                return Ok(Attempt::NotTried);
+            }
             args.selective_memory_mb.saturating_mul(1024 * 1024)
         }
     };
@@ -117,6 +166,122 @@ pub(crate) fn attempt(
         metadata_availability,
         budget_bytes,
     )
+}
+
+/// Way blocks the automatic rule looks at, evenly spaced over the section.
+const AUTO_SAMPLE_WAY_BLOCKS: usize = 32;
+/// The strategy is attempted automatically when at most this share of the
+/// sampled way blocks can hold a way some table selects.
+const AUTO_MAX_SELECTED_WAY_BLOCKS: (usize, usize) = (1, 4);
+/// When no table emits node features (so node blocks can be skipped), the
+/// strategy is also attempted while the bytes of way blocks the scan has to
+/// parse (sampled share times the way section) are at most the node section
+/// divided by this.
+///
+/// Parsing a way block costs about 4.6 times as much per compressed byte as
+/// decoding a node block for its coordinates (Utah: 6.2 against 1.36 ms/MiB
+/// on 4 threads), and selective filters skip about 0.8 of the node blocks,
+/// so the extra way scan pays for itself up to a ratio of about 1/6; 1/8
+/// leaves a margin. Utah motorway (17 of 32 blocks; ratio 1/4.3) is slower
+/// with the strategy and stays on the normal path.
+const AUTO_NODE_BYTES_PER_PARSED_WAY_BYTE: u128 = 8;
+
+/// Whether `auto` attempts the strategy: only for filters that leave most
+/// of the way section untouched.
+///
+/// The strategy reads the way section twice (scan, then extraction of the
+/// blocks holding selected ways), where the normal path reads it once. That
+/// second read is cheap when the string-table prefilter rules most way
+/// blocks out, and only then are the needed nodes likely to sit in few node
+/// blocks, which is what lets the node read skip the rest. A broad filter
+/// (most way blocks hold a selected way) gains nothing and pays for the
+/// second read, so it is left to the normal path.
+///
+/// Decided from the input and the filters alone: the string tables of
+/// `AUTO_SAMPLE_WAY_BLOCKS` evenly spaced way blocks, and the sizes of the
+/// way and node sections. Nothing is scanned before the decision.
+fn auto_rule_attempts(index: &SectionIndex, config: &CompiledConfig) -> Result<bool> {
+    let emits_nodes = config.tables.values().any(|table| table.geometry.node);
+    let any_way_table = config
+        .tables
+        .values()
+        .any(|table| table.geometry.processes_ways());
+    let ways = index.ways();
+    if !any_way_table || ways.is_empty() {
+        tracing::info!(
+            "Needed-nodes strategy: attempted (no table selects ways by their tags; only relation member ways need nodes)."
+        );
+        return Ok(true);
+    }
+    let prefilter = &config.block_prefilter;
+    if !prefilter.can_rule_out(PrefilterScope::WayScan) {
+        tracing::info!(
+            "Needed-nodes strategy: not attempted (the way filters do not name a tag key or value a block could lack, so every way block has to be read in full)."
+        );
+        return Ok(false);
+    }
+    let sampled = AUTO_SAMPLE_WAY_BLOCKS.min(ways.len());
+    let rules_out =
+        |strings: StringTable<'_>| prefilter.rules_out_entries(strings, PrefilterScope::WayScan);
+    let selected = (0..sampled)
+        .into_par_iter()
+        .map(|i| -> Result<usize> {
+            let block = ways.start + i * ways.len() / sampled;
+            let blob = NodeBlobs::from_section(index, block..block + 1)?
+                .next()
+                .ok_or_else(|| anyhow!("Needed-nodes strategy: way block {block} is missing"))??;
+            // A block whose string table cannot be judged counts as selected.
+            Ok(usize::from(
+                blob.string_table_decision(&rules_out) != Some(true),
+            ))
+        })
+        .try_reduce(|| 0, |a, b| Ok(a + b))?;
+    let (max_selected, of) = AUTO_MAX_SELECTED_WAY_BLOCKS;
+    let way_bytes = section_bytes(index, &ways)?;
+    let node_bytes = section_bytes(index, &index.nodes())?;
+    let attempt = auto_decision(selected, sampled, way_bytes, node_bytes, emits_nodes);
+    const MIB: u64 = 1024 * 1024;
+    tracing::info!(
+        "Needed-nodes strategy: {} ({} of {} sampled way blocks can hold a selected way; way section {} MiB, node section {} MiB; attempted at up to {} in {} blocks{}).",
+        if attempt { "attempted" } else { "not attempted" },
+        selected,
+        sampled,
+        way_bytes / MIB,
+        node_bytes / MIB,
+        max_selected,
+        of,
+        if emits_nodes {
+            String::from("; node features are emitted, so no node block can be skipped")
+        } else {
+            format!(
+                ", or when that share of the way section is at most 1/{AUTO_NODE_BYTES_PER_PARSED_WAY_BYTE} of the node section"
+            )
+        }
+    );
+    Ok(attempt)
+}
+
+/// The automatic rule, given `selected` of `sampled` way blocks that can
+/// hold a selected way and the compressed sizes of the two sections.
+fn auto_decision(
+    selected: usize,
+    sampled: usize,
+    way_bytes: u64,
+    node_bytes: u64,
+    emits_nodes: bool,
+) -> bool {
+    let (max_selected, of) = AUTO_MAX_SELECTED_WAY_BLOCKS;
+    let few_blocks = selected * of <= sampled * max_selected;
+    // selected / sampled * way_bytes <= node_bytes / ratio, in integers.
+    let small_next_to_nodes = !emits_nodes
+        && selected as u128 * u128::from(way_bytes) * AUTO_NODE_BYTES_PER_PARSED_WAY_BYTE
+            <= sampled as u128 * u128::from(node_bytes);
+    few_blocks || small_next_to_nodes
+}
+
+fn section_bytes(index: &SectionIndex, blocks: &Range<usize>) -> Result<u64> {
+    let bytes = index.byte_range(blocks)?;
+    Ok(bytes.end - bytes.start)
 }
 
 fn run(
@@ -183,25 +348,55 @@ fn run(
         } = needed;
         let node_tables = has_node_tables.then_some((config.as_ref(), runtime.as_ref()));
         let coords = SubsetNodeStore::new(node_ids);
-        let (stats, kept) = read_nodes(
+        let would_accept = |stats: &NodeCacheStats| {
+            cache_would_accept(input.cache, stats).map_err(|error| {
+                if input.cache_from_sample {
+                    error.context(super::runner::SAMPLED_CACHE_CONTEXT)
+                } else {
+                    error
+                }
+            })
+        };
+        // Counts coordinates kept, so the final total is not known in
+        // advance: a needed node may be missing from the input.
+        let progress = ProgressCounter::new(
+            "Needed nodes: indexing",
+            CounterKind::INDEXED_NODES,
+            None,
+            100_000,
+        );
+        let read = NodeRead {
             index,
-            &coords,
+            coords: &coords,
             node_tables,
-            &shared_blocks,
-            metadata_availability.map(Arc::as_ref),
+            shared_blocks: &shared_blocks,
+            metadata_availability: metadata_availability.map(Arc::as_ref),
             output,
-        )?;
-        cache_would_accept(input.cache, &stats).map_err(|error| {
-            if input.cache_from_sample {
-                error.context(super::runner::SAMPLED_CACHE_CONTEXT)
-            } else {
-                error
-            }
-        })?;
+            progress: &progress,
+            kept: AtomicU64::new(0),
+            skipped_blocks: AtomicU64::new(0),
+        };
+        // Node blocks are skipped by ID range unless their features are
+        // wanted, which takes every block's string table anyway.
+        let mut stats = read.run(node_tables.is_none())?;
+        would_accept(&stats)?;
+        if !stats.node_ids_sorted && node_tables.is_none() {
+            // The ID ranges the skipping relied on are not ranges. The node
+            // cache of the normal path accepts this input, so read every
+            // block instead.
+            tracing::info!(
+            "Needed-nodes strategy: node IDs are not in ascending order; reading every node block."
+            );
+            read.skipped_blocks.store(0, Ordering::Relaxed);
+            stats = read.run(false)?;
+            would_accept(&stats)?;
+        }
+        progress.finish();
         tracing::info!(
-            "Needed-nodes strategy: kept {} of {} node coordinates.",
-            kept,
-            stats.node_count
+            "Needed-nodes strategy: kept {} node coordinates; skipped {} of {} node blocks holding none of them.",
+            read.kept.load(Ordering::Relaxed),
+            read.skipped_blocks.load(Ordering::Relaxed),
+            nodes.len()
         );
         let node_store = Arc::new(coords.into_reader());
 
@@ -221,7 +416,14 @@ fn run(
             way_store: Arc::new(way_store),
             metadata_availability: metadata_availability.cloned(),
         };
-        extract(index, &blocks, &processor, output)?;
+        // The node read numbered its blocks when it emitted their features;
+        // extraction continues from there.
+        let first_seq = if has_node_tables {
+            nodes.len() as u64
+        } else {
+            0
+        };
+        extract(index, &blocks, &processor, output, first_seq)?;
         super::passes::log_extraction_summaries(&processor)
     })();
     let counts = writer.finish(work.is_err())?;
@@ -255,6 +457,18 @@ impl Needed {
             .saturating_add((self.way_store.len() as u64).saturating_mul(BYTES_PER_WAY))
     }
 
+    /// Make room for `more` IDs without the doubling `Vec` does on its own:
+    /// the list grows by a quarter at a time (at least `MIN_DEDUP_GROWTH`
+    /// IDs), so that the memory it holds stays close to what the budget
+    /// counts, and a reallocation holds little more than twice that.
+    fn reserve_ids(&mut self, more: usize) {
+        let len = self.node_ids.len();
+        if self.node_ids.capacity() - len < more {
+            self.node_ids
+                .reserve_exact(more.max(len / 4).max(MIN_DEDUP_GROWTH));
+        }
+    }
+
     /// Sort and deduplicate the ID list.
     ///
     /// `parallel` must be false on a rayon worker that holds a lock other
@@ -263,6 +477,7 @@ impl Needed {
     /// would block on the lock this thread already holds, forever.
     fn dedup(&mut self, parallel: bool) {
         if parallel {
+            not_holding_scan_state("parallel sort");
             self.node_ids.par_sort_unstable();
         } else {
             self.node_ids.sort_unstable();
@@ -309,6 +524,7 @@ fn scan_ways(
         par_node_blobs(index, std::slice::from_ref(&index.ways())).try_for_each(
             |entry| -> Result<()> {
                 let (block_index, blob) = entry?;
+                not_holding_scan_state("scanning another block");
                 if exceeded.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -380,6 +596,8 @@ fn scan_ways(
                 let mut state = state
                     .lock()
                     .map_err(|e| anyhow!("Needed-nodes scan: state lock poisoned: {e}"))?;
+                let _held = HoldsScanState::new();
+                state.reserve_ids(ids.len());
                 state.node_ids.append(&mut ids);
                 for (id, refs) in members {
                     state.way_store_refs += refs.len() as u64;
@@ -418,88 +636,271 @@ fn scan_ways(
 /// `coords` has a slot for and, when `node_tables` is given, sends the node
 /// features of every block outside `shared_blocks` to the sinks.
 ///
-/// Returns the node ID statistics the pre-scan would have produced, so the
-/// caller can tell which node cache the normal path would have used, and the
-/// number of coordinates stored.
-fn read_nodes(
-    index: &SectionIndex,
-    coords: &SubsetNodeStore,
-    node_tables: Option<(&CompiledConfig, &RuntimeConfig)>,
-    shared_blocks: &BTreeSet<usize>,
-    metadata_availability: Option<&MetadataAvailability>,
-    output: &SinkSender,
-) -> Result<(NodeCacheStats, u64)> {
-    // Counts coordinates kept, so the final total is not known in advance:
-    // a needed node may be missing from the input.
-    let progress = ProgressCounter::new(
-        "Needed nodes: indexing",
-        CounterKind::INDEXED_NODES,
-        None,
-        100_000,
-    );
-    let kept_total = AtomicU64::new(0);
+/// Output order: with `node_tables` the read commits every block of the node
+/// section, numbered from 0 in section order, and must then run exactly once.
+/// Without it the read commits nothing (and may skip blocks or run twice).
+struct NodeRead<'a> {
+    index: &'a SectionIndex,
+    coords: &'a SubsetNodeStore,
+    node_tables: Option<(&'a CompiledConfig, &'a RuntimeConfig)>,
+    shared_blocks: &'a BTreeSet<usize>,
+    metadata_availability: Option<&'a MetadataAvailability>,
+    output: &'a SinkSender,
+    progress: &'a ProgressCounter,
+    /// Coordinates stored.
+    kept: AtomicU64,
+    /// Blocks not decoded because no needed ID lies in their range.
+    skipped_blocks: AtomicU64,
+}
 
-    let runs = par_node_blobs(index, std::slice::from_ref(&index.nodes()))
-        .try_fold(Vec::new, |mut runs, entry| -> Result<_> {
-            let (block_index, blob) = entry?;
-            let emit_nodes = node_tables.filter(|_| !shared_blocks.contains(&block_index));
-            let mut nodes = BlockNodes::new(coords.ids());
+/// Skipped blocks between two signs of life on the progress counter.
+const HEARTBEAT_SKIPPED_BLOCKS: u64 = 256;
 
-            // IDs and coordinates are all this pass needs of a block unless
-            // it also emits the block's node features, which need tags.
-            let decoded_raw = match (&blob, emit_nodes) {
-                (NodeBlob::Raw(raw), None) if raw.is_data() => raw
-                    .decode_nodes(false, |id, lat, lon| nodes.see(id as u64, lat, lon))
-                    .is_some(),
-                _ => false,
-            };
-            if !decoded_raw {
-                // Whatever the raw decoder produced before giving up is void.
-                nodes = BlockNodes::new(coords.ids());
-                let DecodedBlob::Block(block) = blob.decode(None)? else {
-                    return Ok(runs);
-                };
-                for group in block.groups() {
-                    for node in group.nodes() {
-                        nodes.see(node.id() as u64, node.lat(), node.lon());
-                    }
-                    for node in group.dense_nodes() {
-                        nodes.see(node.id() as u64, node.lat(), node.lon());
-                    }
-                }
-                if let Some((config, runtime)) = emit_nodes {
-                    let rows = process_block_nodes_only_collect(
-                        block,
-                        config,
-                        runtime,
-                        metadata_availability,
-                    )?;
-                    output.send_block(rows)?;
-                }
-            }
+type BlockRuns = Vec<(usize, NodeIdRun)>;
+type Rows = Vec<(String, crate::sinks::FeatureRow)>;
 
-            let mut kept = 0u64;
-            for (slot, lat, lon) in nodes.hits {
-                kept += u64::from(coords.put_at(slot, lat, lon));
-            }
-            if kept > 0 {
-                progress.inc(kept);
-                kept_total.fetch_add(kept, Ordering::Relaxed);
-            }
-            if nodes.run.count > 0 {
-                runs.push((block_index, nodes.run));
-            }
-            Ok(runs)
-        })
-        .try_reduce(Vec::new, |mut runs, mut more| {
+impl NodeRead<'_> {
+    /// Read the node section and return its node ID statistics.
+    ///
+    /// Without `skip_by_range` every block is decoded and the statistics
+    /// are those of the pre-scan, so the caller can tell which node cache
+    /// the normal path would have used.
+    ///
+    /// With it, a block is decoded only when a needed ID lies between its
+    /// first node ID and the first node ID of the block after it, both read
+    /// from the start of the block (`RawBlob::first_node_id`). The last
+    /// block is always decoded. The statistics then cover the first ID of
+    /// every block and every ID of the decoded blocks, in file order:
+    /// `node_ids_sorted` is false when any of those is out of order,
+    /// `max_node_id` is exact when they are in order, and `node_count` only
+    /// says whether there are nodes. IDs out of order strictly inside a
+    /// skipped block go unnoticed.
+    fn run(&self, skip_by_range: bool) -> Result<NodeCacheStats> {
+        let nodes = self.index.nodes();
+        let merge = |mut runs: BlockRuns, mut more: BlockRuns| {
             runs.append(&mut more);
             Ok(runs)
-        })?;
-    progress.finish();
-    Ok((
-        NodeCacheStats::from_indexed_runs(runs),
-        kept_total.load(Ordering::Relaxed),
-    ))
+        };
+        let runs = if skip_by_range {
+            par_chunks(std::slice::from_ref(&nodes))
+                .into_par_iter()
+                .map(|chunk| self.read_chunk(chunk, nodes.end))
+                .try_reduce(Vec::new, merge)?
+        } else if self.node_tables.is_some() {
+            // Node features are emitted: blocks are taken and committed in
+            // section order, so that they are written in that order.
+            let runs = Mutex::new(Vec::new());
+            for_each_blob_in_order(
+                self.index,
+                std::slice::from_ref(&nodes),
+                0,
+                |seq, blob| -> Result<()> {
+                    let block_index = nodes.start + seq as usize;
+                    let mut run = NodeIdRun::new();
+                    self.output.commit_block(seq, || {
+                        let (block_run, rows) = self.read_block(block_index, blob?)?;
+                        run = block_run;
+                        Ok(rows)
+                    })?;
+                    if run.count > 0 {
+                        runs.lock()
+                            .map_err(|e| anyhow!("Needed-nodes read: lock poisoned: {e}"))?
+                            .push((block_index, run));
+                    }
+                    Ok(())
+                },
+            )?;
+            runs.into_inner()
+                .map_err(|e| anyhow!("Needed-nodes read: lock poisoned: {e}"))?
+        } else {
+            par_node_blobs(self.index, std::slice::from_ref(&nodes))
+                .try_fold(Vec::new, |mut runs, entry| -> Result<BlockRuns> {
+                    let (block_index, blob) = entry?;
+                    let run = self.read_without_features(block_index, blob)?;
+                    if run.count > 0 {
+                        runs.push((block_index, run));
+                    }
+                    Ok(runs)
+                })
+                .try_reduce(Vec::new, merge)?
+        };
+        Ok(NodeCacheStats::from_indexed_runs(runs))
+    }
+
+    /// One run of consecutive blocks, skipping by ID range. Reads one block
+    /// past the run (when the section has one) for its first ID only: that
+    /// is the upper bound of the range of the run's last block.
+    fn read_chunk(&self, chunk: Range<usize>, section_end: usize) -> Result<BlockRuns> {
+        let read_to = (chunk.end + 1).min(section_end);
+        let blobs = NodeBlobs::from_section(self.index, chunk.start..read_to)?;
+        let mut runs = Vec::with_capacity(chunk.len());
+        // A block whose first ID is known, waiting for the next block's.
+        let mut pending: Option<(usize, NodeBlob, u64)> = None;
+        for (offset, blob) in blobs.enumerate() {
+            let blob = blob?;
+            let block_index = chunk.start + offset;
+            let bound_only = block_index >= chunk.end;
+            let peeked = match &blob {
+                NodeBlob::Raw(raw) => raw.first_node_id().map(|id| id as u64),
+                NodeBlob::Osmpbf(_) => None,
+            };
+            // A block of this run whose first ID cannot be read cheaply is
+            // decoded right away, which also gives its first ID.
+            let mut blob = Some(blob);
+            let mut decoded = None;
+            let first = match peeked {
+                Some(first) => Some(first),
+                None if bound_only => None,
+                None => {
+                    let run = match blob.take() {
+                        Some(blob) => self.read_without_features(block_index, blob)?,
+                        None => NodeIdRun::new(),
+                    };
+                    decoded = Some(run);
+                    (run.count > 0).then_some(run.first_id)
+                }
+            };
+            if let Some((index, previous, previous_first)) = pending.take() {
+                let run = self.read_or_skip(index, previous, previous_first, first)?;
+                runs.push((index, run));
+            }
+            if bound_only {
+                break;
+            }
+            match (decoded, blob, first) {
+                (Some(run), _, _) if run.count > 0 => runs.push((block_index, run)),
+                (None, Some(blob), Some(first)) => pending = Some((block_index, blob, first)),
+                _ => {}
+            }
+        }
+        if let Some((index, blob, first)) = pending.take() {
+            // The last block of the node section: no upper bound.
+            runs.push((index, self.read_or_skip(index, blob, first, None)?));
+        }
+        Ok(runs)
+    }
+
+    /// Decode the block starting at node ID `first` if a needed node can be
+    /// in it: its IDs lie in `first..=next_first`, the first ID of the block
+    /// after it. Otherwise only its first ID enters the statistics.
+    fn read_or_skip(
+        &self,
+        block_index: usize,
+        blob: NodeBlob,
+        first: u64,
+        next_first: Option<u64>,
+    ) -> Result<NodeIdRun> {
+        let needed = match next_first {
+            // The last block, or an unknown bound.
+            None => true,
+            // Out of order: decoded so that the statistics show it.
+            Some(next_first) if next_first < first => true,
+            Some(next_first) => {
+                let ids = self.coords.ids();
+                let at = ids.partition_point(|&id| id < first);
+                ids.get(at).is_some_and(|&id| id <= next_first)
+            }
+        };
+        if needed {
+            return self.read_without_features(block_index, blob);
+        }
+        let skipped = self.skipped_blocks.fetch_add(1, Ordering::Relaxed) + 1;
+        if skipped % HEARTBEAT_SKIPPED_BLOCKS == 0 {
+            self.progress.heartbeat();
+        }
+        let mut run = NodeIdRun::new();
+        run.observe_node_id(first);
+        Ok(run)
+    }
+
+    /// [`Self::read_block`] for a read that emits no node features.
+    fn read_without_features(&self, block_index: usize, blob: NodeBlob) -> Result<NodeIdRun> {
+        let (run, rows) = self.read_block(block_index, blob)?;
+        debug_assert!(
+            rows.is_empty(),
+            "a node read without node tables has no rows"
+        );
+        Ok(run)
+    }
+
+    /// Decode one block: keep the coordinates of its needed nodes and return
+    /// its ID statistics and, if node features are wanted, their rows.
+    fn read_block(&self, block_index: usize, blob: NodeBlob) -> Result<(NodeIdRun, Rows)> {
+        let mut rows = Rows::new();
+        let coords = self.coords;
+        let emit_nodes = self
+            .node_tables
+            .filter(|_| !self.shared_blocks.contains(&block_index));
+        let mut nodes = BlockNodes::new(coords.ids());
+
+        // IDs and coordinates are all this pass needs of a block unless it
+        // also emits the block's node features, which need tags: then the
+        // block is parsed as well, from the same inflated bytes, if the
+        // prefilter does not rule it out.
+        let decoded_raw = match (&blob, emit_nodes) {
+            (NodeBlob::Raw(raw), None) if raw.is_data() => raw
+                .decode_nodes(false, |id, lat, lon| nodes.see(id as u64, lat, lon))
+                .is_some(),
+            (NodeBlob::Raw(raw), Some((config, runtime))) if raw.is_data() => {
+                // Decides which node blocks are parsed for their features,
+                // as the extraction pass of the normal path does.
+                let skipper = BlockSkipper::new(
+                    config,
+                    self.metadata_availability,
+                    PrefilterScope::Extraction,
+                );
+                match skipper.decode_with_nodes(raw, |id, lat, lon| nodes.see(id as u64, lat, lon))
+                {
+                    Some((_, block)) => {
+                        if let Some(block) = block {
+                            rows = process_block_nodes_only_collect(
+                                block,
+                                config,
+                                runtime,
+                                self.metadata_availability,
+                            )?;
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        };
+        if !decoded_raw {
+            // Whatever the raw decoder produced before giving up is void.
+            nodes = BlockNodes::new(coords.ids());
+            let DecodedBlob::Block(block) = blob.decode(None)? else {
+                return Ok((nodes.run, rows));
+            };
+            for group in block.groups() {
+                for node in group.nodes() {
+                    nodes.see(node.id() as u64, node.lat(), node.lon());
+                }
+                for node in group.dense_nodes() {
+                    nodes.see(node.id() as u64, node.lat(), node.lon());
+                }
+            }
+            if let Some((config, runtime)) = emit_nodes {
+                rows = process_block_nodes_only_collect(
+                    block,
+                    config,
+                    runtime,
+                    self.metadata_availability,
+                )?;
+            }
+        }
+
+        let mut kept = 0u64;
+        for (slot, lat, lon) in nodes.hits {
+            kept += u64::from(coords.put_at(slot, lat, lon));
+        }
+        if kept > 0 {
+            self.progress.inc(kept);
+            self.kept.fetch_add(kept, Ordering::Relaxed);
+        }
+        Ok((nodes.run, rows))
+    }
 }
 
 /// Fail where writing the node cache the normal path would have built
@@ -526,12 +927,14 @@ fn cache_would_accept(cache: &ResolvedNodeCacheMode, stats: &NodeCacheStats) -> 
     }
 }
 
-/// C: ordinary extraction over `blocks` only.
+/// C: ordinary extraction over `blocks` only, committed in block order from
+/// sequence number `first_seq`.
 fn extract(
     index: &SectionIndex,
     blocks: &BTreeSet<usize>,
     processor: &StandardProcessor,
     output: &SinkSender,
+    first_seq: u64,
 ) -> Result<()> {
     let progress = ProgressCounter::new(
         "Needed nodes: blocks",
@@ -544,23 +947,24 @@ fn extract(
         processor.metadata_availability.as_deref(),
         PrefilterScope::Extraction,
     );
-    par_node_blobs(index, &contiguous_runs(blocks)).try_for_each(|entry| -> Result<()> {
-        let (_, blob) = entry?;
-        let block = match skipper.decode(blob)? {
-            DecodedBlob::Block(block) => Some(block),
-            // What the processor would have returned for it: no rows.
-            DecodedBlob::Skipped => None,
-            _ => return Err(anyhow!("Needed-nodes extraction: expected an OSMData blob")),
-        };
-        progress.inc(1);
-        #[cfg(debug_assertions)]
-        crate::events::debug_panic_trigger();
-        #[cfg(debug_assertions)]
-        crate::oom::debug_trigger();
-        match block {
-            Some(block) => output.send_block(processor.process_block(block)?),
-            None => Ok(()),
-        }
+    for_each_blob_in_order(index, &contiguous_runs(blocks), first_seq, |seq, blob| {
+        output.commit_block(seq, || {
+            let block = match skipper.decode(blob?)? {
+                DecodedBlob::Block(block) => Some(block),
+                // What the processor would have returned for it: no rows.
+                DecodedBlob::Skipped => None,
+                _ => return Err(anyhow!("Needed-nodes extraction: expected an OSMData blob")),
+            };
+            progress.inc(1);
+            #[cfg(debug_assertions)]
+            crate::events::debug_panic_trigger();
+            #[cfg(debug_assertions)]
+            crate::oom::debug_trigger();
+            match block {
+                Some(block) => processor.process_block(block),
+                None => Ok(Vec::new()),
+            }
+        })
     })?;
     progress.finish();
     Ok(())
@@ -994,6 +1398,349 @@ tables:
                 assert!(rows.values().all(|rows| rows.lock().unwrap().is_empty()));
             }
         }
+    }
+
+    /// 2000 nodes in blocks of 16 (the last one short), two ways and one
+    /// multipolygon. `node_blocks` rearranges or edits the node blocks.
+    fn sparse_use_file(
+        node_blocks: impl FnOnce(&mut Vec<Vec<Elem>>),
+    ) -> (tempfile::NamedTempFile, SectionIndex) {
+        let nodes: Vec<Elem> = (1..=2005)
+            .map(|id| Elem::NodeAt(id, (id * id % 97) * 100_000, -id * 1000))
+            .collect();
+        let mut blocks: Vec<Vec<Elem>> = nodes.chunks(16).map(<[Elem]>::to_vec).collect();
+        node_blocks(&mut blocks);
+        blocks.push(vec![
+            Elem::Way(1, vec![5, 6, 500]),
+            Elem::Way(2, vec![900, 901, 1500, 900]),
+        ]);
+        blocks.push(vec![Elem::Relation(1, vec![2])]);
+        let file = testpbf::file(true, &blocks);
+        let index = SectionIndex::build(file.path()).unwrap().unwrap();
+        (file, index)
+    }
+
+    fn runtime_with(mode: NodeCacheMode) -> Arc<RuntimeConfig> {
+        Arc::new(RuntimeConfig {
+            node_cache_mode: mode,
+            node_cache_max_nodes: 10_000,
+            ..RuntimeConfig::default()
+        })
+    }
+
+    type FoundCoords = Vec<Option<(f64, f64)>>;
+
+    /// The node read on its own: statistics, coordinates kept, blocks skipped.
+    fn read_node_section(
+        index: &SectionIndex,
+        ids: &[u64],
+        skip_by_range: bool,
+    ) -> (NodeCacheStats, u64, u64, FoundCoords) {
+        let config = config_with("meta:id<40", false);
+        let (sinks, _rows) = sinks(&config);
+        let writer = SinkWriter::spawn(sinks, "test").unwrap();
+        let coords = SubsetNodeStore::new(ids.to_vec());
+        let shared = BTreeSet::new();
+        let progress = ProgressCounter::new("test", CounterKind::INDEXED_NODES, None, 1_000_000);
+        let read = NodeRead {
+            index,
+            coords: &coords,
+            node_tables: None,
+            shared_blocks: &shared,
+            metadata_availability: None,
+            output: writer.sender(),
+            progress: &progress,
+            kept: AtomicU64::new(0),
+            skipped_blocks: AtomicU64::new(0),
+        };
+        let stats = read.run(skip_by_range).unwrap();
+        let kept = read.kept.load(Ordering::Relaxed);
+        let skipped = read.skipped_blocks.load(Ordering::Relaxed);
+        writer.finish(false).unwrap();
+        let reader = coords.into_reader();
+        let found = ids.iter().map(|&id| reader.get(id)).collect();
+        (stats, kept, skipped, found)
+    }
+
+    #[test]
+    fn node_blocks_without_needed_ids_are_skipped() {
+        let (file, index) = sparse_use_file(|_| {});
+        let node_blocks = index.nodes().len() as u64;
+        assert_eq!(node_blocks, 126);
+
+        // The first and last ID of a block, IDs in adjacent blocks, an ID
+        // that is not in the file, and the very last node.
+        for ids in [
+            vec![5u64, 6, 500, 900, 901, 1500],
+            vec![1, 16, 17, 32, 33],
+            vec![16],
+            vec![17],
+            vec![2005],
+            vec![3000],
+            vec![],
+            (1..=2005).collect(),
+        ] {
+            let (full_stats, full_kept, full_skipped, full) =
+                read_node_section(&index, &ids, false);
+            let (stats, kept, skipped, found) = read_node_section(&index, &ids, true);
+            assert_eq!(full_skipped, 0);
+            assert_eq!(found, full, "{ids:?}");
+            assert_eq!(kept, full_kept, "{ids:?}");
+            assert!(stats.node_ids_sorted && full_stats.node_ids_sorted);
+            assert_eq!(stats.max_node_id, full_stats.max_node_id, "{ids:?}");
+
+            // Blocks that must be decoded: those holding a needed ID, and
+            // the last one. A needed ID that starts a block also keeps the
+            // block before it, whose range ends there.
+            let mut decoded: BTreeSet<u64> = ids
+                .iter()
+                .filter(|&&id| id <= 2005)
+                .flat_map(|&id| {
+                    let block = (id - 1) / 16;
+                    let before = ((id - 1) % 16 == 0 && block > 0).then(|| block - 1);
+                    std::iter::once(block).chain(before)
+                })
+                .collect();
+            decoded.insert(node_blocks - 1);
+            assert_eq!(skipped, node_blocks - decoded.len() as u64, "{ids:?}");
+        }
+
+        // The whole strategy gives the normal path's features.
+        let config = config_with("meta:id<40", false);
+        let runtime = runtime_with(NodeCacheMode::Sparse);
+        let (expected_counts, expected) = normal(
+            file.path(),
+            &index,
+            &config,
+            &runtime,
+            NodeCacheMode::Memory,
+        );
+        assert_eq!(expected_counts["lines"], 2);
+        assert_eq!(expected_counts["areas"], 1);
+        let (sinks, rows) = sinks(&config);
+        let Attempt::Completed(counts) =
+            try_run(file.path(), &index, &config, &runtime, &sinks, u64::MAX)
+        else {
+            panic!("not completed");
+        };
+        assert_eq!(counts, expected_counts);
+        assert_eq!(sorted(&rows), expected);
+        assert_eq!(runtime.missing_nodes.snapshot().ways_with_missing_nodes, 0);
+    }
+
+    /// Like `try_run`, keeping the error.
+    fn run_result(
+        path: &Path,
+        index: &SectionIndex,
+        config: &Arc<CompiledConfig>,
+        runtime: &Arc<RuntimeConfig>,
+        sinks: &SinkMap,
+    ) -> Result<Attempt> {
+        let member_ways = pass0_scan_relations(path, Some(index), config, None).unwrap();
+        let cache =
+            resolve_node_cache_mode(runtime.node_cache_mode, None, runtime.node_cache_max_nodes)
+                .unwrap();
+        let input = Input {
+            index,
+            member_ways: Some(&member_ways),
+            cache: &cache,
+            cache_from_sample: false,
+        };
+        run(input, config, runtime, sinks, None, u64::MAX)
+    }
+
+    #[test]
+    fn node_blocks_out_of_order_fail_or_are_read_in_full() {
+        // Two whole blocks swapped: every block is sorted inside, the first
+        // IDs of the blocks are not.
+        let (file, index) = sparse_use_file(|blocks| blocks.swap(3, 40));
+        let config = config_with("meta:id<40", false);
+
+        let (stats, ..) = read_node_section(&index, &[5, 6, 500], true);
+        assert!(!stats.node_ids_sorted);
+
+        // Where the normal path's sparse cache rejects the input, so does
+        // the strategy, as an input failure.
+        let runtime = runtime_with(NodeCacheMode::Sparse);
+        let (sinks_map, _rows) = sinks(&config);
+        let error = match run_result(file.path(), &index, &config, &runtime, &sinks_map) {
+            Err(error) => error,
+            Ok(_) => panic!("unsorted node blocks were accepted"),
+        };
+        assert_eq!(
+            crate::failure::classify(&error),
+            crate::failure::FailureClass::Input
+        );
+        assert!(format!("{error:#}").contains("out of order"), "{error:#}");
+
+        // Where it accepts the input (no order needed), every block is read
+        // and the features are the normal path's: nodes 49..=64 sit in the
+        // block that range skipping would have passed over.
+        let config = config_with("meta:id<40", false);
+        let runtime = runtime_with(NodeCacheMode::Memory);
+        let (expected_counts, expected) = normal(
+            file.path(),
+            &index,
+            &config,
+            &runtime,
+            NodeCacheMode::Memory,
+        );
+        let (sinks_map, rows) = sinks(&config);
+        let outcome = run_result(file.path(), &index, &config, &runtime, &sinks_map).unwrap();
+        let Attempt::Completed(counts) = outcome else {
+            panic!("not completed");
+        };
+        assert_eq!(counts, expected_counts);
+        assert_eq!(sorted(&rows), expected);
+    }
+
+    /// What is given up by skipping: a node that sits, out of order, inside
+    /// a block nothing else is needed from is not found. The run completes
+    /// and reports the way as having a missing node.
+    #[test]
+    fn disorder_inside_a_skipped_block_shows_as_a_missing_node() {
+        // Node 500 moves from its block (497..=512) into the middle of the
+        // block 161..=176; both blocks keep their first IDs.
+        let (file, index) = sparse_use_file(|blocks| {
+            let node = blocks[31].remove(3);
+            assert!(matches!(node, Elem::NodeAt(500, ..)));
+            blocks[10].insert(8, node);
+        });
+        let config = config_with("meta:id<40", false);
+        let runtime = runtime_with(NodeCacheMode::Sparse);
+
+        // The normal path rejects this input with its sparse cache.
+        let indexed = pass1_index_nodes(
+            file.path(),
+            Some(&index),
+            NodeStoreWriter::new_sparse().unwrap(),
+            false,
+            None,
+            None,
+        )
+        .and_then(|indexed| indexed.node_store.finalize());
+        assert!(indexed.is_err());
+
+        let (sinks_map, rows) = sinks(&config);
+        let outcome = run_result(file.path(), &index, &config, &runtime, &sinks_map).unwrap();
+        assert!(matches!(outcome, Attempt::Completed(_)));
+        // Way 1 (5, 6, 500) is written from the two nodes that were found.
+        let lines = &sorted(&rows)
+            .into_iter()
+            .find(|(table, _)| table == "lines")
+            .unwrap()
+            .1;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            runtime.missing_nodes.snapshot(),
+            crate::config::MissingNodeCounts {
+                missing_node_refs: 1,
+                ways_with_missing_nodes: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn auto_decision_weighs_way_blocks_against_the_node_section() {
+        const MB: u64 = 1 << 20;
+        // Utah: 45 MiB of ways, 103 MiB of nodes.
+        for (selected, emits_nodes, attempted) in [
+            (0, true, true),
+            (8, true, true),
+            (9, true, false),
+            (9, false, true),
+            (10, false, false),
+            // Motorways, and anything broader.
+            (17, false, false),
+            (32, false, false),
+        ] {
+            assert_eq!(
+                auto_decision(selected, 32, 45 * MB, 103 * MB, emits_nodes),
+                attempted,
+                "{selected} of 32, node features: {emits_nodes}"
+            );
+        }
+        // A way section that is small next to the nodes may be parsed whole.
+        assert!(auto_decision(32, 32, MB, 8 * MB, false));
+        assert!(!auto_decision(32, 32, MB, 8 * MB - 1, false));
+        assert!(!auto_decision(32, 32, MB, 800 * MB, true));
+        // A planet-sized input, every way block holding a selected way.
+        assert!(!auto_decision(32, 32, 23_000 * MB, 61_500 * MB, false));
+        assert!(auto_decision(10, 32, 23_000 * MB, 61_500 * MB, false));
+        assert!(!auto_decision(11, 32, 23_000 * MB, 61_500 * MB, false));
+    }
+
+    #[test]
+    fn auto_rule_follows_the_way_prefilter() {
+        let ways: Vec<Elem> = (1..=400).map(|id| Elem::Way(id, vec![1, 2])).collect();
+        let mut blocks = vec![vec![Elem::Node(1), Elem::Node(2)]];
+        blocks.extend(ways.chunks(4).map(<[Elem]>::to_vec));
+        let file = testpbf::file(true, &blocks);
+        let index = SectionIndex::build(file.path()).unwrap().unwrap();
+
+        let config = |filter: &str, way: &str| {
+            let yaml = format!(
+                "tables:\n  t:\n    filter: '{filter}'\n    geometry:\n      node: false\n      \
+                 way: {way}\n      closed_way: {way}\n      relation: true\n    columns:\n      \
+                 - name: id\n        source: meta:id\n"
+            );
+            let config: FiltersConfig = serde_yaml::from_str(&yaml).unwrap();
+            config.compile().unwrap()
+        };
+        // No test way carries a tag: a filter on a tag rules every way block
+        // out, a filter on metadata rules none out. A table that takes no
+        // ways from their tags leaves only relation member ways.
+        assert!(auto_rule_attempts(&index, &config("highway=primary", "linestring")).unwrap());
+        assert!(!auto_rule_attempts(&index, &config("meta:id<40", "linestring")).unwrap());
+        assert!(auto_rule_attempts(&index, &config("meta:id<40", "false")).unwrap());
+    }
+
+    /// The scan deduplicates its ID list under a lock while other workers
+    /// are scanning. Anything in there that hands the thread to rayon (a
+    /// parallel sort did) can give it another task of the scan, which then
+    /// waits for that lock forever. The hang itself depends on which worker
+    /// steals what; debug builds panic on the cause instead
+    /// (`not_holding_scan_state`), which is what makes this test fail
+    /// reliably. The watchdog is for a hang that gets past that check.
+    #[test]
+    fn in_scan_dedup_does_not_deadlock_the_way_scan() {
+        // Every way uses 2000 of the same 6000 nodes, so the list of new
+        // IDs outgrows the distinct ones, and is deduplicated, every few
+        // blocks: some hundred times in a scan.
+        let ways: Vec<Elem> = (1..=1200)
+            .map(|id| {
+                // Scattered, so that sorting them is real work.
+                let refs = (0..2000).map(|at| 1 + (id * 7919 + at * 104_729) % 6000);
+                Elem::Way(id, refs.collect())
+            })
+            .collect();
+        let mut blocks = vec![vec![Elem::Node(1), Elem::Node(2)]];
+        blocks.extend(ways.chunks(4).map(<[Elem]>::to_vec));
+        let file = testpbf::file(true, &blocks);
+        let index = SectionIndex::build(file.path()).unwrap().unwrap();
+        let config = config_with("meta:id<100000", false);
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap();
+            for _ in 0..2 {
+                let needed = pool.install(|| {
+                    scan_ways(&index, &config, &HashSet::new(), None, u64::MAX)
+                        .unwrap()
+                        .unwrap()
+                });
+                assert_eq!(needed.node_ids.len(), 6000);
+                assert!(needed.node_ids.windows(2).all(|pair| pair[0] < pair[1]));
+            }
+            drop(file);
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the way scan hung or failed");
     }
 
     #[test]

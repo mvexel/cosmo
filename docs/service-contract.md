@@ -107,6 +107,41 @@ and whose layout Cosmo verified, when a table extracts ways or relations, and
 not when `--node-cache <PATH>` or `--node-cache-file` is given. Output is the
 same set of features as with a node cache. It writes no scratch file.
 
+By default it is attempted only for selective way filters, because it reads
+the way section twice and pays off when little of that section is wanted.
+Before the scan Cosmo reads the string tables of up to 32 evenly spaced way
+blocks and attempts the strategy when at most a quarter of them can hold a way
+that some table's filter selects, or, when no table emits node features, when
+that share of the way section's bytes is at most one eighth of the node
+section's bytes (always, when no table takes ways by their own tags and only
+relation member ways need nodes; never, when a way filter names no tag key or
+value a block could lack). Nothing else is read before the decision: a filter
+that is not attempted costs those 32 string tables, not a way scan. The
+decision depends on the input and the filters only, not on the host or on
+timing, and one `INFO` diagnostic states it with the two counts and the two
+section sizes.
+
+When no table emits node features, the read of the node section decodes only
+the node blocks that can hold a needed node: a block is left undecoded when no
+needed ID lies between its first node ID and the first node ID of the next
+block. `indexed_nodes` still counts coordinates kept, and is re-emitted with an
+unchanged `count` while blocks are passed over. An `INFO` diagnostic gives the
+number of blocks skipped.
+
+This changes what is checked on an input that declares `Sort.Type_then_ID` but
+is not sorted. The first node ID of every node block, and every node ID of
+every decoded block (the last node block always is), are still checked to be
+in ascending order, and a violation is handled as before: the same `input`
+failure when the node cache Cosmo would otherwise have built requires sorted
+IDs, otherwise every node block is read. Node IDs out of order strictly inside
+a skipped block are not seen. With such a file a run without the strategy
+fails with that `input` error while a run with it completes; a way node hidden
+by such disorder is then counted in `missing_node_refs` and
+`ways_with_missing_nodes` like any other absent node, never dropped silently.
+Likewise the dense cache's "node ID exceeds `--node-cache-max-nodes`" failure
+is reproduced from the IDs that were read, which on a sorted file include the
+largest.
+
 It runs after the pre-scan (which on such inputs is normally a short sample)
 and after `scanning_relations`, whose result it uses, so the counters of those
 phases keep their meaning. A run that abandons the strategy repeats neither.
@@ -122,8 +157,19 @@ container memory limit. Counted against it:
 
 Not counted: block decode buffers and feature batches in flight (as in every
 run, proportional to `--jobs`), and the set of member way IDs from the relation
-scan (the normal path holds the same set). During the scan the ID list still
-contains duplicates; it stays within the counted node bytes plus 2 MiB.
+scan (the normal path holds the same set), and 8 bytes per way block holding a
+selected way.
+
+The 17 bytes per node are what the strategy holds once the scan is over (the
+ID and the coordinate store that the node read fills), so the budget is
+checked against the final footprint before the coordinate store is allocated.
+During the scan only the ID list exists, with duplicates: it is deduplicated
+whenever it has doubled, so its contents stay within the counted node bytes
+plus 2 MiB, and it grows by a quarter at a time, so the memory it occupies
+stays within 1.25 times that plus 2 MiB, or about 2.25 times while it is being
+reallocated. At the moment the strategy is abandoned it therefore holds at
+most about 2.25 times the budget plus 5 MiB, all of which is released before
+node indexing starts.
 
 The decision is made from these measured counts only. As soon as they exceed
 the budget the scan stops, nothing has been written to any output, and the run
@@ -166,8 +212,9 @@ Terminal record of a successful `convert`; nothing is emitted after it.
   process. See [Peak memory](#peak-memory).
 
 - `parquet_compression`: present only when `format` is `geoparquet`. The page
-  compression of every table, in canonical spelling: `none` (the default),
-  `snappy`, or `zstd:<level>` (`--parquet-compression zstd` reports `zstd:3`).
+  compression of every table, in canonical spelling: `none`, `snappy`, or
+  `zstd:<level>`. The default is `zstd:1`; a bare `--parquet-compression zstd`
+  reports `zstd:3`.
   Set with `convert --parquet-compression none|snappy|zstd[:LEVEL]` or
   `COSMO_PARQUET_COMPRESSION`; levels are 1-22.
 
@@ -205,12 +252,13 @@ the cosmo process itself.
 - Memory of other processes is not included, and neither is page cache that is
   not mapped into the process (ordinary reads of the input, written outputs).
 
-**Feature order.** The order of features within an output is not stable across
-runs when more than one thread is used: blocks are written as workers finish
-them, so two runs of the same input, configuration and `--jobs` produce the
-same set of features in different orders (and GeoParquet files whose size
-differs by a few bytes). `--jobs 1` writes features in input file order and is
-reproducible byte for byte.
+**Feature order.** Features are written to each output in input file order,
+whatever the number of threads: the same input, configuration and Cosmo
+version give the same bytes at any `--jobs`, on every run, in every output
+format. Worker threads finish blocks out of order; the writer holds a block
+back until the blocks before it are written. Order is the order of elements
+in the PBF (nodes, then ways, then relations in a sorted file), not sorted by
+any column.
 
 There are **no checksums** of outputs in `completed` or the manifest. The service computes
 digests of the artifacts it publishes.
@@ -718,7 +766,12 @@ sorted input that is a temporary file under `TMPDIR`, in one of two forms:
 Both give the same output, phases, and counters (`indexed_nodes` counts every
 node read, in either mode). The file's pages are charged to the job that wrote
 it, so the smaller file is also the smaller working set under a memory limit.
-`auto` does not select `compact`; ask for it with `--node-cache-mode compact`.
+`auto` selects `compact` instead of `sparse` when the sparse file would be
+4 GiB or more (about 268 million nodes), and `sparse` below that; the choice
+depends only on the input, never on the host. Size a memory limit for a
+cache-less job from the mode `auto` will pick: 16 bytes per node for `sparse`,
+about 6 bytes per node for `compact` (measured 5.9 on a United States
+extract), plus the job's own memory.
 
 Both need node IDs that do not decrease in file order; the first node that does
 fails the run with `conversion_failed`, class `input` ("Node IDs are out of

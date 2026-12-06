@@ -104,9 +104,9 @@ OSM ways reference nodes by ID, so Cosmo needs a way to look up node coordinates
 | `--selective-memory-mb <MiB>` | On sorted inputs, skip the node cache when the nodes the filters need fit this much RAM (see [service contract](docs/service-contract.md#needed-nodes-strategy)) | 256 |
 
 **Cache Modes:**
-- **auto** - Runs a node ID pre-scan, then selects `memory` for small inputs, `sparse` for sorted sparse ID distributions, or `dense` when direct indexing is smaller or sparse is unavailable. Large inputs whose header declares `Sort.Type_then_ID` (anything written by `osmium sort`, Geofabrik and planet files) are sampled instead of pre-scanned. For a large PBF that is unsorted or does not declare its order, Cosmo says so; sort it with `osmium sort`, or set `--node-cache-mode` explicitly to avoid the initial node pre-scan.
+- **auto** - Runs a node ID pre-scan, then selects `memory` for small inputs, `sparse` for sorted sparse ID distributions (`compact` instead once the sparse cache would reach 4 GiB, about 268 million nodes), or `dense` when direct indexing is smaller or sparse is unavailable. Large inputs whose header declares `Sort.Type_then_ID` (anything written by `osmium sort`, Geofabrik and planet files) are sampled instead of pre-scanned. For a large PBF that is unsorted or does not declare its order, Cosmo says so; sort it with `osmium sort`, or set `--node-cache-mode` explicitly to avoid the initial node pre-scan.
 - **sparse** - Sorted array with binary search (O(log n)). Low memory, best for regional extracts with sparse node ID coverage. **Requires sorted input** - PBF files from OSM/GeoFabrik are sorted; use `osmium sort` if unsure
-- **compact** - The same sorted nodes as `sparse`, bit-packed in blocks of 64 behind a block index: a temporary file roughly a third of the size (about 5.5 bytes per node instead of 16, depending on the data), so less scratch space and less page cache for the same lookups. Same output as `sparse`. **Requires sorted input**, like `sparse`. Not selected by `auto`
+- **compact** - The same sorted nodes as `sparse`, bit-packed in blocks of 64 behind a block index: a temporary file roughly a third of the size (about 5.5 bytes per node instead of 16, depending on the data), so less scratch space and less page cache for the same lookups. Same output as `sparse`. **Requires sorted input**, like `sparse`. Selected by `auto` for large sorted inputs (sparse cache of 4 GiB or more); slightly slower than `sparse` when everything fits in memory, faster and far smaller when it does not
 - **dense** - Direct array indexing by node ID (O(1)). File of 8 bytes per node ID, stored in blocks of 256 IDs; blocks without any node take no space. Best for dense node ID coverage or unsorted inputs that do not fit memory. Auto mode sizes dense caches from the pre-scanned maximum node ID; explicit dense mode uses `--node-cache-max-nodes`. Use `--node-cache` to place it on a large disk
 - **memory** - In-memory HashMap (O(1)). No disk I/O but high RAM usage (~24+ bytes per node). Auto mode only selects it for inputs with at most 1,000,000 nodes; for planet processing you'd need 384GB+ RAM
 
@@ -206,7 +206,7 @@ cosmo convert -i utah-latest.osm.pbf -f config.yaml -o pois.geojsonl \
 
 ## Output Formats
 
-The order of features within an output is not stable across runs when more than one thread is used; `--jobs 1` writes features in input file order.
+Features are written in input file order. The output does not depend on `--jobs`: the same input and configuration give the same bytes on every run.
 
 ### GeoJSON
 Complete FeatureCollection in a single file. Best for small extracts and web mapping.
@@ -220,7 +220,7 @@ cosmo convert -i data.osm.pbf -f config.yaml -o - | tippecanoe
 ### GeoParquet
 Columnar format with spatial metadata, written according to [GeoParquet 2.0.0](https://geoparquet.org/releases/v2.0.0/). Geometry uses WKB with the native Parquet `GEOMETRY` logical type, WGS 84 longitude/latitude coordinates, and planar edges. The file metadata records the geometry types actually written, including multipolygons and geometry collections. Readers must support GeoParquet 2.0 / Parquet geometry logical types. For older readers, pass `--geoparquet-version 1.1.0` (or set `COSMO_GEOPARQUET_VERSION=1.1.0`) to write legacy WKB without the native logical type. Both versions include accurate geometry-type metadata; the option applies to every table in multi-table exports.
 
-Pages are uncompressed by default. Pass `--parquet-compression snappy`, `zstd` or `zstd:LEVEL` (1-22; bare `zstd` is level 3), or set `COSMO_PARQUET_COMPRESSION`, to compress them; the option applies to every table.
+Pages are compressed with Zstandard level 1 by default: about a third smaller than uncompressed at no measurable cost in conversion time. Pass `--parquet-compression none`, `snappy`, `zstd` or `zstd:LEVEL` (1-22; bare `zstd` is level 3), or set `COSMO_PARQUET_COMPRESSION`, to choose another; the option applies to every table.
 
 Optional bounding boxes, covering columns, and geospatial statistics are not currently emitted.
 

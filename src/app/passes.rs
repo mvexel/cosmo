@@ -21,7 +21,8 @@ use crate::storage::{NodeStoreReader, NodeStoreWriter};
 use crate::utils::{CounterKind, ProgressCounter};
 
 use super::nodeblock::{
-    collect_member_ways, par_node_blobs, DecodedBlob, NodeBlob, NodeBlobs, StringTable,
+    collect_member_ways, par_node_blobs, BlockSummary, DecodedBlob, NodeBlob, NodeBlobs, RawBlob,
+    StringTable,
 };
 use super::reporting::log_sorted_header;
 use super::sections::{Kinds, SectionIndex};
@@ -66,20 +67,57 @@ impl<'a> BlockSkipper<'a> {
     /// metadata. In every other case the block is parsed and the pass makes
     /// the decision (and the observations) itself.
     pub(crate) fn decode(&self, blob: NodeBlob) -> osmpbf::Result<DecodedBlob> {
-        let prefilter = &self.config.block_prefilter;
+        if !self.may_skip_unparsed() {
+            return blob.decode(None);
+        }
+        let rules_out = |strings: StringTable<'_>| self.rules_out(strings);
+        let decoded = blob.decode(Some(&rules_out))?;
+        if matches!(decoded, DecodedBlob::Skipped) {
+            self.record_skip();
+        }
+        Ok(decoded)
+    }
+
+    /// [`Self::decode`] for a node block whose coordinates are wanted
+    /// whether or not the block is parsed: one inflate serves both. The
+    /// nodes go to `visit`; the block is `None` when it was left unparsed.
+    ///
+    /// Returns `None` when the blob has to be decoded with [`Self::decode`]
+    /// instead, discarding what `visit` has seen.
+    pub(crate) fn decode_with_nodes(
+        &self,
+        raw: &RawBlob,
+        visit: impl FnMut(i64, f64, f64),
+    ) -> Option<(BlockSummary, Option<PrimitiveBlock>)> {
+        if !self.may_skip_unparsed() {
+            return raw.decode_nodes_and_block(visit, None);
+        }
+        let rules_out = |strings: StringTable<'_>| self.rules_out(strings);
+        let decoded = raw.decode_nodes_and_block(visit, Some(&rules_out))?;
+        if decoded.1.is_none() {
+            self.record_skip();
+        }
+        Some(decoded)
+    }
+
+    fn may_skip_unparsed(&self) -> bool {
         let observes = self.metadata_tables
             && self
                 .metadata_availability
                 .is_some_and(|availability| !availability.is_saturated());
-        if observes || !prefilter.can_rule_out(self.scope) {
-            return blob.decode(None);
+        !observes && self.config.block_prefilter.can_rule_out(self.scope)
+    }
+
+    fn rules_out(&self, strings: StringTable<'_>) -> bool {
+        self.config
+            .block_prefilter
+            .rules_out_entries(strings, self.scope)
+    }
+
+    fn record_skip(&self) {
+        if self.scope == PrefilterScope::Extraction {
+            self.config.block_prefilter.record_extraction_skip();
         }
-        let rules_out = |strings: StringTable<'_>| prefilter.rules_out_entries(strings, self.scope);
-        let decoded = blob.decode(Some(&rules_out))?;
-        if matches!(decoded, DecodedBlob::Skipped) && self.scope == PrefilterScope::Extraction {
-            prefilter.record_extraction_skip();
-        }
-        Ok(decoded)
     }
 }
 
