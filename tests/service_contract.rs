@@ -1,0 +1,724 @@
+use serde_json::Value;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+const FILTERS: &str = "tables:\n  trees:\n    filter: 'natural=tree'\n    geometry:\n      node: true\n    columns: []\n";
+fn command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cosmo"));
+    command.arg("--json-events");
+    command
+}
+fn events(output: &Output) -> Vec<Value> {
+    String::from_utf8(output.stderr.clone())
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let value: Value = serde_json::from_str(line).expect("every stderr line is JSON");
+            assert_eq!(value["schema_version"], 1);
+            value
+        })
+        .collect()
+}
+fn fixture() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture/library_square.osm.pbf")
+}
+fn convert(filters: &Path, output: &Path, manifest: &Path) -> Command {
+    let mut command = command();
+    command
+        .args(["convert", "--input"])
+        .arg(fixture())
+        .arg("--filters")
+        .arg(filters)
+        .arg("--output")
+        .arg(output)
+        .args(["--format", "geojsonl", "--node-cache-mode", "memory"])
+        .arg("--manifest")
+        .arg(manifest);
+    command
+}
+#[test]
+fn validation_and_argument_errors_are_machine_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filters.yaml");
+    fs::write(&path, FILTERS).unwrap();
+    let valid = command().arg("validate").arg(&path).output().unwrap();
+    assert!(valid.status.success());
+    assert!(valid.stdout.is_empty());
+    assert_eq!(
+        events(&valid).last().unwrap()["tables"],
+        serde_json::json!(["trees"])
+    );
+    fs::write(&path, "tables: {}").unwrap();
+    let invalid = command().arg("validate").arg(&path).output().unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(
+        events(&invalid).last().unwrap()["code"],
+        "validation_failed"
+    );
+    let usage = command()
+        .args(["convert", "--bad-option"])
+        .output()
+        .unwrap();
+    assert_eq!(usage.status.code(), Some(2));
+    assert_eq!(events(&usage).last().unwrap()["code"], "invalid_arguments");
+}
+#[test]
+fn streamed_data_is_separate_from_events_and_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = dir.path().join("filters.yaml");
+    let manifest = dir.path().join("manifest.json");
+    fs::write(&filters, FILTERS).unwrap();
+    let output = convert(&filters, Path::new("-"), &manifest)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", events(&output));
+    let rows: Vec<Value> = String::from_utf8(output.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row["type"] == "Feature"));
+    let manifest: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    assert_eq!(manifest["artifacts"][0]["features"], rows.len());
+    assert!(manifest["artifacts"][0]["path"].is_null());
+    assert_eq!(events(&output).last().unwrap(), &manifest);
+}
+#[test]
+fn manifest_lists_all_tables_including_empty_outputs_and_never_clobbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = dir.path().join("filters.yaml");
+    let manifest = dir.path().join("manifest.json");
+    let outputs = dir.path().join("outputs");
+    fs::write(&filters, format!("{FILTERS}  empty:\n    filter: 'natural=does_not_exist'\n    geometry:\n      node: true\n    columns: []\n")).unwrap();
+    let result = convert(&filters, &outputs, &manifest).output().unwrap();
+    assert!(result.status.success(), "{:?}", events(&result));
+    let before = fs::read(&manifest).unwrap();
+    let value: Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(value["artifacts"].as_array().unwrap().len(), 2);
+    assert_eq!(value["artifacts"][0]["features"], 0);
+    for artifact in value["artifacts"].as_array().unwrap() {
+        assert_eq!(
+            artifact["bytes"],
+            fs::metadata(artifact["path"].as_str().unwrap())
+                .unwrap()
+                .len()
+        );
+    }
+    let retry = convert(&filters, &outputs, &manifest).output().unwrap();
+    assert!(!retry.status.success());
+    assert_eq!(before, fs::read(manifest).unwrap());
+}
+#[test]
+fn failed_conversion_has_no_manifest_and_output_collision_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = dir.path().join("filters.yaml");
+    let manifest = dir.path().join("manifest.json");
+    fs::write(&filters, "tables: {}").unwrap();
+    let failure = convert(&filters, Path::new("-"), &manifest)
+        .output()
+        .unwrap();
+    assert_eq!(failure.status.code(), Some(1));
+    assert_eq!(
+        events(&failure).last().unwrap()["code"],
+        "conversion_failed"
+    );
+    assert!(!manifest.exists());
+    fs::write(&filters, FILTERS).unwrap();
+    let collision = convert(&filters, &manifest, &manifest).output().unwrap();
+    assert!(!collision.status.success());
+    assert!(!manifest.exists());
+}
+
+/// The terminal record of a failed run, with the invariants every failure shares.
+fn failure(output: &Output, exit: i32) -> Value {
+    assert_eq!(output.status.code(), Some(exit));
+    let events = events(output);
+    let failed = events.last().unwrap().clone();
+    assert_eq!(failed["event"], "failed", "{events:?}");
+    assert_eq!(
+        events.iter().filter(|e| e["event"] == "failed").count(),
+        1,
+        "exactly one terminal record"
+    );
+    assert_eq!(
+        failed["retryable"],
+        failed["class"] == "environment",
+        "retryable is derived from class"
+    );
+    assert!(failed["message"].is_string());
+    failed
+}
+fn filters_in(dir: &Path, yaml: &str) -> std::path::PathBuf {
+    let path = dir.join("filters.yaml");
+    fs::write(&path, yaml).unwrap();
+    path
+}
+/// A convert command with no manifest and explicit input/output.
+fn convert_plain(input: &Path, filters: &Path, output: &Path) -> Command {
+    let mut command = command();
+    command
+        .args(["convert", "--input"])
+        .arg(input)
+        .arg("--filters")
+        .arg(filters)
+        .arg("--output")
+        .arg(output);
+    command
+}
+
+#[test]
+fn failures_are_classified_for_retry_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), FILTERS);
+    let out = dir.path().join("out.geojsonl");
+
+    // A flag form Clap rejects is still reported as JSON.
+    let flag = Command::new(env!("CARGO_BIN_EXE_cosmo"))
+        .args(["--json-events=true", "validate"])
+        .arg(&filters)
+        .output()
+        .unwrap();
+    assert_eq!(failure(&flag, 2)["code"], "invalid_arguments");
+
+    // Clap usage errors: deterministic, exit 2.
+    let usage = failure(&command().args(["convert", "--nope"]).output().unwrap(), 2);
+    assert_eq!(
+        (&usage["code"], &usage["class"]),
+        (&"invalid_arguments".into(), &"input".into())
+    );
+    assert_eq!(usage["retryable"], false);
+
+    // Usage errors only detectable after parsing keep `conversion_failed` but are `input`.
+    let no_format = dir.path().join("out.unknown");
+    let cases: Vec<Command> = vec![
+        convert_plain(&fixture(), &filters, &no_format),
+        {
+            let mut c = convert_plain(&fixture(), &filters, &out);
+            c.args(["--geoparquet-version", "1.1.0"]);
+            c
+        },
+        {
+            let mut c = convert_plain(&fixture(), &filters, Path::new("-"));
+            c.args(["--format", "parquet"]);
+            c
+        },
+        {
+            let mut c = convert_plain(&fixture(), &filters, &out);
+            c.arg("--manifest").arg(&filters); // already exists
+            c
+        },
+    ];
+    for mut case in cases {
+        let failed = failure(&case.output().unwrap(), 1);
+        assert_eq!(failed["code"], "conversion_failed");
+        assert_eq!(failed["class"], "input", "{failed}");
+    }
+    assert!(!out.exists(), "usage errors are rejected before any output");
+
+    // Environment: nothing wrong with the request itself.
+    let missing_input = dir.path().join("missing.osm.pbf");
+    let missing_parent = dir.path().join("no/such/dir/out.geojsonl");
+    let missing_filters = dir.path().join("missing.yaml");
+    for mut case in [
+        convert_plain(&missing_input, &filters, &out),
+        convert_plain(&fixture(), &filters, &missing_parent),
+        convert_plain(&fixture(), &missing_filters, &out),
+    ] {
+        let failed = failure(&case.output().unwrap(), 1);
+        assert_eq!(failed["code"], "conversion_failed");
+        assert_eq!(failed["class"], "environment", "{failed}");
+        assert_eq!(failed["retryable"], true);
+        assert!(failed.get("diagnostics").is_none());
+    }
+    let unreadable = failure(
+        &command()
+            .arg("validate")
+            .arg(&missing_filters)
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(
+        (&unreadable["code"], &unreadable["class"]),
+        (&"validation_failed".into(), &"environment".into())
+    );
+
+    // Malformed input content is deterministic for that file.
+    let corrupt = dir.path().join("corrupt.osm.pbf");
+    fs::write(&corrupt, b"this is not an OSM PBF file, not even close").unwrap();
+    let failed = failure(
+        &convert_plain(&corrupt, &filters, &out).output().unwrap(),
+        1,
+    );
+    assert_eq!(failed["class"], "input", "{failed}");
+    let truncated = dir.path().join("truncated.osm.pbf");
+    fs::write(&truncated, &fs::read(fixture()).unwrap()[..3000]).unwrap();
+    let failed = failure(
+        &convert_plain(&truncated, &filters, &out).output().unwrap(),
+        1,
+    );
+    assert_eq!(failed["class"], "input", "{failed}");
+}
+
+#[test]
+fn validation_diagnostics_are_structured_and_path_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_text = dir.path().to_str().unwrap();
+    let path_free = |failed: &Value| {
+        let diagnostics = failed["diagnostics"].as_array().expect("diagnostics");
+        assert!(!diagnostics.is_empty());
+        for diagnostic in diagnostics {
+            let message = diagnostic["message"].as_str().unwrap();
+            assert!(!message.is_empty());
+            assert!(!message.contains(dir_text), "{message}");
+            assert!(!message.contains("filters.yaml"), "{message}");
+        }
+        diagnostics[0].clone()
+    };
+
+    // YAML syntax: position, no table. The top-level message still names the file.
+    let filters = filters_in(dir.path(), "tables:\n  trees:\n    geometry: [oops\n");
+    let failed = failure(
+        &command().arg("validate").arg(&filters).output().unwrap(),
+        1,
+    );
+    assert_eq!(
+        (&failed["code"], &failed["class"]),
+        (&"validation_failed".into(), &"input".into())
+    );
+    assert!(failed["message"].as_str().unwrap().contains(dir_text));
+    let diagnostic = path_free(&failed);
+    assert!(diagnostic["line"].as_u64().unwrap() >= 1);
+    assert!(diagnostic["column_number"].as_u64().unwrap() >= 1);
+    assert!(diagnostic.get("table").is_none());
+
+    // Filter DSL error: table.
+    let filters = filters_in(
+        dir.path(),
+        "tables:\n  trees:\n    filter: 'natural='\n    columns: []\n",
+    );
+    let failed = failure(
+        &command().arg("validate").arg(&filters).output().unwrap(),
+        1,
+    );
+    assert_eq!(path_free(&failed)["table"], "trees");
+
+    // Column error: table and column, which the human message does not name.
+    let yaml = "tables:\n  trees:\n    filter: 'natural=tree'\n    columns:\n      - {name: kind, source: 'mapping:nope'}\n";
+    let filters = filters_in(dir.path(), yaml);
+    let failed = failure(
+        &command().arg("validate").arg(&filters).output().unwrap(),
+        1,
+    );
+    let diagnostic = path_free(&failed);
+    assert_eq!(
+        diagnostic,
+        serde_json::json!({"message": "Unknown mapping: nope", "table": "trees", "column": "kind"})
+    );
+
+    // The same diagnostics accompany a convert that fails on its configuration.
+    let out = dir.path().join("out.geojsonl");
+    let failed = failure(
+        &convert_plain(&fixture(), &filters, &out).output().unwrap(),
+        1,
+    );
+    assert_eq!(
+        (&failed["code"], &failed["class"]),
+        (&"conversion_failed".into(), &"input".into())
+    );
+    assert_eq!(path_free(&failed), diagnostic);
+
+    // Table names are file names in multi-table output and must not escape it
+    // or collide on a case-insensitive filesystem.
+    let table = "\n    filter: 'natural=tree'\n    columns: []\n";
+    let filters = filters_in(
+        dir.path(),
+        &format!("tables:\n  '../escape':{table}  other:{table}"),
+    );
+    let failed = failure(
+        &command().arg("validate").arg(&filters).output().unwrap(),
+        1,
+    );
+    assert_eq!(path_free(&failed)["table"], "../escape");
+    let filters = filters_in(dir.path(), &format!("tables:\n  a:{table}  A:{table}"));
+    let failed = failure(
+        &command().arg("validate").arg(&filters).output().unwrap(),
+        1,
+    );
+    assert!(path_free(&failed)["message"]
+        .as_str()
+        .unwrap()
+        .contains("differ only by case"));
+    // A single table goes to the supplied output file, so its name is unrestricted.
+    let filters = filters_in(
+        dir.path(),
+        "table:\n  name: 'osm/trees'\n  filter: 'natural=tree'\n  columns: []\n",
+    );
+    let output = convert_plain(&fixture(), &filters, &out).output().unwrap();
+    assert!(output.status.success(), "{:?}", events(&output));
+    assert_eq!(
+        events(&output).last().unwrap()["artifacts"][0]["table"],
+        "osm/trees"
+    );
+
+    // Duplicate column names fail validation, whatever the output format.
+    let yaml = "tables:\n  trees:\n    filter: 'natural=tree'\n    columns:\n      - {name: kind, source: 'tag:a'}\n      - {name: kind, source: 'tag:b'}\n";
+    let filters = filters_in(dir.path(), yaml);
+    let failed = failure(
+        &command().arg("validate").arg(&filters).output().unwrap(),
+        1,
+    );
+    let diagnostic = path_free(&failed);
+    assert_eq!(
+        (&diagnostic["table"], &diagnostic["column"]),
+        (&"trees".into(), &"kind".into())
+    );
+
+    // A column name reserved by one format passes `validate` but is still an
+    // input failure with a diagnostic when that format is requested.
+    let yaml = "tables:\n  trees:\n    filter: 'natural=tree'\n    columns:\n      - {name: geometry, source: 'tag:a'}\n";
+    let filters = filters_in(dir.path(), yaml);
+    assert!(command()
+        .arg("validate")
+        .arg(&filters)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let parquet = dir.path().join("reserved.parquet");
+    let failed = failure(
+        &convert_plain(&fixture(), &filters, &parquet)
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(failed["class"], "input");
+    let diagnostic = path_free(&failed);
+    assert_eq!(
+        (&diagnostic["table"], &diagnostic["column"]),
+        (&"trees".into(), &"geometry".into())
+    );
+    assert!(!parquet.exists());
+}
+
+const WAYS: &str = "tables:\n  roads:\n    filter: 'highway'\n    geometry:\n      way: linestring\n    columns: []\n";
+
+#[test]
+fn progress_events_have_stable_ids_units_and_truthful_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), WAYS);
+    let out = dir.path().join("out.geojsonl");
+    // Default auto mode: the pre-scan runs, so later passes know their totals.
+    let output = convert_plain(&fixture(), &filters, &out).output().unwrap();
+    assert!(output.status.success(), "{:?}", events(&output));
+    let events = events(&output);
+    let progress: Vec<&Value> = events.iter().filter(|e| e["event"] == "progress").collect();
+    for event in &progress {
+        assert!(event["counter_id"].is_string() && event["unit"].is_string());
+        assert!(event["counter"].is_string() && event["count"].is_u64());
+        assert!(event["total"].is_null() || event["total"].is_u64());
+        if let Some(total) = event["total"].as_u64() {
+            assert!(event["count"].as_u64().unwrap() <= total);
+        }
+    }
+    let last = |id: &str| {
+        *progress
+            .iter()
+            .rfind(|e| e["counter_id"] == id)
+            .unwrap_or_else(|| panic!("no {id} progress in {progress:?}"))
+    };
+    let prescan = last("prescanned_nodes");
+    assert_eq!(prescan["unit"], "nodes");
+    assert!(prescan["total"].is_null());
+    let indexed = last("indexed_nodes");
+    assert_eq!(indexed["unit"], "nodes");
+    assert_eq!(indexed["total"], prescan["count"]);
+    assert_eq!(indexed["count"], indexed["total"]);
+    let blocks = last("processed_blocks");
+    assert_eq!(blocks["unit"], "blocks");
+    assert_eq!(blocks["count"], blocks["total"]);
+    let ids: std::collections::BTreeSet<&str> = progress
+        .iter()
+        .map(|e| e["counter_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids.into_iter().collect::<Vec<_>>(),
+        ["indexed_nodes", "prescanned_nodes", "processed_blocks"]
+    );
+
+    // Without an earlier pass over the input there is no total to report.
+    let nodes_only = "tables:\n  trees:\n    filter: 'natural=tree'\n    geometry:\n      node: true\n      way: false\n      closed_way: false\n    columns: []\n";
+    let filters = filters_in(dir.path(), nodes_only);
+    let output = convert_plain(&fixture(), &filters, Path::new("-"))
+        .args(["--format", "geojsonl"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    for event in self::events(&output) {
+        if event["event"] == "progress" {
+            assert_eq!(event["counter_id"], "processed_blocks");
+            assert!(event["total"].is_null());
+        }
+    }
+}
+
+#[test]
+fn verbose_runs_stay_ndjson_and_completed_is_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), WAYS);
+    let out = dir.path().join("out.parquet");
+    let manifest = dir.path().join("manifest.json");
+    let output = convert_plain(&fixture(), &filters, &out)
+        .arg("-v")
+        .arg("--manifest")
+        .arg(&manifest)
+        .env("RUST_LOG", "info,cosmo=not_a_level,=,cosmo=debug")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let events = events(&output); // every stderr line parsed as JSON
+    let last = events.last().unwrap();
+    assert_eq!(last["event"], "completed");
+    assert_eq!(
+        events.iter().filter(|e| e["event"] == "completed").count(),
+        1
+    );
+    // The canonical format name, not the flag/extension spelling.
+    assert_eq!(last["format"], "geoparquet");
+    let artifact = &last["artifacts"][0];
+    assert_eq!(artifact["path"], out.to_str().unwrap());
+    assert_eq!(artifact["bytes"], fs::metadata(&out).unwrap().len());
+    assert!(artifact["features"].as_u64().unwrap() > 0);
+    assert_eq!(
+        last,
+        &serde_json::from_slice::<Value>(&fs::read(&manifest).unwrap()).unwrap()
+    );
+    // -v diagnostics were emitted, all before `completed`.
+    assert!(events.iter().any(|e| e["event"] == "diagnostic"
+        && e["fields"]["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("Done!"))));
+    // Invalid RUST_LOG directives are reported as events and otherwise ignored.
+    let ignored: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["event"] == "diagnostic" && e["fields"]["directive"].is_string())
+        .collect();
+    assert_eq!(ignored.len(), 2, "{ignored:?}");
+    assert_eq!(ignored[0]["fields"]["directive"], "cosmo=not_a_level");
+    assert_eq!(ignored[0]["level"], "WARN");
+    // Only the attempt's own files exist: no manifest temp file survives.
+    let mut names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["filters.yaml", "manifest.json", "out.parquet"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&manifest), mode(&out), "manifest mode matches outputs");
+    }
+}
+
+#[test]
+fn help_and_version_keep_clap_output() {
+    for flag in ["--help", "--version"] {
+        let output = command().arg(flag).output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        assert!(String::from_utf8(output.stdout).unwrap().contains("cosmo"));
+    }
+    let output = command().args(["convert", "--help"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("--manifest"));
+}
+
+#[test]
+fn failures_after_manifest_validation_leave_no_manifest_or_temp_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let attempt = dir.path().join("attempt");
+    fs::create_dir(&attempt).unwrap();
+    let filters = filters_in(dir.path(), FILTERS);
+    let manifest = attempt.join("manifest.json");
+    let corrupt = dir.path().join("corrupt.osm.pbf");
+    fs::write(&corrupt, b"this is not an OSM PBF file, not even close").unwrap();
+    for (input, output) in [
+        (corrupt.clone(), attempt.join("out.geojsonl")),
+        (fixture(), dir.path().join("missing/out.geojsonl")),
+    ] {
+        let failed = failure(
+            &convert_plain(&input, &filters, &output)
+                .arg("--manifest")
+                .arg(&manifest)
+                .output()
+                .unwrap(),
+            1,
+        );
+        assert_eq!(failed["code"], "conversion_failed");
+        let left: Vec<_> = fs::read_dir(&attempt)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|name| name != "out.geojsonl") // partial outputs are documented
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+#[test]
+fn manifest_aliases_of_run_outputs_are_rejected_up_front() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), FILTERS);
+    let rejected = |command: &mut Command| {
+        let failed = failure(&command.output().unwrap(), 1);
+        assert_eq!(failed["class"], "input", "{failed}");
+        assert!(
+            !events(&command.output().unwrap())
+                .iter()
+                .any(|e| e["event"] == "phase"),
+            "rejected before any work"
+        );
+    };
+
+    // Multi-table output directory (not yet created).
+    let two = dir.path().join("two.yaml");
+    fs::write(&two, format!("{FILTERS}  other:\n    filter: 'amenity'\n    geometry:\n      node: true\n    columns: []\n")).unwrap();
+    let outputs = dir.path().join("outputs");
+    rejected(&mut convert(&two, &outputs, &outputs));
+    assert!(!outputs.exists());
+
+    // Explicit node cache path.
+    let cache = dir.path().join("nodes.cache");
+    let out = dir.path().join("out.geojsonl");
+    rejected(
+        convert(&filters, &out, &cache)
+            .arg("--node-cache")
+            .arg(&cache),
+    );
+    assert!(!cache.exists() && !out.exists());
+
+    // The same file reached through a symlinked directory.
+    #[cfg(unix)]
+    {
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        rejected(&mut convert(
+            &filters,
+            &real.join("same.geojsonl"),
+            &link.join("same.geojsonl"),
+        ));
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn human_mode_output_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let human = || Command::new(env!("CARGO_BIN_EXE_cosmo"));
+    let filters = filters_in(dir.path(), "tables: {}");
+    let invalid = human().arg("validate").arg(&filters).output().unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(invalid.stderr).unwrap(),
+        "Error: CLI: Failed to compile filter config: Config must define at least one table (use 'table:' or 'tables:')\n"
+    );
+
+    fs::write(&filters, "tables:\n  trees: [oops\n").unwrap();
+    let invalid = human().arg("validate").arg(&filters).output().unwrap();
+    let stderr = String::from_utf8(invalid.stderr).unwrap();
+    assert!(
+        stderr.starts_with(&format!(
+            "Error: Failed to load filter configuration from {filters:?}: failed to parse filter configuration {} as YAML: ",
+            filters.display()
+        )),
+        "{stderr}"
+    );
+
+    fs::write(&filters, FILTERS).unwrap();
+    let valid = human().arg("validate").arg(&filters).output().unwrap();
+    assert_eq!(
+        String::from_utf8(valid.stdout).unwrap(),
+        "✓ Configuration is valid\n"
+    );
+    assert!(valid.stderr.is_empty());
+
+    let out = dir.path().join("out.geojsonl");
+    let converted = human()
+        .args(["convert", "--node-cache-mode", "memory", "--input"])
+        .arg(fixture())
+        .arg("--filters")
+        .arg(&filters)
+        .arg("--output")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(converted.status.success());
+    assert!(converted.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(converted.stderr).unwrap(),
+        "\rPass 1/2: indexing: 0\rPass 1/2: indexing: 3119\n\rPass 2/2: blocks: 0\rPass 2/2: blocks: 3\n"
+    );
+}
+
+/// A panic must end the event stream and the process at once: a worker-thread
+/// panic is otherwise only re-raised after the remaining input has been drained.
+#[cfg(debug_assertions)]
+#[test]
+fn panic_is_the_terminal_record_and_stops_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let filters = filters_in(dir.path(), WAYS);
+    // PBF is a sequence of blobs, so repeating the fixture gives a valid input with
+    // enough data blocks (300) for several progress records after the first block.
+    let input = dir.path().join("repeated.osm.pbf");
+    fs::write(&input, fs::read(fixture()).unwrap().repeat(100)).unwrap();
+    let out = dir.path().join("out.geojsonl");
+    let manifest = dir.path().join("manifest.json");
+    let run = |panic_at: Option<&str>| {
+        let _ = fs::remove_file(&out);
+        let mut command = convert_plain(&input, &filters, &out);
+        command
+            .args(["--node-cache-mode", "memory", "--manifest"])
+            .arg(&manifest);
+        if let Some(block) = panic_at {
+            command.env("COSMO_DEBUG_PANIC_AT_BLOCK", block);
+        }
+        command.output().unwrap()
+    };
+
+    let output = run(Some("1"));
+    let failed = failure(&output, 101);
+    assert_eq!(
+        (&failed["code"], &failed["class"], &failed["retryable"]),
+        (&"internal_error".into(), &"internal".into(), &false.into())
+    );
+    let events = events(&output); // also: no plain-text panic report on stderr
+    let blocks: Vec<u64> = events
+        .iter()
+        .filter(|e| e["counter_id"] == "processed_blocks")
+        .map(|e| e["count"].as_u64().unwrap())
+        .collect();
+    assert_eq!(blocks, [0], "no extraction progress after the panic");
+    assert!(!events.iter().any(|e| e["phase"] == "finalizing_outputs"));
+    assert!(!manifest.exists());
+
+    // The same input without the trigger does report those later records, so the
+    // assertions above are about the panic and not about the input.
+    let output = run(None);
+    assert!(output.status.success());
+    let counts: Vec<u64> = self::events(&output)
+        .iter()
+        .filter(|e| e["counter_id"] == "processed_blocks")
+        .map(|e| e["count"].as_u64().unwrap())
+        .collect();
+    assert!(counts.contains(&100) && counts.contains(&300), "{counts:?}");
+}

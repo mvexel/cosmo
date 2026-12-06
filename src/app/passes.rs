@@ -4,7 +4,7 @@ use osmpbf::{BlobDecode, BlobReader, Element, RelMemberType};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::app::cache::NodeCacheStats;
@@ -13,7 +13,7 @@ use crate::metadata::MetadataAvailability;
 use crate::pipeline::{BlockProcessor, NodesOnlyProcessor, StandardProcessor, WayStore};
 use crate::sinks::FeatureRow;
 use crate::storage::{NodeStoreReader, NodeStoreWriter};
-use crate::utils::ProgressCounter;
+use crate::utils::{CounterKind, ProgressCounter};
 
 use super::reporting::log_sorted_header;
 use super::sink_setup::SinkMap;
@@ -30,7 +30,12 @@ pub(crate) fn needs_way_store(config: &CompiledConfig) -> bool {
 pub(crate) fn prescan_node_cache_stats(path: &Path) -> Result<NodeCacheStats> {
     let mut reader = BlobReader::from_path(path)?;
     let mut stats = NodeCacheStats::new();
-    let progress = ProgressCounter::new("Pre-scan: nodes", 1_000_000);
+    let progress = ProgressCounter::new(
+        "Pre-scan: nodes",
+        CounterKind::PRESCANNED_NODES,
+        None,
+        1_000_000,
+    );
 
     reader.try_for_each(|blob_result| -> Result<()> {
         let blob = blob_result?;
@@ -80,7 +85,12 @@ pub(crate) fn pass0_scan_relations(
 ) -> Result<HashSet<i64>> {
     let reader = BlobReader::from_path(path)?;
     let way_ids: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
-    let progress = Arc::new(ProgressCounter::new("Pass 0: scanning relations", 10_000));
+    let progress = Arc::new(ProgressCounter::new(
+        "Pass 0: scanning relations",
+        CounterKind::SELECTED_RELATIONS,
+        None,
+        10_000,
+    ));
 
     let way_ids_ref = Arc::clone(&way_ids);
     let progress_ref = Arc::clone(&progress);
@@ -141,13 +151,24 @@ pub(crate) fn pass0_scan_relations(
     Ok(way_ids)
 }
 
+pub(crate) struct IndexedInput {
+    pub node_store: NodeStoreWriter,
+    pub node_count: u64,
+    pub way_store: WayStore,
+    /// Number of OSM data blocks in the input, as decoded by this pass.
+    pub data_blocks: u64,
+}
+
 pub(crate) fn pass1_index_nodes(
     path: &Path,
     node_store: NodeStoreWriter,
     use_parallel: bool,
     way_filter: Option<Arc<HashSet<i64>>>,
-) -> Result<(NodeStoreWriter, u64, WayStore)> {
+    expected_nodes: Option<u64>,
+) -> Result<IndexedInput> {
     let mut reader = BlobReader::from_path(path)?;
+    // Counted for free here so the extraction pass can report a real block total.
+    let data_blocks = Arc::new(AtomicU64::new(0));
     let (tx, rx) = bounded::<Vec<(u64, f64, f64)>>(64);
     let way_store: Arc<Mutex<WayStore>> = Arc::new(Mutex::new(HashMap::new()));
     let header_logged = Arc::new(AtomicBool::new(false));
@@ -155,7 +176,12 @@ pub(crate) fn pass1_index_nodes(
     let writer = std::thread::spawn(move || -> Result<(NodeStoreWriter, u64)> {
         let mut node_store = node_store;
         let mut node_count = 0u64;
-        let progress = ProgressCounter::new("Pass 1/2: indexing", 100_000);
+        let progress = ProgressCounter::new(
+            "Pass 1/2: indexing",
+            CounterKind::INDEXED_NODES,
+            expected_nodes,
+            100_000,
+        );
 
         for batch in rx {
             let batch_len = batch.len() as u64;
@@ -179,6 +205,7 @@ pub(crate) fn pass1_index_nodes(
         let tx = tx.clone();
         let way_store = Arc::clone(&way_store);
         let way_filter = way_filter.clone();
+        let data_blocks = Arc::clone(&data_blocks);
         reader
             .par_bridge()
             .try_for_each(move |blob_result| -> Result<()> {
@@ -189,6 +216,7 @@ pub(crate) fn pass1_index_nodes(
                         Ok(())
                     }
                     Ok(BlobDecode::OsmData(block)) => {
+                        data_blocks.fetch_add(1, Ordering::Relaxed);
                         let mut node_batch = Vec::new();
                         let mut way_batch: Vec<(i64, Vec<i64>)> = Vec::new();
                         for element in block.elements() {
@@ -239,6 +267,7 @@ pub(crate) fn pass1_index_nodes(
                     Ok(())
                 }
                 Ok(BlobDecode::OsmData(block)) => {
+                    data_blocks.fetch_add(1, Ordering::Relaxed);
                     let mut node_batch = Vec::new();
                     for element in block.elements() {
                         match element {
@@ -305,7 +334,12 @@ pub(crate) fn pass1_index_nodes(
         .expect("way_store Arc should have single owner after decode")
         .into_inner()
         .unwrap();
-    Ok((node_store, node_count, way_store))
+    Ok(IndexedInput {
+        node_store,
+        node_count,
+        way_store,
+        data_blocks: data_blocks.load(Ordering::Relaxed),
+    })
 }
 
 pub(crate) fn run_pass<P>(
@@ -313,13 +347,19 @@ pub(crate) fn run_pass<P>(
     processor: Arc<P>,
     sinks: SinkMap,
     label: &'static str,
+    total_blocks: Option<u64>,
 ) -> Result<HashMap<String, u64>>
 where
     P: BlockProcessor + 'static,
 {
     let reader = BlobReader::from_path(path)?;
     let (tx, rx) = bounded::<Vec<(String, FeatureRow)>>(64);
-    let progress = Arc::new(ProgressCounter::new(label, 100));
+    let progress = Arc::new(ProgressCounter::new(
+        label,
+        CounterKind::PROCESSED_BLOCKS,
+        total_blocks,
+        100,
+    ));
 
     let sinks_clone = sinks.clone();
     let writer = std::thread::spawn(move || -> Result<HashMap<String, u64>> {
@@ -357,6 +397,8 @@ where
             };
 
             progress.inc(1);
+            #[cfg(debug_assertions)]
+            crate::events::debug_panic_trigger();
 
             let batch = processor.process_block(block)?;
             if !batch.is_empty() {
@@ -399,8 +441,16 @@ where
     Ok(match_counts)
 }
 
+/// The input file for an extraction pass, with its data block count when an
+/// earlier pass has already read it.
+#[derive(Clone, Copy)]
+pub(crate) struct ExtractionInput<'a> {
+    pub path: &'a Path,
+    pub data_blocks: Option<u64>,
+}
+
 pub(crate) fn pass2_process(
-    path: &Path,
+    input: ExtractionInput<'_>,
     config: Arc<CompiledConfig>,
     runtime: Arc<RuntimeConfig>,
     node_store: Arc<NodeStoreReader>,
@@ -416,7 +466,13 @@ pub(crate) fn pass2_process(
         way_store,
         metadata_availability,
     });
-    let counts = run_pass(path, Arc::clone(&processor), sinks, "Pass 2/2: blocks")?;
+    let counts = run_pass(
+        input.path,
+        Arc::clone(&processor),
+        sinks,
+        "Pass 2/2: blocks",
+        input.data_blocks,
+    )?;
     let failures = processor
         .relation_failures
         .lock()
@@ -439,7 +495,8 @@ pub(crate) fn pass_nodes_only(
         runtime,
         metadata_availability,
     });
-    run_pass(path, processor, sinks, "Single pass: blocks")
+    // No earlier pass has read the input, so the block total is unknown.
+    run_pass(path, processor, sinks, "Single pass: blocks", None)
 }
 
 #[cfg(test)]

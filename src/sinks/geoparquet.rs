@@ -1,5 +1,5 @@
 use super::{ColumnSpec, ColumnType, ColumnValue, DataSink, FeatureRow};
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use arrow_array::{BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use geozero::{CoordDimensions, ToWkb};
@@ -85,11 +85,18 @@ impl GeoParquetSink {
             names.insert("properties");
         }
         for column in &columns {
-            ensure!(
-                names.insert(&column.name),
-                "Duplicate or reserved GeoParquet column name: {}",
-                column.name
-            );
+            // Deterministic for the configuration (and --all-tags): a config failure,
+            // not an internal one. Duplicates are also rejected at compile time.
+            if !names.insert(&column.name) {
+                let message = format!(
+                    "Duplicate or reserved GeoParquet column name: {}",
+                    column.name
+                );
+                return Err(crate::failure::config(
+                    crate::failure::Diagnostic::new(message.clone()).column(&column.name),
+                    anyhow::anyhow!(message),
+                ));
+            }
         }
 
         let file = File::create(path.as_ref())

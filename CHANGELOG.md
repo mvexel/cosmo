@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows pre-1.0 semantic versioning.
 
+## [Unreleased]
+
+### Added
+
+- Subprocess integration contract for running Cosmo from a service or worker, documented in `docs/service-contract.md`:
+  - `--json-events` writes versioned newline-delimited JSON to stderr: `phase`, `progress`, `diagnostic`, and a terminal `validated`, `completed`, or `failed` record.
+  - `convert --manifest PATH` atomically publishes the `completed` record as a file, without clobbering, after all outputs are closed.
+  - `failed` records carry a stable `code`, a `class` (`input`, `environment`, `internal`) derived from typed errors, and `retryable`.
+  - Invalid filter configurations add path-free `diagnostics` with `table`, `column`, `mapping`, and YAML `line`/`column_number` where known.
+  - `progress` records carry a stable `counter_id`, a `unit`, and a `total` when an earlier pass already established it.
+  - With `--json-events`, a panic is reported as a `failed` record with code `internal_error` and the process exits immediately with status 101.
+
+### Changed
+
+- Configurations with more than one table now reject table names that cannot be distinct output files: empty names, `.`, `..`, names containing `/`, `\`, or NUL, and names that differ only by case. Single-table configurations are unaffected.
+- Duplicate column names within a table are now a configuration error for every output format and are reported by `validate`. Previously only GeoParquet rejected them, when the output was created.
+- When several tables are invalid, the error reported is for the first table in sorted name order rather than an arbitrary one.
+
+### Fixed
+
+- A multi-table table name such as `../x` could place an output file outside the output directory.
+- Two tables whose names differ only by simple case (such as `a` and `A`) silently wrote the same file on case-insensitive filesystems. Names that collide only under Unicode normalization or full case folding are not yet detected.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added

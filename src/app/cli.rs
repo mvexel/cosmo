@@ -11,6 +11,10 @@ pub struct Cli {
     #[arg(short, long, env = "COSMO_VERBOSE", global = true)]
     pub verbose: bool,
 
+    /// Emit versioned JSON events on stderr (stdout remains data-only)
+    #[arg(long, global = true)]
+    pub json_events: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -32,6 +36,10 @@ pub struct ValidateArgs {
 
 #[derive(Args)]
 pub struct ConvertArgs {
+    /// Write a completion manifest after all outputs are finalized; must not exist
+    #[arg(long)]
+    pub manifest: Option<PathBuf>,
+
     /// Input PBF file
     #[arg(short, long, env = "COSMO_INPUT")]
     pub input: PathBuf,
@@ -91,6 +99,10 @@ fn parse_bbox(s: &str) -> Result<[f64; 4], String> {
 
     let [min_lon, min_lat, max_lon, max_lat] = [coords[0], coords[1], coords[2], coords[3]];
 
+    if !coords.iter().all(|value| value.is_finite()) {
+        return Err("bbox coordinates must be finite".to_string());
+    }
+
     if min_lon > max_lon {
         return Err(format!(
             "bbox min_lon ({min_lon}) must be <= max_lon ({max_lon})"
@@ -114,6 +126,12 @@ fn parse_bbox(s: &str) -> Result<[f64; 4], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_bbox_rejects_non_finite_values() {
+        assert!(parse_bbox("NaN,0,1,1").is_err());
+        assert!(parse_bbox("0,0,inf,1").is_err());
+    }
 
     #[test]
     fn parse_bbox_valid_utah() {

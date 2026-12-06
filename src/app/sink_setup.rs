@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::config::{CompiledConfig, CompiledTable};
+use crate::failure;
 use crate::sinks::{
     ColumnSpec, CsvWktSink, DataSink, GeoJsonSink, GeoJsonlSink, GeoParquetSink, GeoParquetVersion,
     MapRouletteSink, OutputFormat,
@@ -23,9 +24,9 @@ pub fn init_sink(
     match format {
         OutputFormat::GeoJson => {
             if output == Path::new("-") {
-                anyhow::bail!(
+                return Err(failure::input(anyhow!(
                     "CLI: GeoJSON output to stdout is not supported; use geojsonl instead"
-                );
+                )));
             }
             tracing::info!("Sink: {} -> {:?}", output_format_label(format), output);
             Ok(Box::new(GeoJsonSink::new(output)?))
@@ -41,7 +42,9 @@ pub fn init_sink(
         }
         OutputFormat::GeoParquet => {
             if output == Path::new("-") {
-                anyhow::bail!("CLI: Parquet output to stdout is not supported");
+                return Err(failure::input(anyhow!(
+                    "CLI: Parquet output to stdout is not supported"
+                )));
             }
             let columns = collect_columns(config)?;
             tracing::info!(
@@ -50,12 +53,14 @@ pub fn init_sink(
                 output,
                 columns.len()
             );
+            let table = config.tables.keys().next().map_or("", String::as_str);
             let sink = GeoParquetSink::new_with_version(
                 output,
                 columns,
                 include_properties,
                 geoparquet_version,
-            )?;
+            )
+            .map_err(|error| failure::in_table(error, table))?;
             Ok(Box::new(sink))
         }
         OutputFormat::Csv => {
@@ -97,7 +102,9 @@ pub fn init_sinks(
     geoparquet_version: GeoParquetVersion,
 ) -> Result<SinkMap> {
     if output_dir == Path::new("-") {
-        anyhow::bail!("Multi-table output to stdout is not supported; specify a directory path");
+        return Err(failure::input(anyhow!(
+            "Multi-table output to stdout is not supported; specify a directory path"
+        )));
     }
 
     if !output_dir.exists() {
@@ -105,7 +112,9 @@ pub fn init_sinks(
             .with_context(|| format!("Failed to create output directory: {output_dir:?}"))?;
         tracing::info!("Created output directory: {:?}", output_dir);
     } else if !output_dir.is_dir() {
-        anyhow::bail!("Output path exists but is not a directory: {output_dir:?}");
+        return Err(failure::environment(anyhow!(
+            "Output path exists but is not a directory: {output_dir:?}"
+        )));
     }
 
     let mut sinks = HashMap::new();
@@ -119,12 +128,15 @@ pub fn init_sinks(
             OutputFormat::GeoJsonl => Box::new(GeoJsonlSink::new(&file_path)?),
             OutputFormat::GeoParquet => {
                 let columns = collect_columns_for_table(table_config)?;
-                Box::new(GeoParquetSink::new_with_version(
-                    &file_path,
-                    columns,
-                    include_properties,
-                    geoparquet_version,
-                )?)
+                Box::new(
+                    GeoParquetSink::new_with_version(
+                        &file_path,
+                        columns,
+                        include_properties,
+                        geoparquet_version,
+                    )
+                    .map_err(|error| failure::in_table(error, table_name))?,
+                )
             }
             OutputFormat::Csv => {
                 let columns = collect_columns_for_table(table_config)?;

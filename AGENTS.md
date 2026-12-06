@@ -12,6 +12,8 @@
 cosmo/
 ├── src/
 │   ├── main.rs              # CLI entrypoint
+│   ├── events.rs            # Subprocess contract: --json-events records, completion manifest
+│   ├── failure.rs           # Failure classification (input/environment/internal), config diagnostics
 │   ├── app/
 │   │   └── mod.rs           # CLI argument parsing, application logic
 │   ├── pipeline/
@@ -26,10 +28,12 @@ cosmo/
 │   └── storage/
 │       └── mod.rs           # Node coordinate cache (sparse, dense, memory modes)
 ├── tests/
-│   └── pbf_integration.rs   # Integration tests using fixture PBF
+│   ├── pbf_integration.rs   # Integration tests using fixture PBF
+│   └── service_contract.rs  # Subprocess contract tests (events, manifest, failure classes)
 ├── examples/                # Example filter YAML files
 ├── fixture/                 # Test PBF file (library_square.osm.pbf)
 ├── docs/
+│   ├── service-contract.md  # Versioned subprocess contract (--json-events, --manifest)
 │   └── sinks.md             # Documentation for implementing new sinks
 ├── Cargo.toml               # Dependencies and project metadata
 └── README.md                # User-facing documentation
@@ -96,7 +100,7 @@ tables:
       relation: true/false
     columns:
       - name: "<output_column>"
-        source: "tag:<key>" | "meta:<field>" | "tags" | "meta" | "refs" | "cel:<expr>"
+        source: "tag:<key>" | "meta:<field>" | "tags" | "meta" | "refs" | "expr:<cel expression>" | "const:<value>" | "mapping:<name>"
         type: "string" | "integer" | "float" | "json"
 ```
 
