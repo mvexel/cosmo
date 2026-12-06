@@ -382,6 +382,8 @@ fn filters_in(dir: &Path, yaml: &str) -> std::path::PathBuf {
 #[test]
 fn output_bytes_do_not_depend_on_jobs() {
     const FIXTURE_FILTERS: &str = "tables:\n  features:\n    filter: 'natural=tree | highway | building'\n    geometry:\n      node: true\n      way: linestring\n      closed_way: polygon\n      relation: true\n    columns:\n      - name: id\n        source: 'meta:id'\n        type: integer\n";
+    // JSON columns: their text must not depend on the thread count either.
+    const JSON_COLUMNS: &str = "      - name: tags\n        source: tags\n        type: json\n      - name: meta\n        source: meta\n        type: json\n      - name: refs\n        source: refs\n        type: json\n";
     const EVERYTHING: &str = "tables:\n  features:\n    filter: {}\n    geometry:\n      node: true\n      way: linestring\n    columns:\n      - name: id\n        source: 'meta:id'\n        type: integer\n";
     let dir = tempfile::tempdir().unwrap();
 
@@ -434,14 +436,24 @@ fn output_bytes_do_not_depend_on_jobs() {
 
     let everything = dir.path().join("everything.yaml");
     fs::write(&everything, EVERYTHING).unwrap();
-    let inputs: [(&str, _, _, &[Option<&str>]); 3] = [
+    let json_dir = tempfile::tempdir().unwrap();
+    let everything_json = dir.path().join("everything-json.yaml");
+    fs::write(&everything_json, format!("{EVERYTHING}{JSON_COLUMNS}")).unwrap();
+    let inputs: [(&str, _, _, &[Option<&str>]); 5] = [
         (
             "fixture",
             fixture(),
             filters_in(dir.path(), FIXTURE_FILTERS),
             &[None],
         ),
-        ("generated", generated, everything.clone(), &[None]),
+        (
+            "fixture-json",
+            fixture(),
+            filters_in(json_dir.path(), &format!("{FIXTURE_FILTERS}{JSON_COLUMNS}")),
+            &[None],
+        ),
+        ("generated", generated.clone(), everything.clone(), &[None]),
+        ("generated-json", generated, everything_json, &[None]),
         (
             "clipped",
             clipped,

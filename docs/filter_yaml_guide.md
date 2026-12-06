@@ -471,6 +471,18 @@ Example output:
 
 For GeoParquet output, these declared columns are written as first-class Parquet columns. The sink omits the extra `properties` JSON column unless `--all-tags` is enabled.
 
+How a `json` column is written depends on the format:
+
+| Format | A `json` column holds |
+| ------ | --------------------- |
+| GeoJSON, GeoJSONL, MapRoulette | The JSON value itself, nested in the feature's `properties`. |
+| GeoParquet | The compact JSON text of the value (`{"highway":"primary","name":"Main Street"}`, `[101,102,103]`) in a UTF-8 string column, without a Parquet JSON annotation: parse it in the reader, for example `tags::JSON` or `json_extract_string(tags, '$.name')` in DuckDB. |
+| CSV | The same compact JSON text, in one cell. |
+
+The text is byte for byte what GeoJSONL embeds for the same value. Object keys are sorted by their UTF-8 bytes (`Zebra` before `addr:street` before `name`), not in the order of the OSM element, so the text is the same on every run and for every `--jobs`. A value is NULL in GeoParquet (empty in CSV, absent in GeoJSON) only when the element has none: `refs` of a node. An element without tags gives `{}`.
+
+Declare `tags`, `meta` and `refs` as `type: json`. Left at the default `string` type they give the same JSON text in GeoParquet; as `integer` or `float` they are NULL there. A `json` column over another source (`tag:`, `expr:`, `mapping:`) holds that source's string as it is, not quoted as a JSON string, in GeoParquet and CSV.
+
 ### Mapping Sources
 
 Use named mappings for categorization (see [Mappings](#mappings)):

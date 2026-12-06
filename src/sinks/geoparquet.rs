@@ -241,11 +241,25 @@ impl GeoParquetEncoder {
                 ColumnType::Float => ColumnBuilder::Float(Vec::with_capacity(count)),
             })
             .collect();
+        let mut json = Vec::new();
         for row in rows {
             for (col, builder) in self.columns.iter().zip(&mut builders) {
                 let value = row.columns.get(&col.name);
                 match builder {
-                    ColumnBuilder::String(values) => values.append_option(value_as_string(value)),
+                    // A JSON value (`tags`, `meta`, `refs`, a JSON `const:`)
+                    // is written as its compact text: what GeoJSON embeds.
+                    ColumnBuilder::String(values) => match value {
+                        Some(ColumnValue::Json(value)) => {
+                            json.clear();
+                            serde_json::to_writer(&mut json, value).with_context(|| {
+                                format!("Failed to serialize JSON column {}", col.name)
+                            })?;
+                            values.append_value(std::str::from_utf8(&json).with_context(|| {
+                                format!("JSON of column {} is not UTF-8", col.name)
+                            })?);
+                        }
+                        value => values.append_option(value_as_string(value)),
+                    },
                     ColumnBuilder::Integer(values) => values.push(value_as_i64(value)),
                     ColumnBuilder::Float(values) => values.push(value_as_f64(value)),
                 }
@@ -1283,6 +1297,174 @@ mod tests {
         );
         assert_eq!(value_as_string(Some(&ColumnValue::Integer(42))), None);
         assert_eq!(value_as_string(None), None);
+    }
+
+    /// The values of string column `name`, read back from the file.
+    fn read_string_column(path: &std::path::Path, name: &str) -> Vec<Option<String>> {
+        let batches = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            File::open(path).unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let mut values = Vec::new();
+        for batch in batches {
+            let batch = batch.unwrap();
+            let array = batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap();
+            values.extend(array.iter().map(|value| value.map(str::to_owned)));
+        }
+        values
+    }
+
+    #[test]
+    fn json_values_are_written_as_compact_json_text() {
+        use serde_json::json;
+
+        let spec = |name: &str, col_type| ColumnSpec {
+            name: name.to_string(),
+            col_type,
+        };
+        let columns = vec![
+            spec("tags", ColumnType::Json),
+            spec("meta", ColumnType::Json),
+            spec("refs", ColumnType::Json),
+            spec("payload", ColumnType::Json),
+            // A JSON value under a column declared `string` is text as well.
+            spec("tags_text", ColumnType::String),
+            // A string under a column declared `json` stays the string itself.
+            spec("raw", ColumnType::Json),
+        ];
+        // Tags reach the pipeline in a `HashMap`; the value it hands the
+        // sinks is a `serde_json` map, which keeps its keys sorted.
+        let tag_value = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            serde_json::to_value(&map).unwrap()
+        };
+        let way_tags = tag_value(&[
+            ("name", "Café \"Zürich\" 東京 😀"),
+            ("highway", "primary"),
+            ("note", "back\\slash, tab\there, line\nbreak"),
+            ("addr:street", "Main Street"),
+            ("Zebra", "upper case sorts first"),
+            ("école", "non-ASCII key sorts last"),
+        ]);
+        let way_meta = json!({
+            "id": 12345,
+            "type": "way",
+            "version": 3,
+            "timestamp": "2024-01-15T10:30:00Z",
+            "user": "måns \"q\"",
+            "uid": 7,
+            "changeset": 99,
+            "visible": true
+        });
+        let nested = json!({"b": [1, 2.5, {"z": null, "a": [true, "x"]}], "a": {"k": {}}});
+
+        let row = |values: Vec<(&str, ColumnValue)>| FeatureRow {
+            geometry: geo_types::Geometry::Point(Point::new(0.0, 0.0)),
+            columns: values
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value))
+                .collect(),
+            extras: Map::new(),
+        };
+        let rows = vec![
+            // A way: tags, metadata and node references.
+            row(vec![
+                ("tags", ColumnValue::Json(way_tags.clone())),
+                ("meta", ColumnValue::Json(way_meta.clone())),
+                ("refs", ColumnValue::Json(json!([101, 102, -3, 101]))),
+                ("payload", ColumnValue::Json(nested.clone())),
+                ("tags_text", ColumnValue::Json(way_tags.clone())),
+                ("raw", ColumnValue::String("yes".to_string())),
+            ]),
+            // A node without tags: an empty object, and no `refs` at all.
+            row(vec![
+                ("tags", ColumnValue::Json(tag_value(&[]))),
+                ("payload", ColumnValue::Json(json!([]))),
+            ]),
+            // Nothing: every column is NULL.
+            row(Vec::new()),
+        ];
+
+        let file = NamedTempFile::with_suffix(".parquet").unwrap();
+        let mut sink = GeoParquetSink::new(file.path(), columns).unwrap();
+        for row in rows {
+            sink.add_feature(row).unwrap();
+        }
+        sink.finish().unwrap();
+
+        let tags_text = concat!(
+            r#"{"Zebra":"upper case sorts first","addr:street":"Main Street","#,
+            r#""highway":"primary","name":"Café \"Zürich\" 東京 😀","#,
+            r#""note":"back\\slash, tab\there, line\nbreak","#,
+            r#""école":"non-ASCII key sorts last"}"#
+        )
+        .to_string();
+        let column = |name: &str| read_string_column(file.path(), name);
+        assert_eq!(
+            column("tags"),
+            vec![Some(tags_text.clone()), Some("{}".to_string()), None]
+        );
+        assert_eq!(
+            column("meta"),
+            vec![
+                Some(
+                    concat!(
+                        r#"{"changeset":99,"id":12345,"timestamp":"2024-01-15T10:30:00Z","#,
+                        r#""type":"way","uid":7,"user":"måns \"q\"","version":3,"visible":true}"#
+                    )
+                    .to_string()
+                ),
+                None,
+                None
+            ]
+        );
+        assert_eq!(
+            column("refs"),
+            vec![Some("[101,102,-3,101]".to_string()), None, None]
+        );
+        assert_eq!(
+            column("payload"),
+            vec![
+                Some(r#"{"a":{"k":{}},"b":[1,2.5,{"a":[true,"x"],"z":null}]}"#.to_string()),
+                Some("[]".to_string()),
+                None
+            ]
+        );
+        assert_eq!(column("tags_text"), vec![Some(tags_text), None, None]);
+        assert_eq!(column("raw"), vec![Some("yes".to_string()), None, None]);
+
+        // The text is the JSON that GeoJSON output embeds for the same value.
+        for (name, value) in [
+            ("tags", &way_tags),
+            ("meta", &way_meta),
+            ("payload", &nested),
+        ] {
+            let text = column(name)[0].clone().unwrap();
+            assert_eq!(text, serde_json::to_string(value).unwrap());
+            assert_eq!(
+                &serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                value
+            );
+        }
+
+        // Still a plain UTF-8 string column, as before.
+        let reader = SerializedFileReader::new(File::open(file.path()).unwrap()).unwrap();
+        let schema = reader.metadata().file_metadata().schema_descr();
+        for index in 1..schema.num_columns() {
+            let column = schema.column(index);
+            assert_eq!(column.physical_type(), PhysicalType::BYTE_ARRAY);
+            assert_eq!(column.logical_type_ref(), Some(&LogicalType::String));
+        }
     }
 
     #[test]
