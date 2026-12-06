@@ -9,8 +9,17 @@
   "plugins": [
     {
       "name": "cosmo-filters",
-      "source": "./",
-      "description": "Write, translate and explain Cosmo YAML filter configs for extracting OpenStreetMap data, including translation from Overpass QL."
+      "source": "./skills",
+      "strict": false,
+      "skills": ["./cosmo-filters"],
+      "description": "Write, translate and explain Cosmo YAML filter configs for extracting OpenStreetMap data, including translation from Overpass QL.",
+      "author": {
+        "name": "Martijn van Exel"
+      },
+      "homepage": "https://github.com/mvexel/cosmo",
+      "repository": "https://github.com/mvexel/cosmo",
+      "license": "ISC",
+      "keywords": ["osm", "openstreetmap", "overpass", "geoparquet", "geojson"]
     }
   ]
 }
