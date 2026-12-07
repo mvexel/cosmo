@@ -1,6 +1,6 @@
 # Mosaic file format
 
-Version of this document: prototype 2 (`MOSAIC02`). The format is a research
+Version of this document: prototype 3 (`MOSAIC03`). The format is a research
 prototype. It will change, and files are not compatible across changes.
 
 A Mosaic file holds one OpenStreetMap dataset: every node, way and relation
@@ -28,10 +28,11 @@ The quadtree divides the square 2³² × 2³² of these values. The tile of a
 point at zoom `z` is `(ux >> (32 − z), uy >> (32 − z))`. The deepest zoom is
 16; a zoom-16 tile is 65 536 units on a side, about 730 m of latitude.
 
-A tile is written as one 64-bit value, `z << 48 | x << 24 | y`. Two zoom
-codes above 16 are not tiles: 31 marks a group of elements without geometry
-(the low 40 bits are the element ID divided by 4096), and 30 means "no
-entry" in an ID map.
+A tile is written as one 64-bit value, `z << 48 | part << 32 | x << 16 | y`.
+`part` is zero for a tile; with a part number the value is the address of
+one of the tile's blocks (section 2). Two zoom codes above 16 are not tiles:
+31 marks a group of elements without geometry (the low 32 bits are the
+element ID divided by 4096), and 30 means "no entry" in an ID map.
 
 ### Home tile
 
@@ -59,23 +60,41 @@ home tile. Two properties follow, and the format depends on both:
 
 ## 2. Blocks and the directory
 
-A *block* holds elements. The *directory* is the set of tiles that have a
-block; these tiles are called roots. An element is stored in the block of
-the deepest root that is its home tile or an ancestor of it. The world tile
-is the root of last resort. Group tiles are their own roots.
+A *block* holds elements. A tile that has at least one block is a *root*.
+An element is stored in a block of the deepest root that is its home tile or
+an ancestor of it. The world tile is the root of last resort. Group tiles
+are their own roots. The *directory* lists the blocks by address: tile and
+part number.
 
-The bulk build chooses roots top-down. Each element has a weight that
-estimates its stored size (node: 8 + 6 per tag; way: 12 + 6 per node +
-4 per tag; relation: 16 + 4 per tag + 4 per member + 4 per member vertex).
-For a tile, if the weight of everything homed in its subtree is at most the
-bound (65 536 by default), the subtree is one block rooted at that tile.
-Otherwise the elements homed exactly at the tile form the tile's block and
-each child is treated in turn. An update that makes a block heavier than
-twice the bound splits it by the same rule. Blocks are not merged when they
-shrink; an empty block is removed.
+Each element has a weight that estimates its stored size (node: 8 + 6 per
+tag; way: 12 + 6 per node + 4 per tag; relation: 16 + 4 per tag + 4 per
+member + 4 per member vertex). The bound on a block is 65 536 by default.
 
-With the default bound a California block is 22 KiB on average and holds
-about 1 800 nodes and the ways and relations around them.
+The bulk build chooses roots top-down. For a tile, if the weight of
+everything homed in its subtree is at most the bound, the subtree is one
+block of that tile. Otherwise the elements homed exactly at the tile stay
+with the tile and each child is treated in turn.
+
+The elements homed exactly at a tile cannot be divided by place: each is
+larger than half the tile. If they exceed the bound they are divided by type
+and ID into several blocks of the same tile, each within the bound. This is
+what happens to the large relations of the low zooms (borders, long routes)
+and to very dense zoom-16 tiles. Two rules keep it simple:
+
+- A tile with several blocks holds only elements homed exactly at it. An
+  element homed below such a tile, where no deeper root exists, opens a
+  block for its quadrant.
+- A new element of such a tile goes to the block with the highest part
+  number.
+
+So no block is heavier than twice the bound unless it is a single element,
+and a relation of a million vertices is rewritten alone, not with its
+neighbours.
+
+An update that makes a block heavier than twice the bound splits it: the
+only block of a tile by the tree rule above, one of several blocks into
+pieces by ID. Blocks are not merged when they shrink; an empty block is
+removed.
 
 ## 3. Block encoding
 
@@ -88,6 +107,12 @@ Frame data follow in header order. `comp_len` is the stored length of a
 zstd frame, or 0 when the frame is stored uncompressed with length
 `raw_len`. Frames with no content are absent. A reader inflates only the
 frames it wants.
+
+Frame 15, the bounding boxes of the block's relations, is written first. A
+reader that wants the relations of an area reads a block's header and this
+frame, a few bytes per relation, and inflates the relation frames only if a
+box meets the area. Every query lies under the large tiles of the low zooms;
+this is what keeps it from reading their relations.
 
 | id | Frame | Content |
 |---:|-------|---------|
@@ -106,6 +131,7 @@ frames it wants.
 | 12 | relation geometry | vertex count per member; longitudes; latitudes; per relation the ring recipe (word count, words) |
 | 13 | relation tags | |
 | 14 | relation metadata | |
+| 15 | relation boxes | count; per relation its width plus one, or zero if it has no coordinates; then for the others height, west, south |
 
 Within a frame each column is a run of varints. IDs, coordinates,
 timestamps, changesets, user IDs and user-name string numbers are deltas
@@ -178,19 +204,19 @@ A reader takes the slot with a valid checksum and the higher generation.
 A table is stored as `raw length:varint  compressed length:varint  zstd
 frame`. Its extent may be longer than these bytes.
 
-- **Directory.** Roots are grouped into chunks by the upper bits of their
-  position in the quadtree (Morton code of the tile, left-aligned to 32
-  bits, shifted right by 18). A chunk lists `tile, offset in units, length`
-  for each root. The directory root lists the chunks. An update rewrites the
-  chunks whose roots moved.
+- **Directory.** Blocks are grouped into chunks by the upper bits of their
+  tile's position in the quadtree (Morton code of the tile, left-aligned to
+  32 bits, shifted right by 18). A chunk lists `address, offset in units,
+  length` for each block. The directory root lists the chunks. An update
+  rewrites the chunks whose blocks moved.
 - **ID maps**, one per element type. A map is divided into pages of 65 536
-  IDs. A page is a list of runs `(first ID in page, root tile)`: every ID
-  from one run's start to the next maps to that root. An ID that is not in
-  the file may map to any root; a reader confirms by looking in the block.
-  This lets a run continue across IDs that are absent, which keeps a regional
-  file's maps small. Runs are delta coded (start; zoom when it changes; x
-  and y deltas) and the page is zstd compressed when that is smaller. The
-  map's table lists the extent of each page.
+  IDs. A page is a list of runs `(first ID in page, block address)`: every
+  ID from one run's start to the next maps to that block. An ID that is not
+  in the file may map to any block; a reader confirms by looking in it. This
+  lets a run continue across IDs that are absent, which keeps a regional
+  file's maps small. Runs are delta coded (start; zoom when it changes; part
+  number when not zero; x and y deltas) and the page is zstd compressed
+  when that is smaller. The map's table lists the extent of each page.
 - **Relation table.** Pairs (member relation, parent relation), for every
   relation that is a member of a relation.
 - **Dangling reference table.** Entries (type and ID of an element, type and
@@ -239,9 +265,10 @@ apply-changes`.
 2. **Ways in the diff.** Coordinates of the way's nodes come from the diff,
    else from the way's previous version, else from the node's record.
 3. **Ways that use a moved node.** For each old position, the candidate
-   roots are those of the 68 home tiles of section 1. Only frames 6 and 7
-   of those blocks are inflated. A way that lists a moved node has that
-   coordinate replaced, and moves to another block if its home changed.
+   blocks are those of the roots of the 68 home tiles of section 1. Only
+   frames 6 and 7 of those blocks are inflated. A way that lists a moved
+   node has that coordinate replaced, and moves to another block if its
+   home changed.
 4. **Relations in the diff.** Member coordinates come from the diff, else
    from the relation's previous version, else from the member's record.
 5. **Relations that use a changed way or moved node.** Found the same way
@@ -262,7 +289,8 @@ apply-changes`.
 - **Geometry only**: frames 1, 2, 6, 8, 9, 11, 12, 13 and 0. Untagged
   nodes, all metadata and the node IDs of ways are never inflated.
 - **An area**: walk the directory from the world tile, descend into tiles
-  whose extended area meets the box, and read their blocks.
+  whose extended area meets the box, and read their blocks: nodes and ways
+  always, relations if a relation box meets the area.
 - **One element by ID**: ID map page, then the block.
 
 ## 8. Limits of the prototype
@@ -270,6 +298,10 @@ apply-changes`.
 - One writer, no reader tracking (section 5).
 - Blocks are never merged. A region that loses most of its data keeps small
   blocks.
+- An update scans the member lists (frame 11) of every block of the low-zoom
+  tiles above a change. On a planet that is the member lists of all large
+  relations, for every commit. A way-to-relation index for those tiles
+  would replace the scan.
 - The free list, the page table of each ID map and the two reference tables
   are rewritten whole when they change. Their size, not the size of the
   diff, sets a floor on the bytes written per commit.
@@ -277,5 +309,6 @@ apply-changes`.
   ±180° and ±90°.
 - The bulk build needs input sorted by type and ID, as planet files and
   osmium output are.
-- Elements without geometry are grouped 4096 IDs to a block and are found by
+- Elements without geometry are grouped 4096 IDs to a tile and are found by
   ID only.
+- A tile has at most 65 536 blocks.

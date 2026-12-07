@@ -20,10 +20,15 @@
 //! follows. Changed blocks are re-encoded and written to free space; the
 //! commit then switches the superblock. A block that outgrows twice the size
 //! bound is split by the same rule the bulk build uses.
+//!
+//! Blocks are named by address: a tile and a part number. A tile whose own
+//! features exceed the bound has several blocks, and then holds nothing but
+//! its own features: a feature homed below such a tile opens a block for its
+//! quadrant instead. That keeps a split local to the block that grew.
 
 use crate::batch::{first_valid, Batch, Intern, Meta, MEMBER_NODE, MEMBER_REL, MEMBER_WAY};
 use crate::block::{Decoder, Encoder, M_ALL, M_R, M_REFS, M_W};
-use crate::build::{encode_items, items_of_rows, split_tree, Item};
+use crate::build::{cut_pieces, encode_items, item_id, items_of_rows, split_tree, Item};
 use crate::osc::{self, Change};
 use crate::rings;
 use crate::store::{Store, NODE, REL, WAY};
@@ -50,6 +55,8 @@ pub struct ApplyStats {
     pub bytes_scanned: u64,
     pub blocks_written: u64,
     pub splits: u64,
+    /// Blocks opened for a quadrant of a tile that has several blocks.
+    pub opened_below: u64,
     pub block_bytes_written: u64,
     pub idmap_bytes_written: u64,
     pub table_bytes_written: u64,
@@ -152,6 +159,8 @@ pub struct Applier<'a> {
     geom_ways: HashSet<i64>,
     /// Relations this diff wrote.
     own_rels: HashSet<i64>,
+    /// Tiles that get their first block in this commit.
+    pending: HashSet<Tile>,
     pub stats: ApplyStats,
 }
 
@@ -169,8 +178,62 @@ impl<'a> Applier<'a> {
             way_was: HashMap::new(),
             geom_ways: HashSet::new(),
             own_rels: HashSet::new(),
+            pending: HashSet::new(),
             stats: ApplyStats::default(),
         })
+    }
+
+    /// The root of features homed at `home`: the deepest tile at or above
+    /// it that has a block, counting the blocks this commit opens.
+    fn root_tile(&self, home: Tile) -> Tile {
+        if !home.is_spatial() {
+            return home;
+        }
+        let mut t = home;
+        loop {
+            if self.store.dir.is_root(t) || (!self.pending.is_empty() && self.pending.contains(&t)) {
+                return t;
+            }
+            match t.parent() {
+                Some(p) => t = p,
+                None => return Tile::ROOT,
+            }
+        }
+    }
+
+    /// Whether a feature in block `addr` can stay there with home `home`.
+    fn stays(&self, addr: Tile, home: Tile) -> bool {
+        let root = self.root_tile(home);
+        root == addr.tile() && (home == root || self.store.dir.part_count(root) <= 1)
+    }
+
+    /// The block a feature homed at `home` is put in.
+    fn target(&mut self, home: Tile) -> Tile {
+        let root = self.root_tile(home);
+        match self.store.dir.part_count(root) {
+            0 => {
+                self.pending.insert(root);
+                root
+            }
+            1 => self.store.dir.parts(root).next().map_or(root, |p| p.0),
+            // The newest block of a tile takes its new features.
+            _ if home == root => self.store.dir.parts(root).next_back().map_or(root, |p| p.0),
+            _ => {
+                let child = home.ancestor(root.z() + 1);
+                if self.pending.insert(child) {
+                    self.stats.opened_below += 1;
+                }
+                child
+            }
+        }
+    }
+
+    /// Where a feature homed at `home` goes: where it was, if it can stay.
+    fn place(&mut self, home: Tile, old: Option<Tile>) -> Tile {
+        match old {
+            Some(addr) if self.stays(addr, home) => addr,
+            _ => self.target(home),
+        }
     }
 
     fn load(&mut self, root: Tile) -> Result<&mut EditBlock> {
@@ -308,7 +371,7 @@ impl<'a> Applier<'a> {
             let v = self.scratch.strings.intern(v.as_bytes());
             self.scratch.push_node_tag(k, v);
         }
-        let root = self.store.dir.root_of(Tile::of_point(c.lon, c.lat, ZMAX));
+        let root = self.place(Tile::of_point(c.lon, c.lat, ZMAX), old.map(|o| o.0));
         self.insert_scratch(NODE, root, old.map(|o| o.0))?;
         self.node_now.insert(c.id, Some((c.lon, c.lat)));
         Ok(())
@@ -411,27 +474,33 @@ impl<'a> Applier<'a> {
                 self.store.dangling_insert(NODE, c.refs[i], WAY, c.id);
             }
         }
-        let root = self.store.dir.root_of(self.scratch.way_home(0));
+        let root = self.place(self.scratch.way_home(0), old.map(|o| o.0));
         self.insert_scratch(WAY, root, old.map(|o| o.0))?;
         self.way_now.insert(c.id, Some((lons, lats)));
         Ok(())
     }
 
-    /// Block roots that can hold a feature containing any of the points.
+    /// The blocks that can hold a feature containing any of the points.
     fn roots_around(&self, points: impl Iterator<Item = (i32, i32)>) -> Vec<Tile> {
         let mut homes: HashSet<Tile> = HashSet::new();
-        let mut roots: HashSet<Tile> = HashSet::new();
+        let mut tiles: HashSet<Tile> = HashSet::new();
         for (lon, lat) in points {
             homes_containing(lon, lat, |t| {
                 if homes.insert(t) {
-                    let r = self.store.dir.root_of(t);
-                    if self.store.dir.get(r).is_some() || self.blocks.contains_key(&r) {
-                        roots.insert(r);
-                    }
+                    tiles.insert(self.root_tile(t));
                 }
             });
         }
-        roots.into_iter().collect()
+        let mut out = Vec::new();
+        for t in tiles {
+            let n = out.len();
+            out.extend(self.store.dir.parts(t).map(|p| p.0));
+            // A block this commit opened is not in the directory yet.
+            if out.len() == n && self.blocks.contains_key(&t) {
+                out.push(t);
+            }
+        }
+        out
     }
 
     /// Ways, outside this diff's own way changes, that use a node whose
@@ -531,9 +600,12 @@ impl<'a> Applier<'a> {
                 blk.batch.wr_lon[span.clone()].to_vec(),
                 blk.batch.wr_lat[span].to_vec(),
             );
-            let new_root = self.store.dir.root_of(blk.batch.way_home(row));
-            if new_root != root {
-                self.move_row(WAY, id, root, new_root)?;
+            let home = blk.batch.way_home(row);
+            if !self.stays(root, home) {
+                let to = self.target(home);
+                if to != root {
+                    self.move_row(WAY, id, root, to)?;
+                }
             }
             self.geom_ways.insert(id);
             self.way_now.insert(id, Some(coords));
@@ -593,7 +665,7 @@ impl<'a> Applier<'a> {
             let words = rings::assemble(&self.scratch, 0);
             self.scratch.set_rings(&words);
         }
-        let root = self.store.dir.root_of(self.scratch.rel_home(0));
+        let root = self.place(self.scratch.rel_home(0), old_root);
         self.insert_scratch(REL, root, old_root)
     }
 
@@ -818,74 +890,104 @@ impl<'a> Applier<'a> {
             .into_iter()
             .filter(|(_, b)| b.dirty)
             .collect();
-        type Out = Vec<(Tile, Vec<u8>, Vec<(usize, i64)>)>;
+        // A piece: its tile, its number among the pieces for that tile, the
+        // encoded block, and the elements in it if it is not the piece that
+        // stays at the old address.
+        type Out = Vec<(Tile, u32, Vec<u8>, Vec<(usize, i64)>)>;
+        let dir = &self.store.dir;
         let outs: Vec<Result<(Tile, Out)>> = dirty
             .par_iter()
             .map_init(
                 || Encoder::new(3),
-                |enc, (root, blk)| {
+                |enc, (addr, blk)| {
                     let enc = enc.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                     let b = &blk.batch;
+                    let tile = addr.tile();
                     let mut items = items_of_rows(b, &blk.rows[0], &blk.rows[1], &blk.rows[2]);
                     let total: u64 = items.iter().map(|i| i.w as u64).sum();
                     let mut out: Out = Vec::new();
-                    let mut emit = |t: Tile, its: &mut [Item]| -> Result<()> {
+                    let mut emit = |t: Tile, piece: u32, its: &mut [Item]| -> Result<()> {
                         let mut bytes = Vec::new();
                         encode_items(b, its, enc, &mut bytes)?;
-                        let ids = if t == *root {
+                        let ids = if t == tile && piece == 0 {
                             Vec::new()
                         } else {
-                            its.iter()
-                                .map(|it| match it.kind {
-                                    0 => (NODE, b.n_id[it.row as usize]),
-                                    1 => (WAY, b.w_id[it.row as usize]),
-                                    _ => (REL, b.r_id[it.row as usize]),
-                                })
-                                .collect()
+                            its.iter().map(|it| item_id(b, it)).collect()
                         };
-                        out.push((t, bytes, ids));
+                        out.push((t, piece, bytes, ids));
                         Ok(())
                     };
                     if items.is_empty() {
-                    } else if total > 2 * bound && root.is_spatial() && root.z() < ZMAX {
-                        split_tree(*root, &mut items, bound, &mut emit)?;
+                    } else if total <= 2 * bound {
+                        emit(tile, 0, &mut items)?;
+                    } else if dir.part_count(tile) <= 1 {
+                        // The tile's only block: push down what is homed
+                        // below the tile.
+                        split_tree(tile, b, &mut items, bound, &mut emit)?;
                     } else {
-                        emit(*root, &mut items)?;
+                        // One of several blocks: all of it is homed here.
+                        cut_pieces(tile, b, &mut items, bound, &mut emit)?;
                     }
-                    Ok((*root, out))
+                    Ok((*addr, out))
                 },
             )
             .collect();
         for o in outs {
-            let (root, out) = o?;
+            let (addr, out) = o?;
+            let tile = addr.tile();
             if out.len() > 1 {
                 self.stats.splits += 1;
             }
             let mut kept = false;
-            for (t, bytes, ids) in out {
+            for (t, piece, bytes, ids) in out {
+                let dest = if t != tile {
+                    if piece > u16::MAX as u32 {
+                        bail!("tile {t:?} needs more than {} blocks", u16::MAX);
+                    }
+                    t.with_part(piece as u16)
+                } else if piece == 0 {
+                    addr
+                } else {
+                    self.new_part(tile)?
+                };
                 let ext = self.store.write_new(&bytes, 0)?;
                 self.stats.blocks_written += 1;
                 self.stats.block_bytes_written += bytes.len() as u64;
-                let prev = self.store.dir.set(t, ext);
-                if t == root {
+                let prev = self.store.dir.set(dest, ext);
+                if dest == addr {
                     kept = true;
                     if let Some(p) = prev {
                         self.store.release(p);
                     }
                 } else if prev.is_some() {
-                    bail!("split of {root:?} produced existing root {t:?}");
+                    bail!("split of {addr:?} produced existing block {dest:?}");
                 }
                 for (ty, id) in ids {
-                    self.store.idmap_set(ty, id, t)?;
+                    self.store.idmap_set(ty, id, dest)?;
                 }
             }
             if !kept {
-                if let Some(p) = self.store.dir.remove(root) {
+                if let Some(p) = self.store.dir.remove(addr) {
                     self.store.release(p);
                 }
             }
         }
+        self.pending.clear();
         Ok(())
+    }
+
+    /// An unused block address of `tile`: after its newest block, so that
+    /// new features keep going to the newest.
+    fn new_part(&self, tile: Tile) -> Result<Tile> {
+        let dir = &self.store.dir;
+        let last = dir.parts(tile).next_back().map_or(0, |p| p.0.part());
+        if last < u16::MAX {
+            return Ok(tile.with_part(last + 1));
+        }
+        (0..u16::MAX)
+            .map(|p| tile.with_part(p))
+            .find(|a| dir.get(*a).is_none())
+            .with_context(|| format!("tile {tile:?} has no free block address"))
     }
 
     /// Apply one osmChange document and commit.

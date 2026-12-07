@@ -4,13 +4,18 @@
 //! into the box, and nothing else. Selection uses only what is in those
 //! blocks, because ways and relations carry their coordinates.
 //!
+//! The blocks of large tiles hold large relations, and every box lies under
+//! some of them. Of those blocks an extract reads the relation boxes, a few
+//! bytes per relation, and inflates the rest only when a box meets the
+//! query.
+//!
 //! The PBF extract follows osmium's `complete_ways` strategy so the two can
 //! be compared element by element: nodes in the box, ways with a node in the
 //! box, every node of those ways, relations with such a node or way as a
 //! member, and the parent relations of those relations, recursively.
 
 use crate::batch::{Batch, MEMBER_REL};
-use crate::block::{Decoder, M_ALL, M_META, M_NT, M_NU, M_TAGS};
+use crate::block::{Decoder, M_ALL, M_META, M_NT, M_NU, M_R, M_TAGS};
 use crate::pbfwrite::PbfSink;
 use crate::store::{Directory, Extent, Store, REL};
 use crate::tile::{ux, uy, BBox, Tile, NO_COORD, ZMAX};
@@ -21,7 +26,11 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default, Debug, Clone)]
 pub struct ExtractStats {
     pub blocks_total: usize,
+    /// Blocks whose tiles can hold a feature that reaches into the box.
     pub blocks_read: usize,
+    /// Size of those blocks.
+    pub bytes_candidates: u64,
+    /// Bytes of them that were read: headers and inflated frames.
     pub bytes_read: u64,
     pub nodes_in_box: u64,
     pub ways: u64,
@@ -30,6 +39,7 @@ pub struct ExtractStats {
     pub node_blocks_read: usize,
     pub node_bytes_read: u64,
     pub parent_relations: u64,
+    pub parent_bytes_read: u64,
 }
 
 /// Roots whose blocks can hold a feature intersecting `bbox`, in path order.
@@ -39,9 +49,7 @@ pub fn candidates(dir: &Directory, bbox: &BBox) -> Vec<(Tile, Extent)> {
         if q.2 < x0 || q.0 > x1 || q.3 < y0 || q.1 > y1 {
             return;
         }
-        if let Some(e) = dir.get(t) {
-            out.push((t, e));
-        }
+        out.extend(dir.parts(t));
         if t.z() < ZMAX && dir.has_roots_below(t) {
             for dx in 0..2 {
                 for dy in 0..2 {
@@ -61,6 +69,19 @@ pub fn candidates(dir: &Directory, bbox: &BBox) -> Vec<(Tile, Extent)> {
     out
 }
 
+/// Length of a block's header, which both a peek and a decode read.
+fn header_len(data: &[u8]) -> u64 {
+    let mut rd = crate::varint::Rd::new(data);
+    rd.get_u8();
+    let n = rd.get_u();
+    for _ in 0..n.min(crate::block::NFRAMES as u64) {
+        rd.get_u8();
+        rd.get_u();
+        rd.get_u();
+    }
+    rd.pos() as u64
+}
+
 fn any_in(bbox: &BBox, lons: &[i32], lats: &[i32]) -> bool {
     lons.iter()
         .zip(lats)
@@ -68,6 +89,7 @@ fn any_in(bbox: &BBox, lons: &[i32], lats: &[i32]) -> bool {
 }
 
 struct BlockOut {
+    bytes: u64,
     nodes: u64,
     ways: u64,
     rels: Vec<i64>,
@@ -82,18 +104,29 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
     };
     let cands = candidates(&store.dir, bbox);
     st.blocks_read = cands.len();
-    st.bytes_read = cands.iter().map(|c| c.1.len as u64).sum();
+    st.bytes_candidates = cands.iter().map(|c| c.1.len as u64).sum();
 
     let outs: Vec<Result<BlockOut>> = {
         let store = &*store;
         cands
             .par_iter()
             .map_init(
-                || (Decoder::new(), Batch::new()),
-                |(dec, b), (_, ext)| {
+                || (Decoder::new(), Batch::new(), Vec::new()),
+                |(dec, b, boxes), (_, ext)| {
                     let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                     b.clear();
-                    dec.decode(&store.bytes(*ext)?, M_ALL, b)?;
+                    let data = store.bytes(*ext)?;
+                    // Relations are inflated only if one of them can reach
+                    // into the box.
+                    let peek = dec.rel_boxes(&data, boxes)?;
+                    let mask = if boxes.iter().any(|x| x.intersects(bbox)) {
+                        M_ALL
+                    } else {
+                        M_ALL & !M_R
+                    };
+                    let d = dec.decode(&data, mask, b)?;
+                    // The header is in both counts.
+                    let bytes = d.bytes + peek - header_len(&data);
                     let nodes: Vec<u32> = (0..b.n_id.len() as u32)
                         .filter(|&r| bbox.contains(b.n_lon[r as usize], b.n_lat[r as usize]))
                         .collect();
@@ -119,6 +152,7 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
                     }
                     sink.add(b, &nodes, &ways, &rels)?;
                     Ok(BlockOut {
+                        bytes,
                         nodes: nodes.len() as u64,
                         ways: ways.len() as u64,
                         rels: rels.iter().map(|&r| b.r_id[r as usize]).collect(),
@@ -132,6 +166,7 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
     let mut outside: Vec<(i64, i32, i32)> = Vec::new();
     for o in outs {
         let o = o?;
+        st.bytes_read += o.bytes;
         st.nodes_in_box += o.nodes;
         st.ways += o.ways;
         selected_rels.extend(o.rels);
@@ -144,40 +179,43 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
     outside.par_sort_unstable();
     outside.dedup_by_key(|v| v.0);
     st.way_nodes_outside = outside.len() as u64;
-    let mut by_block: HashMap<Tile, Vec<i64>> = HashMap::new();
+    let mut by_tile: HashMap<Tile, Vec<i64>> = HashMap::new();
     for &(id, lon, lat) in &outside {
-        by_block
+        by_tile
             .entry(store.dir.root_of(Tile::of_point(lon, lat, ZMAX)))
             .or_default()
             .push(id);
     }
-    let by_block: Vec<(Tile, Vec<i64>)> = by_block.into_iter().collect();
-    st.node_blocks_read = by_block.len();
-    st.node_bytes_read = by_block
+    // A node is in one of its root's blocks; which one, only the ID map
+    // knows, and reading them all is cheaper than asking it per node.
+    let by_block: Vec<(Tile, &Vec<i64>)> = by_tile
         .iter()
-        .filter_map(|(t, _)| store.dir.get(*t))
-        .map(|e| e.len as u64)
-        .sum();
+        .flat_map(|(t, ids)| store.dir.parts(*t).map(move |p| (p.0, ids)))
+        .collect();
+    st.node_blocks_read = by_block.len();
     {
         let store = &*store;
-        by_block
+        st.node_bytes_read = by_block
             .par_iter()
             .map_init(
                 || (Decoder::new(), Batch::new()),
-                |(dec, b), (t, ids)| -> Result<()> {
+                |(dec, b), (t, ids)| -> Result<u64> {
                     let Some(ext) = store.dir.get(*t) else {
-                        return Ok(());
+                        return Ok(0);
                     };
                     let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                     b.clear();
-                    dec.decode(&store.bytes(ext)?, M_NT | M_NU | M_TAGS | M_META, b)?;
+                    let d = dec.decode(&store.bytes(ext)?, M_NT | M_NU | M_TAGS | M_META, b)?;
                     let rows: Vec<u32> = (0..b.n_id.len() as u32)
                         .filter(|&r| ids.binary_search(&b.n_id[r as usize]).is_ok())
                         .collect();
-                    sink.add(b, &rows, &[], &[])
+                    sink.add(b, &rows, &[], &[])?;
+                    Ok(d.bytes)
                 },
             )
-            .collect::<Result<Vec<()>>>()?;
+            .collect::<Result<Vec<u64>>>()?
+            .into_iter()
+            .sum();
     }
 
     // Parent relations, recursively. The spatial index cannot find a
@@ -196,7 +234,7 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
                 continue;
             };
             b.clear();
-            dec.decode(&store.bytes(ext)?, M_ALL, &mut b)?;
+            st.parent_bytes_read += dec.decode(&store.bytes(ext)?, M_ALL, &mut b)?.bytes;
             if let Some(row) = (0..b.r_id.len() as u32).find(|&r| b.r_id[r as usize] == p) {
                 sink.add(&b, &[], &[], &[row])?;
                 st.parent_relations += 1;

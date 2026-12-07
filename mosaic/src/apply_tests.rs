@@ -335,6 +335,9 @@ fn run(seed: u64, rounds: usize, ops: usize, weight: u32) {
     store.commit().unwrap();
     let mut blocks_max = 0;
     let mut seen = [0u64; 6];
+    // Tiles with several blocks, the most blocks of one tile, blocks opened
+    // below such a tile.
+    let mut parts = [0u64; 3];
     for round in 0..rounds {
         model.ts += 100;
         let changes = diff(&mut rng, &mut model, ops);
@@ -348,6 +351,7 @@ fn run(seed: u64, rounds: usize, ops: usize, weight: u32) {
         seen[3] += st.skipped.iter().sum::<u64>();
         seen[4] = seen[4].max(store.dangling.len() as u64);
         seen[5] = seen[5].max(store.relrel.len() as u64);
+        parts[2] += st.opened_below;
         if round % 3 == 2 {
             drop(store);
             store = Store::open(&path, true).unwrap();
@@ -387,6 +391,8 @@ fn run(seed: u64, rounds: usize, ops: usize, weight: u32) {
         }
         let rep = verify::verify(&store).unwrap();
         assert_eq!(rep.errors, 0, "round {round} (seed {seed}): {:#?}", rep.messages);
+        parts[0] = parts[0].max(rep.split_tiles);
+        parts[1] = parts[1].max(rep.most_parts);
         blocks_max = blocks_max.max(store.dir.len());
     }
     assert!(blocks_max > 1, "the test should exercise more than one block");
@@ -397,7 +403,10 @@ fn run(seed: u64, rounds: usize, ops: usize, weight: u32) {
         seen[2] = seen[2].max(1);
     }
     assert!(seen.iter().all(|&v| v > 0), "paths not exercised: {seen:?}");
-    eprintln!("seed {seed}: patched ways, patched relations, splits, refused, max dangling, max relation pairs = {seen:?}; {} elements, {blocks_max} blocks", model.el.len());
+    eprintln!("seed {seed}: patched ways, patched relations, splits, refused, max dangling, max relation pairs = {seen:?}; tiles with several blocks, most blocks of a tile, blocks opened below one = {parts:?}; {} elements, {blocks_max} blocks", model.el.len());
+    if weight < 1000 {
+        assert!(parts.iter().all(|&v| v > 0) && parts[1] > 2, "tiles with several blocks not exercised: {parts:?}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 

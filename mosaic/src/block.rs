@@ -1,7 +1,7 @@
 //! Block codec.
 //!
 //! A block holds the elements of one tile subtree. It is a short header and
-//! up to fifteen independently compressed frames, one per column group, so
+//! up to sixteen independently compressed frames, one per column group, so
 //! a reader inflates only what it needs: a geometry consumer skips the
 //! untagged nodes and all metadata, the update path scans way refs and
 //! relation members without touching coordinates or tags.
@@ -10,6 +10,7 @@
 //! values are correlated, and the frame is zstd compressed.
 
 use crate::batch::{Batch, Meta, Span, MEMBER_NODE, MEMBER_REL, MEMBER_WAY};
+use crate::tile::BBox;
 use crate::varint::{put_i, put_u, Rd};
 use anyhow::{bail, Context, Result};
 
@@ -28,7 +29,11 @@ pub const F_R: usize = 11;
 pub const F_R_GEOM: usize = 12;
 pub const F_R_TAGS: usize = 13;
 pub const F_R_META: usize = 14;
-pub const NFRAMES: usize = 15;
+/// Bounding box of every relation. Stored first in the block, so a reader
+/// looking for relations in an area decides from the block's first bytes
+/// whether to inflate anything else.
+pub const F_R_BOX: usize = 15;
+pub const NFRAMES: usize = 16;
 
 pub const FRAME_NAMES: [&str; NFRAMES] = [
     "strings",
@@ -46,6 +51,7 @@ pub const FRAME_NAMES: [&str; NFRAMES] = [
     "relation geometry",
     "relation tags",
     "relation meta",
+    "relation boxes",
 ];
 
 /// What to decode.
@@ -255,6 +261,36 @@ impl Encoder {
         for (i, &sid) in used.iter().enumerate() {
             self.local[sid as usize] = i as u32 + 1;
         }
+
+        // Relation boxes: count; per relation its width plus one, or zero
+        // for a relation without coordinates; then height, west and south
+        // of the others, west and south as deltas.
+        if !rels.is_empty() {
+            let boxes: Vec<BBox> = rels.iter().map(|&r| b.rel_bbox(r)).collect();
+            put_u(&mut self.raw, boxes.len() as u64);
+            for x in &boxes {
+                let w = if x.is_empty() {
+                    0
+                } else {
+                    (x.max_lon as i64 - x.min_lon as i64) as u64 + 1
+                };
+                put_u(&mut self.raw, w);
+            }
+            for x in boxes.iter().filter(|x| !x.is_empty()) {
+                put_u(&mut self.raw, (x.max_lat as i64 - x.min_lat as i64) as u64);
+            }
+            let mut p = 0i64;
+            for x in boxes.iter().filter(|x| !x.is_empty()) {
+                put_i(&mut self.raw, x.min_lon as i64 - p);
+                p = x.min_lon as i64;
+            }
+            p = 0;
+            for x in boxes.iter().filter(|x| !x.is_empty()) {
+                put_i(&mut self.raw, x.min_lat as i64 - p);
+                p = x.min_lat as i64;
+            }
+            self.finish_frame(F_R_BOX)?;
+        }
         if !used.is_empty() {
             put_u(&mut self.raw, used.len() as u64);
             for &sid in &used {
@@ -446,6 +482,9 @@ pub struct Decoded {
     pub nodes: u32,
     pub ways: u32,
     pub rels: u32,
+    /// Bytes of the block that were read: the header and the frames that
+    /// were inflated.
+    pub bytes: u64,
 }
 
 pub struct Decoder {
@@ -453,6 +492,8 @@ pub struct Decoder {
     bufs: Vec<Vec<u8>>,
     local: Vec<u32>,
     lens: Vec<u32>,
+    /// Stored bytes of the frames inflated since the last header.
+    inflated: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -470,44 +511,12 @@ impl Decoder {
             bufs: (0..NFRAMES).map(|_| Vec::new()).collect(),
             local: Vec::new(),
             lens: Vec::new(),
+            inflated: 0,
         })
     }
 
-    fn inflate(&mut self, data: &[u8], f: FrameRef, id: usize) -> Result<()> {
-        let buf = &mut self.bufs[id];
-        buf.clear();
-        if !f.present {
-            return Ok(());
-        }
-        let stored_len = if f.comp_len == 0 {
-            f.raw_len
-        } else {
-            f.comp_len
-        };
-        let end = f
-            .off
-            .checked_add(stored_len)
-            .context("block frame out of bounds")?;
-        let src = data
-            .get(f.off..end)
-            .context("block frame out of bounds")?;
-        if f.comp_len == 0 {
-            buf.extend_from_slice(src);
-        } else {
-            buf.resize(f.raw_len, 0);
-            let n = self
-                .dctx
-                .decompress_to_buffer(src, &mut buf[..])
-                .context("zstd decompress")?;
-            if n != f.raw_len {
-                bail!("block frame {id}: inflated {n} bytes, header says {}", f.raw_len);
-            }
-        }
-        Ok(())
-    }
-
-    /// Decode the parts of a block selected by `mask`, appending to `dst`.
-    pub fn decode(&mut self, data: &[u8], mask: u32, dst: &mut Batch) -> Result<Decoded> {
+    /// Parse a block header: where each frame is.
+    fn header(&mut self, data: &[u8]) -> Result<([FrameRef; NFRAMES], usize)> {
         let mut rd = Rd::new(data);
         if rd.get_u8() != BLOCK_VERSION {
             bail!("unknown block version");
@@ -549,6 +558,97 @@ impl Decoder {
                 .filter(|&e| e <= data.len())
                 .context("block frame out of bounds")?;
         }
+        self.inflated = 0;
+        Ok((frames, rd.pos()))
+    }
+
+    /// The bounding boxes of a block's relations, in relation order, and
+    /// the bytes of the block that were read for them. Nothing else of the
+    /// block is inflated.
+    pub fn rel_boxes(&mut self, data: &[u8], out: &mut Vec<BBox>) -> Result<u64> {
+        out.clear();
+        let (frames, head) = self.header(data)?;
+        if !frames[F_R_BOX].present {
+            if frames[F_R].present {
+                bail!("block has relations but no relation boxes");
+            }
+            return Ok(head as u64);
+        }
+        self.inflate(data, frames[F_R_BOX], F_R_BOX)?;
+        let buf = &self.bufs[F_R_BOX];
+        let mut rd = Rd::new(buf);
+        let n = rd.get_u() as usize;
+        if n > buf.len() {
+            bail!("relation boxes: bad count");
+        }
+        let widths: Vec<u64> = (0..n).map(|_| rd.get_u()).collect();
+        out.resize(n, BBox::EMPTY);
+        let full = |w: u64| w != 0;
+        for (x, &w) in out.iter_mut().zip(&widths) {
+            if full(w) {
+                x.max_lat = rd.get_u().min(u32::MAX as u64) as i64 as i32;
+            }
+        }
+        let mut p = 0i64;
+        for (x, &w) in out.iter_mut().zip(&widths) {
+            if full(w) {
+                p = p.wrapping_add(rd.get_i());
+                x.min_lon = p as i32;
+                x.max_lon = p.wrapping_add((w - 1).min(u32::MAX as u64) as i64) as i32;
+            }
+        }
+        p = 0;
+        for (x, &w) in out.iter_mut().zip(&widths) {
+            if full(w) {
+                p = p.wrapping_add(rd.get_i());
+                x.min_lat = p as i32;
+                // max_lat holds the height until here.
+                x.max_lat = p.wrapping_add(x.max_lat as u32 as i64) as i32;
+            }
+        }
+        if rd.err {
+            bail!("relation boxes truncated");
+        }
+        Ok(head as u64 + self.inflated)
+    }
+
+    fn inflate(&mut self, data: &[u8], f: FrameRef, id: usize) -> Result<()> {
+        let buf = &mut self.bufs[id];
+        buf.clear();
+        if !f.present {
+            return Ok(());
+        }
+        let stored_len = if f.comp_len == 0 {
+            f.raw_len
+        } else {
+            f.comp_len
+        };
+        self.inflated += stored_len as u64;
+        let end = f
+            .off
+            .checked_add(stored_len)
+            .context("block frame out of bounds")?;
+        let src = data
+            .get(f.off..end)
+            .context("block frame out of bounds")?;
+        if f.comp_len == 0 {
+            buf.extend_from_slice(src);
+        } else {
+            buf.resize(f.raw_len, 0);
+            let n = self
+                .dctx
+                .decompress_to_buffer(src, &mut buf[..])
+                .context("zstd decompress")?;
+            if n != f.raw_len {
+                bail!("block frame {id}: inflated {n} bytes, header says {}", f.raw_len);
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode the parts of a block selected by `mask`, appending to `dst`.
+    pub fn decode(&mut self, data: &[u8], mask: u32, dst: &mut Batch) -> Result<Decoded> {
+        let (frames, head) = self.header(data)?;
 
         let want_nt = mask & M_NT != 0 && frames[F_NT].present;
         let want_nu = mask & M_NU != 0 && frames[F_NU].present;
@@ -935,6 +1035,7 @@ impl Decoder {
             }
             out.rels = n as u32;
         }
+        out.bytes = head as u64 + self.inflated;
         Ok(out)
     }
 }
@@ -1085,6 +1186,11 @@ mod tests {
         assert_eq!(d.g_lat[..4], [2, 4, 6, 2]);
         assert_eq!(d.strings.get(d.m_role[0]), b"outer");
         assert_eq!(d.ring[d.r_ring[0].range()], [1, 2, 0]);
+        // A full decode reads everything but the box frame.
+        let mut boxes = Vec::new();
+        let n = dec.rel_boxes(&out, &mut boxes).unwrap();
+        assert_eq!(boxes, vec![b.rel_bbox(0)]);
+        assert!(c.bytes < out.len() as u64 && n < c.bytes);
 
         // A second decode into the same batch goes through interning.
         let c2 = dec.decode(&out, M_ALL, &mut d).unwrap();
@@ -1119,6 +1225,48 @@ mod tests {
             bad[i] ^= 0x55;
             let mut d = Batch::new();
             let _ = dec.decode(&bad, M_ALL, &mut d);
+            let mut boxes = Vec::new();
+            let _ = dec.rel_boxes(&bad, &mut boxes);
+            let _ = dec.rel_boxes(&out[..i], &mut boxes);
         }
+    }
+
+    #[test]
+    fn relation_boxes() {
+        let mut b = Batch::new();
+        // No coordinates at all, a single point, a box, the whole world.
+        b.push_rel(1, Meta::default());
+        b.push_member(MEMBER_REL, 5, 0);
+        b.push_rel(2, Meta::default());
+        b.push_member(MEMBER_NODE, 6, 0);
+        b.push_member_coord(-1_800_000_000, 900_000_000);
+        b.push_rel(3, Meta::default());
+        b.push_member(MEMBER_WAY, 7, 0);
+        for (x, y) in [(10, -20), (-30, 40), (crate::tile::NO_COORD, crate::tile::NO_COORD)] {
+            b.push_member_coord(x, y);
+        }
+        b.push_rel(4, Meta::default());
+        b.push_member(MEMBER_WAY, 8, 0);
+        b.push_member_coord(-1_800_000_000, -900_000_000);
+        b.push_member_coord(1_800_000_000, 900_000_000);
+        let mut enc = Encoder::new(3).unwrap();
+        let mut out = Vec::new();
+        enc.encode(&b, &[], &[], &[0, 1, 2, 3], &mut out).unwrap();
+        let mut dec = Decoder::new().unwrap();
+        let mut boxes = Vec::new();
+        let read = dec.rel_boxes(&out, &mut boxes).unwrap();
+        assert!(read < out.len() as u64);
+        let want: Vec<BBox> = (0..4).map(|r| b.rel_bbox(r)).collect();
+        assert_eq!(boxes, want);
+        assert!(boxes[0].is_empty());
+        assert_eq!(boxes[2].min_lon, -30);
+        assert_eq!(boxes[2].max_lat, 40);
+        // A block without relations has no boxes.
+        let mut out = Vec::new();
+        let mut n = Batch::new();
+        n.push_node(1, 2, 3, Meta::default());
+        enc.encode(&n, &[0], &[], &[], &mut out).unwrap();
+        dec.rel_boxes(&out, &mut boxes).unwrap();
+        assert!(boxes.is_empty());
     }
 }

@@ -4,8 +4,8 @@
 //! the coordinates in ways with the node records, the member geometry in
 //! relations with the ways and nodes, the ring recipes with a fresh
 //! assembly, the ID maps and the two reference tables with the blocks, the
-//! placement of every element with the directory, and the free list with
-//! the extents in use.
+//! placement of every element with the directory, the relation boxes with
+//! the member coordinates, and the free list with the extents in use.
 
 use crate::batch::{Batch, MEMBER_NODE, MEMBER_REL, MEMBER_WAY};
 use crate::block::{Decoder, M_ALL};
@@ -25,6 +25,12 @@ pub struct VerifyReport {
     pub member_vertices: u64,
     pub members_without_geometry: u64,
     pub ring_relations: u64,
+    /// Tiles with more than one block, and the most blocks one tile has.
+    pub split_tiles: u64,
+    pub most_parts: u64,
+    /// Weight of the heaviest block, and whether it is a single element.
+    pub heaviest: u64,
+    pub heaviest_elements: u64,
     pub dangling: u64,
     pub relrel: u64,
     pub live_extents: u64,
@@ -55,6 +61,8 @@ struct PassA {
     ways: Vec<(i64, u32)>,
     rels: Vec<(i64, u32)>,
     member_ways: Vec<i64>,
+    weight: u64,
+    elements: u64,
 }
 
 fn lookup(nodes: &[(i64, i32, i32, u32)], id: i64) -> Option<(i32, i32)> {
@@ -82,37 +90,55 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
         .par_iter()
         .enumerate()
         .map_init(
-            || (Decoder::new(), Batch::new()),
-            |(dec, b), (bi, (root, ext))| {
+            || (Decoder::new(), Batch::new(), Vec::new()),
+            |(dec, b, boxes), (bi, (root, ext))| {
                 let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                 b.clear();
-                let d = dec.decode(&store.bytes(*ext)?, M_ALL, b)?;
+                let bytes = store.bytes(*ext)?;
+                let d = dec.decode(&bytes, M_ALL, b)?;
                 let mut out = PassA::default();
                 let bi = bi as u32;
                 if d.nodes + d.ways + d.rels == 0 {
                     err(&|| format!("block {root:?} is empty"));
                 }
+                out.elements = (d.nodes + d.ways + d.rels) as u64;
+                // An element is in a block of the deepest root at or above
+                // its home, and a tile with several blocks holds only what
+                // is homed at the tile itself.
+                let tile = root.tile();
+                let several = store.dir.part_count(tile) > 1;
+                let misplaced = |home: Tile| store.dir.root_of(home) != tile || (several && home != tile);
                 for r in 0..b.n_id.len() {
                     out.nodes.push((b.n_id[r], b.n_lon[r], b.n_lat[r], bi));
+                    out.weight += b.node_weight(r as u32) as u64;
                     let home = b.node_home(r as u32);
-                    if store.dir.root_of(home) != *root {
+                    if misplaced(home) {
                         err(&|| format!("node {} is in block {root:?}, its home is {home:?}", b.n_id[r]));
                     }
                 }
                 for r in 0..b.w_id.len() {
                     out.ways.push((b.w_id[r], bi));
+                    out.weight += b.way_weight(r as u32) as u64;
                     let home = b.way_home(r as u32);
-                    if store.dir.root_of(home) != *root {
+                    if misplaced(home) {
                         err(&|| format!("way {} is in block {root:?}, its home is {home:?}", b.w_id[r]));
                     }
                     if r > 0 && b.w_id[r - 1] >= b.w_id[r] {
                         err(&|| format!("ways out of order in block {root:?}"));
                     }
                 }
+                dec.rel_boxes(&bytes, boxes)?;
+                if boxes.len() != b.r_id.len() {
+                    err(&|| format!("block {root:?}: {} relation boxes for {} relations", boxes.len(), b.r_id.len()));
+                }
                 for r in 0..b.r_id.len() {
                     out.rels.push((b.r_id[r], bi));
+                    out.weight += b.rel_weight(r as u32) as u64;
+                    if boxes.get(r) != Some(&b.rel_bbox(r as u32)) {
+                        err(&|| format!("relation {}: stored box differs from its coordinates", b.r_id[r]));
+                    }
                     let home = b.rel_home(r as u32);
-                    if store.dir.root_of(home) != *root {
+                    if misplaced(home) {
                         err(&|| format!("relation {} is in block {root:?}, its home is {home:?}", b.r_id[r]));
                     }
                     if r > 0 && b.r_id[r - 1] >= b.r_id[r] {
@@ -138,6 +164,22 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
         ways.extend(p.ways);
         rels.extend(p.rels);
         member_ways.extend(p.member_ways);
+        if p.weight > rep.heaviest {
+            rep.heaviest = p.weight;
+            rep.heaviest_elements = p.elements;
+        }
+        // A block is over twice the bound only if it is a single element.
+        if p.weight > 2 * store.sb.target_weight as u64 && p.elements > 1 {
+            err(&|| format!("a block of {} elements weighs {}, over twice the bound", p.elements, p.weight));
+        }
+    }
+    {
+        let mut tiles: HashMap<Tile, u64> = HashMap::new();
+        for (addr, _) in &blocks {
+            *tiles.entry(addr.tile()).or_insert(0) += 1;
+        }
+        rep.split_tiles = tiles.values().filter(|&&n| n > 1).count() as u64;
+        rep.most_parts = tiles.values().copied().max().unwrap_or(0);
     }
     nodes.par_sort_unstable_by_key(|n| n.0);
     ways.par_sort_unstable();

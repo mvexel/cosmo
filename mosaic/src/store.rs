@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use xxhash_rust::xxh3::xxh3_64;
 
-pub const MAGIC: &[u8; 8] = b"MOSAIC02";
+pub const MAGIC: &[u8; 8] = b"MOSAIC03";
 pub const SB_SIZE: u64 = 4096;
 pub const DATA_START: u64 = 2 * SB_SIZE;
 pub const UNIT: u64 = 256;
@@ -234,38 +234,76 @@ fn dir_chunk(t: Tile) -> u32 {
     }
 }
 
-/// Block roots. A feature is stored in the block of the deepest root that is
-/// its home tile or an ancestor of it.
+/// Block roots. A root is a tile that has one block or more. A feature is
+/// stored in a block of the deepest root that is its home tile or an
+/// ancestor of it. Entries are block addresses: a tile and a part number.
 #[derive(Default)]
 pub struct Directory {
-    map: BTreeMap<(u64, u8), (Tile, Extent)>,
-    by_tile: HashMap<Tile, Extent>,
+    map: BTreeMap<(u64, u8, u16), (Tile, Extent)>,
+    by_addr: HashMap<Tile, Extent>,
+    /// Number of blocks of every root.
+    tiles: HashMap<Tile, u32>,
     chunk_ext: BTreeMap<u32, Extent>,
     dirty: BTreeSet<u32>,
 }
 
+fn dir_key(addr: Tile) -> (u64, u8, u16) {
+    let (k, z) = addr.path_key();
+    (k, z, addr.part())
+}
+
 impl Directory {
+    /// Number of blocks.
     pub fn len(&self) -> usize {
         self.map.len()
     }
 
-    pub fn get(&self, t: Tile) -> Option<Extent> {
-        self.by_tile.get(&t).copied()
+    pub fn get(&self, addr: Tile) -> Option<Extent> {
+        self.by_addr.get(&addr).copied()
     }
 
-    pub fn set(&mut self, t: Tile, e: Extent) -> Option<Extent> {
-        self.dirty.insert(dir_chunk(t));
-        self.map.insert(t.path_key(), (t, e));
-        self.by_tile.insert(t, e)
+    pub fn set(&mut self, addr: Tile, e: Extent) -> Option<Extent> {
+        self.dirty.insert(dir_chunk(addr));
+        self.map.insert(dir_key(addr), (addr, e));
+        let prev = self.by_addr.insert(addr, e);
+        if prev.is_none() {
+            *self.tiles.entry(addr.tile()).or_insert(0) += 1;
+        }
+        prev
     }
 
-    pub fn remove(&mut self, t: Tile) -> Option<Extent> {
-        self.dirty.insert(dir_chunk(t));
-        self.map.remove(&t.path_key());
-        self.by_tile.remove(&t)
+    pub fn remove(&mut self, addr: Tile) -> Option<Extent> {
+        self.dirty.insert(dir_chunk(addr));
+        self.map.remove(&dir_key(addr));
+        let prev = self.by_addr.remove(&addr);
+        if prev.is_some() {
+            if let Some(n) = self.tiles.get_mut(&addr.tile()) {
+                *n -= 1;
+                if *n == 0 {
+                    self.tiles.remove(&addr.tile());
+                }
+            }
+        }
+        prev
     }
 
-    /// The root whose block stores features homed at `home`. The world tile
+    /// Whether the tile has a block.
+    pub fn is_root(&self, tile: Tile) -> bool {
+        self.tiles.contains_key(&tile)
+    }
+
+    /// Number of blocks of a tile.
+    pub fn part_count(&self, tile: Tile) -> usize {
+        self.tiles.get(&tile).copied().unwrap_or(0) as usize
+    }
+
+    /// The blocks of a tile, by part number.
+    pub fn parts(&self, tile: Tile) -> impl DoubleEndedIterator<Item = (Tile, Extent)> + '_ {
+        let (k, z) = tile.path_key();
+        self.map.range((k, z, 0)..=(k, z, u16::MAX)).map(|(_, v)| *v)
+    }
+
+    /// The root whose blocks store features homed at `home`. The world tile
     /// is the root of last resort whether or not it has a block yet.
     pub fn root_of(&self, home: Tile) -> Tile {
         if !home.is_spatial() {
@@ -273,7 +311,7 @@ impl Directory {
         }
         let mut t = home;
         loop {
-            if self.by_tile.contains_key(&t) {
+            if self.tiles.contains_key(&t) {
                 return t;
             }
             match t.parent() {
@@ -283,8 +321,8 @@ impl Directory {
         }
     }
 
-    /// All roots in path order (parents before children, siblings in Morton
-    /// order).
+    /// All blocks in path order (parents before children, siblings in
+    /// Morton order, the blocks of one tile by part number).
     pub fn iter(&self) -> impl Iterator<Item = (Tile, Extent)> + '_ {
         self.map.values().copied()
     }
@@ -293,18 +331,18 @@ impl Directory {
     pub fn has_roots_below(&self, t: Tile) -> bool {
         let (k, z) = t.path_key();
         self.map
-            .range((k, z + 1)..(t.path_end(), 0))
+            .range((k, z + 1, 0)..(t.path_end(), 0, 0))
             .next()
             .is_some()
     }
 
     fn encode_chunk(&self, chunk: u32) -> Vec<u8> {
         let (lo, hi) = if chunk == DIR_CHUNK_NONE {
-            ((1u64 << 40, 0u8), (u64::MAX, u8::MAX))
+            ((1u64 << 40, 0u8, 0u16), (u64::MAX, u8::MAX, u16::MAX))
         } else {
             (
-                ((chunk as u64) << DIR_CHUNK_SHIFT, 0u8),
-                (((chunk as u64 + 1) << DIR_CHUNK_SHIFT), 0u8),
+                ((chunk as u64) << DIR_CHUNK_SHIFT, 0u8, 0u16),
+                (((chunk as u64 + 1) << DIR_CHUNK_SHIFT), 0u8, 0u16),
             )
         };
         let mut b = Vec::new();
@@ -338,8 +376,10 @@ impl Directory {
                 bail!("directory chunk truncated");
             }
             let e = Extent { off, len };
-            self.map.insert(t.path_key(), (t, e));
-            self.by_tile.insert(t, e);
+            self.map.insert(dir_key(t), (t, e));
+            if self.by_addr.insert(t, e).is_none() {
+                *self.tiles.entry(t.tile()).or_insert(0) += 1;
+            }
         }
         Ok(())
     }
@@ -350,7 +390,7 @@ impl Directory {
 pub const PAGE_BITS: u32 = 16;
 const PAGE_SIZE: u32 = 1 << PAGE_BITS;
 
-/// One page of an ID map: runs of consecutive IDs with the same home tile.
+/// One page of an ID map: runs of consecutive IDs in the same block.
 #[derive(Clone, Default)]
 pub struct Page {
     starts: Vec<u32>,
@@ -411,6 +451,30 @@ impl Page {
         true
     }
 
+    /// Set the block of `off` and of every ID after it up to the end of
+    /// the run `off` is in.
+    pub fn set_from(&mut self, off: u32, t: Tile) {
+        let mut i = self.find(off);
+        if self.codes[i] == t {
+            return;
+        }
+        if self.starts[i] == off {
+            self.codes[i] = t;
+        } else {
+            i += 1;
+            self.starts.insert(i, off);
+            self.codes.insert(i, t);
+        }
+        if i + 1 < self.codes.len() && self.codes[i + 1] == t {
+            self.starts.remove(i + 1);
+            self.codes.remove(i + 1);
+        }
+        if i > 0 && self.codes[i - 1] == t {
+            self.starts.remove(i);
+            self.codes.remove(i);
+        }
+    }
+
     /// The same page with every tile replaced by `f(tile)`.
     pub fn remap(&self, f: impl Fn(Tile) -> Tile) -> Page {
         let mut p = Page {
@@ -448,10 +512,14 @@ impl Page {
         let (mut ps, mut pz, mut px, mut py) = (0u32, 255u8, 0i64, 0i64);
         for (&s, &t) in self.starts.iter().zip(&self.codes) {
             let z = t.z();
-            put_u(&mut raw, (((s - ps) as u64) << 1) | (z != pz) as u64);
+            let part = t.part();
+            put_u(&mut raw, (((s - ps) as u64) << 2) | (((part != 0) as u64) << 1) | (z != pz) as u64);
             if z != pz {
                 raw.push(z);
                 pz = z;
+            }
+            if part != 0 {
+                put_u(&mut raw, part as u64);
             }
             if t.is_spatial() {
                 put_i(&mut raw, t.x() as i64 - px);
@@ -507,19 +575,27 @@ impl Page {
         let (mut ps, mut pz, mut px, mut py) = (0u32, 255u8, 0i64, 0i64);
         for _ in 0..n {
             let v = rd.get_u();
-            ps += (v >> 1) as u32;
+            ps += (v >> 2) as u32;
             if v & 1 != 0 {
                 pz = rd.get_u8();
+            }
+            let part = if v & 2 != 0 { rd.get_u() } else { 0 };
+            if part > u16::MAX as u64 {
+                bail!("ID map page: bad part number");
             }
             let t = if pz <= crate::tile::ZMAX {
                 px += rd.get_i();
                 py += rd.get_i();
+                if !(0..1 << 16).contains(&px) || !(0..1 << 16).contains(&py) {
+                    bail!("ID map page: tile out of range");
+                }
                 Tile::new(pz, px as u32, py as u32)
             } else if pz == Tile::ABSENT.z() {
                 Tile::ABSENT
             } else {
                 Tile::non_spatial(pz, rd.get_u())
-            };
+            }
+            .with_part(part as u16);
             p.starts.push(ps);
             p.codes.push(t);
         }
@@ -1230,6 +1306,49 @@ mod tests {
     }
 
     #[test]
+    fn page_parts() {
+        // Block addresses with part numbers survive the page codec, for
+        // tiles and for ID groups.
+        let t = Tile::new(3, 5, 6);
+        let g = Tile::homeless(123_456_789);
+        let mut p = Page::empty();
+        p.set(5, t);
+        p.set(6, t.with_part(1));
+        p.set(7, t.with_part(65535));
+        p.set(8, g.with_part(2));
+        p.set(9, g);
+        let q = Page::decode(&p.encode()).unwrap();
+        for off in 0..12 {
+            assert_eq!(p.get(off), q.get(off), "{off}");
+        }
+        assert_eq!(q.get(7).part(), 65535);
+        assert_eq!(q.get(7).tile(), t);
+        assert_eq!(q.get(8).tile(), g);
+
+        // set_from changes a run from one ID on.
+        let mut p = Page::empty();
+        p.set(0, t);
+        p.set_from(0, t);
+        assert_eq!(p.runs(), 2);
+        let mut p = Page {
+            starts: vec![0, 100],
+            codes: vec![t, g],
+        };
+        p.set_from(10, t.with_part(1));
+        p.set_from(20, t.with_part(1));
+        p.set_from(30, t.with_part(2));
+        p.set_from(40, t);
+        assert_eq!(p.starts, vec![0, 10, 30, 40, 100]);
+        assert_eq!(p.get(9), t);
+        assert_eq!(p.get(29), t.with_part(1));
+        assert_eq!(p.get(39), t.with_part(2));
+        assert_eq!(p.get(99), t);
+        assert_eq!(p.get(100), g);
+        p.set_from(100, t);
+        assert_eq!(p.starts, vec![0, 10, 30, 40]);
+    }
+
+    #[test]
     fn allocator_reuse() {
         let mut a = Allocator::default();
         a.end_units = 10;
@@ -1262,6 +1381,9 @@ mod tests {
             let e = s.write_new(b"hello block", 0).unwrap();
             s.dir.set(Tile::ROOT, e);
             s.dir.set(Tile::new(8, 40, 90), e);
+            s.dir.set(Tile::new(8, 40, 90).with_part(3), e);
+            s.dir.set(Tile::new(9, 80, 180), e);
+            assert_eq!(s.dir.remove(Tile::new(9, 80, 180)), Some(e));
             s.idmap_set(NODE, 5_000_000_000, Tile::new(16, 5, 6)).unwrap();
             s.commit().unwrap();
             let e2 = s.write_new(b"second", 0).unwrap();
@@ -1271,7 +1393,12 @@ mod tests {
         }
         let mut s = Store::open(&path, true).unwrap();
         assert_eq!(s.sb.generation, 2);
-        assert_eq!(s.dir.len(), 2);
+        assert_eq!(s.dir.len(), 3);
+        let t = Tile::new(8, 40, 90);
+        assert_eq!(s.dir.part_count(t), 2);
+        assert_eq!(s.dir.parts(t).map(|p| p.0.part()).collect::<Vec<_>>(), vec![0, 3]);
+        assert!(s.dir.is_root(t) && !s.dir.is_root(Tile::new(9, 80, 180)));
+        assert!(s.dir.has_roots_below(Tile::ROOT) && !s.dir.has_roots_below(t));
         let e = s.dir.get(Tile::ROOT).unwrap();
         assert_eq!(s.read_ext(e).unwrap(), b"second");
         assert_eq!(s.dir.root_of(Tile::new(16, 40 << 8, 90 << 8)), Tile::new(8, 40, 90));

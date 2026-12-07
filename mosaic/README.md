@@ -1,0 +1,74 @@
+# Mosaic
+
+A research prototype of a file format for OpenStreetMap data that is stored
+by place, carries geometry inline and is updated in place.
+
+- [docs/format.md](docs/format.md): the format.
+- [docs/report.md](docs/report.md): what was measured, on which data, and
+  what the measurements say about a planet file.
+
+Mosaic is a separate crate with its own workspace. It shares no code with
+cosmo and nothing in cosmo depends on it.
+
+## Build
+
+```bash
+cargo build --release --manifest-path mosaic/Cargo.toml
+```
+
+zstd is built from bundled C sources, so a C compiler is needed.
+
+## Commands
+
+```bash
+# Convert a PBF (sorted by type and ID) to a Mosaic file.
+mosaic build input.osm.pbf out.mosaic [--tmp DIR] [--buffer-mib N]
+
+# Write every element back to a sorted PBF.
+mosaic export out.mosaic back.osm.pbf
+
+# Extract a bounding box to a PBF (the rule of osmium's complete_ways).
+mosaic extract out.mosaic box.osm.pbf --bbox -122.52,37.70,-122.35,37.83
+
+# Apply osmChange files, one commit each.
+mosaic apply out.mosaic 001.osc.gz 002.osc.gz [--stats apply.tsv]
+
+# Cut planet diffs down to the region a file covers, write the regional
+# diffs, and apply them.
+mosaic regional-apply out.mosaic *.osc.gz --region-poly region.poly --out-dir regional/
+
+# Check a file against itself: inline geometry against node records, rings,
+# ID maps, reference tables, block placement, space accounting.
+mosaic verify out.mosaic
+
+# Compare the elements of a Mosaic file with those of a PBF.
+mosaic check out.mosaic reference.osm.pbf
+
+# Read benchmarks and measurements.
+mosaic scan out.mosaic [--what geometry]
+mosaic scan-pbf input.osm.pbf
+mosaic rings out.mosaic
+mosaic sim-idmap planet.osm.pbf
+```
+
+`--jobs N` before the command sets the number of threads.
+
+## Scripts
+
+| Script | Purpose |
+|--------|---------|
+| `scripts/extract-test.sh` | Extracts at three sizes, compared with `osmium extract` |
+| `scripts/fetch-diffs.sh` | Download replication diffs |
+| `scripts/week-test.sh` | Apply a week of diffs and compare with `osmium apply-changes` |
+| `scripts/crash-test.sh` | Kill an update inside every write and check the file |
+| `scripts/bench.sh` | Run commands in shuffled rounds; wall, CPU, memory |
+| `scripts/bench-read-write.sh` | Read and write benchmarks against osmium and osmpbf |
+
+## Tests
+
+```bash
+cargo test --manifest-path mosaic/Cargo.toml
+```
+
+`apply_tests.rs` grows a file from nothing with random diffs and compares it
+with an in-memory model after every commit.

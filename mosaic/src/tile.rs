@@ -33,9 +33,29 @@ pub fn uy(lat: i32) -> u32 {
     (lat as i64 + 900_000_000) as u32
 }
 
-/// A tile, packed as `z << 48 | x << 24 | y`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+/// A tile, packed as `z << 48 | part << 32 | x << 16 | y`.
+///
+/// `part` is zero for a tile as such. A tile whose own features do not fit
+/// one block has several, numbered by `part`; a value with a part number is
+/// the address of one of those blocks.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Tile(pub u64);
+
+impl std::fmt::Debug for Tile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_spatial() {
+            write!(f, "{}/{}/{}", self.z(), self.x(), self.y())?;
+        } else if *self == Tile::ABSENT {
+            write!(f, "absent")?;
+        } else {
+            write!(f, "group {}", self.group())?;
+        }
+        if self.part() != 0 {
+            write!(f, " part {}", self.part())?;
+        }
+        Ok(())
+    }
+}
 
 impl Tile {
     pub const ROOT: Tile = Tile(0);
@@ -44,13 +64,15 @@ impl Tile {
     /// are grouped by ID, `HOMELESS_SHIFT` bits to a group, so that no block
     /// of them grows without bound; `NONE` is the group of the lowest IDs.
     pub const NONE: Tile = Tile(31 << 48);
-    const GROUP_MASK: u64 = (1 << 40) - 1;
+    const GROUP_MASK: u64 = (1 << 32) - 1;
+    const PART_MASK: u64 = 0xffff << 32;
     /// "No entry" in an ID map.
     pub const ABSENT: Tile = Tile(30 << 48);
 
     #[inline]
     pub fn new(z: u8, x: u32, y: u32) -> Tile {
-        Tile(((z as u64) << 48) | ((x as u64) << 24) | y as u64)
+        debug_assert!(x < 1 << 16 && y < 1 << 16);
+        Tile(((z as u64) << 48) | ((x as u64) << 16) | y as u64)
     }
     #[inline]
     pub fn z(self) -> u8 {
@@ -58,11 +80,26 @@ impl Tile {
     }
     #[inline]
     pub fn x(self) -> u32 {
-        ((self.0 >> 24) & 0xff_ffff) as u32
+        ((self.0 >> 16) & 0xffff) as u32
     }
     #[inline]
     pub fn y(self) -> u32 {
-        (self.0 & 0xff_ffff) as u32
+        (self.0 & 0xffff) as u32
+    }
+    /// Which of the tile's blocks this address names.
+    #[inline]
+    pub fn part(self) -> u16 {
+        ((self.0 & Tile::PART_MASK) >> 32) as u16
+    }
+    /// The address of block `part` of this tile.
+    #[inline]
+    pub fn with_part(self, part: u16) -> Tile {
+        Tile((self.0 & !Tile::PART_MASK) | ((part as u64) << 32))
+    }
+    /// The tile of a block address.
+    #[inline]
+    pub fn tile(self) -> Tile {
+        Tile(self.0 & !Tile::PART_MASK)
     }
     #[inline]
     pub fn is_spatial(self) -> bool {
@@ -142,7 +179,8 @@ impl Tile {
     }
 
     /// Sort key that places every tile directly before its descendants:
-    /// Morton code of (x, y), left-aligned to 32 bits, then zoom.
+    /// Morton code of (x, y), left-aligned to 32 bits, then zoom. The part
+    /// number is not in the key.
     #[inline]
     pub fn path_key(self) -> (u64, u8) {
         if !self.is_spatial() {

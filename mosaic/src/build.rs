@@ -19,6 +19,7 @@ use crate::util::{mib, peak_rss_mib, Phases};
 use anyhow::{bail, Context, Result};
 use osmpbf::{PrimitiveBlock, RelMemberType};
 use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub struct BuildOpts {
@@ -38,6 +39,8 @@ pub struct BuildOpts {
 
 #[derive(Default)]
 pub struct BuildReport {
+    /// Elements of tiles that have more than one block.
+    pub placed: u64,
     pub counts: [u64; 3],
     pub tagged_nodes: u64,
     pub way_refs: u64,
@@ -439,42 +442,80 @@ pub fn items_of_rows(b: &Batch, nodes: &[u32], ways: &[u32], rels: &[u32]) -> Ve
     items
 }
 
-/// Split the items of tile `t`'s subtree into blocks. A subtree that fits
-/// the bound is one block. Otherwise the features homed exactly at `t` form
-/// its block and each child subtree is split in turn.
-pub fn split_tree(
+/// Cut features that all go to tile `t` into pieces of at most `bound`
+/// each, by type and ID. `f` gets the tile, the piece number and the piece.
+/// A feature heavier than the bound is a piece of its own.
+pub fn cut_pieces(
     t: Tile,
+    b: &Batch,
     items: &mut [Item],
     bound: u64,
-    f: &mut impl FnMut(Tile, &mut [Item]) -> Result<()>,
+    f: &mut impl FnMut(Tile, u32, &mut [Item]) -> Result<()>,
+) -> Result<()> {
+    let total: u64 = items.iter().map(|i| i.w as u64).sum();
+    if total <= bound {
+        return f(t, 0, items);
+    }
+    sort_for_block(b, items);
+    // Pieces of equal weight, as few as the bound allows.
+    let pieces = total.div_ceil(bound);
+    let target = total.div_ceil(pieces);
+    let mut rest = items;
+    let mut piece = 0u32;
+    while !rest.is_empty() {
+        let mut w = 0u64;
+        let mut n = 0usize;
+        while n < rest.len() && (n == 0 || w + rest[n].w as u64 <= target) {
+            w += rest[n].w as u64;
+            n += 1;
+        }
+        let (head, tail) = std::mem::take(&mut rest).split_at_mut(n);
+        f(t, piece, head)?;
+        piece += 1;
+        rest = tail;
+    }
+    Ok(())
+}
+
+/// Split the items of tile `t`'s subtree into blocks. A subtree that fits
+/// the bound is one block. Otherwise the features homed exactly at `t` form
+/// its block, or several if they exceed the bound themselves, and each
+/// child subtree is split in turn. `f` gets the tile, the number of the
+/// piece among the tile's blocks, and the piece.
+pub fn split_tree(
+    t: Tile,
+    b: &Batch,
+    items: &mut [Item],
+    bound: u64,
+    f: &mut impl FnMut(Tile, u32, &mut [Item]) -> Result<()>,
 ) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
     if !t.is_spatial() {
-        // Features without geometry: one block per ID group.
+        // Features without geometry: by ID group.
         let mut rest = items;
         while !rest.is_empty() {
             let (k, z) = (rest[0].key, rest[0].z);
             let n = rest.partition_point(|it| it.key == k);
             let (group, r) = std::mem::take(&mut rest).split_at_mut(n);
-            f(Tile::non_spatial(z, k), group)?;
+            cut_pieces(Tile::non_spatial(z, k), b, group, bound, f)?;
             rest = r;
         }
         return Ok(());
     }
     let total: u64 = items.iter().map(|i| i.w as u64).sum();
     let (tk, tz) = t.path_key();
-    if total <= bound || tz >= ZMAX {
-        return f(t, items);
+    if total <= bound {
+        return f(t, 0, items);
     }
     let own = items.partition_point(|it| it.key == tk && it.z == tz);
-    if own == items.len() {
-        return f(t, items);
+    if tz >= ZMAX || own == items.len() {
+        return cut_pieces(t, b, items, bound, f);
     }
     let (mine, mut rest) = items.split_at_mut(own);
     if !mine.is_empty() {
-        f(t, mine)?;
+        cut_pieces(t, b, mine, bound, f)?;
     }
     for dx in 0..2 {
         for dy in 0..2 {
@@ -482,21 +523,30 @@ pub fn split_tree(
             let end = c.path_end();
             let n = rest.partition_point(|it| it.key < end);
             let (sub, r) = std::mem::take(&mut rest).split_at_mut(n);
-            split_tree(c, sub, bound, f)?;
+            split_tree(c, b, sub, bound, f)?;
             rest = r;
         }
     }
     Ok(())
 }
 
+/// Type and ID of an item.
+pub fn item_id(b: &Batch, it: &Item) -> (usize, i64) {
+    match it.kind {
+        0 => (0, b.n_id[it.row as usize]),
+        1 => (1, b.w_id[it.row as usize]),
+        _ => (2, b.r_id[it.row as usize]),
+    }
+}
+
+/// Order items as a block stores them: by type, then ID.
+fn sort_for_block(b: &Batch, items: &mut [Item]) {
+    items.sort_unstable_by_key(|it| item_id(b, it));
+}
+
 /// Encode the given items of `b` as one block.
 pub fn encode_items(b: &Batch, items: &mut [Item], enc: &mut Encoder, out: &mut Vec<u8>) -> Result<()> {
-    let id_of = |it: &Item| match it.kind {
-        0 => b.n_id[it.row as usize],
-        1 => b.w_id[it.row as usize],
-        _ => b.r_id[it.row as usize],
-    };
-    items.sort_unstable_by_key(|it| (it.kind, id_of(it)));
+    sort_for_block(b, items);
     let n0 = items.partition_point(|it| it.kind < 1);
     let n1 = items.partition_point(|it| it.kind < 2);
     let rows = |s: &[Item]| s.iter().map(|it| it.row).collect::<Vec<u32>>();
@@ -505,6 +555,8 @@ pub fn encode_items(b: &Batch, items: &mut [Item], enc: &mut Encoder, out: &mut 
 
 struct PartOut {
     blocks: Vec<(Tile, Vec<u8>)>,
+    /// Every element of the tiles that have more than one block.
+    placed: Vec<(usize, i64, Tile)>,
     frame_bytes: [u64; NFRAMES],
     frame_raw: [u64; NFRAMES],
 }
@@ -518,11 +570,26 @@ fn build_partition(part: Tile, chunks: &[(u64, u32)], spill: &Spill, opts: &Buil
     // otherwise hold one thread while the others wait for the next group.
     let base = items.as_ptr() as usize;
     let mut ranges: Vec<(Tile, usize, usize)> = Vec::new();
-    split_tree(part, &mut items, opts.target_weight as u64, &mut |t, its| {
+    split_tree(part, &pb, &mut items, opts.target_weight as u64, &mut |t, piece, its| {
+        if piece > u16::MAX as u32 {
+            bail!("tile {t:?} needs more than {} blocks", u16::MAX);
+        }
         let start = (its.as_ptr() as usize - base) / std::mem::size_of::<Item>();
-        ranges.push((t, start, its.len()));
+        ranges.push((t.with_part(piece as u16), start, its.len()));
         Ok(())
     })?;
+    let several: HashSet<Tile> = ranges.iter().filter(|r| r.0.part() != 0).map(|r| r.0.tile()).collect();
+    let placed: Vec<(usize, i64, Tile)> = ranges
+        .iter()
+        .filter(|r| several.contains(&r.0.tile()))
+        .flat_map(|&(t, start, len)| {
+            let pb = &pb;
+            items[start..start + len].iter().map(move |it| {
+                let (ty, id) = item_id(pb, it);
+                (ty, id, t)
+            })
+        })
+        .collect();
     type Encoded = (Tile, Vec<u8>, [u64; NFRAMES], [u64; NFRAMES]);
     let encoded: Vec<Result<Encoded>> = ranges
         .par_iter()
@@ -542,6 +609,7 @@ fn build_partition(part: Tile, chunks: &[(u64, u32)], spill: &Spill, opts: &Buil
         .collect();
     let mut po = PartOut {
         blocks: Vec::with_capacity(encoded.len()),
+        placed,
         frame_bytes: [0; NFRAMES],
         frame_raw: [0; NFRAMES],
     };
@@ -669,6 +737,7 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     parts.sort_unstable_by_key(|p| p.0.path_key());
     let mut store = Store::create(output, opts.target_weight)?;
     store.sync = opts.sync;
+    let mut placed: [HashMap<u32, Vec<(u32, Tile)>>; 3] = Default::default();
     for group in parts.chunks(threads.max(1)) {
         let outs: Vec<Result<PartOut>> = group
             .par_iter()
@@ -676,6 +745,13 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
             .collect();
         for out in outs {
             let out = out?;
+            rep.placed += out.placed.len() as u64;
+            for (ty, id, addr) in out.placed {
+                placed[ty]
+                    .entry((id as u64 >> PAGE_BITS) as u32)
+                    .or_default()
+                    .push(((id as u64 & ((1 << PAGE_BITS) - 1)) as u32, addr));
+            }
             let (tiles, bytes): (Vec<Tile>, Vec<Vec<u8>>) = out.blocks.into_iter().unzip();
             let exts = store.append_all(&bytes)?;
             for (t, e) in tiles.into_iter().zip(exts) {
@@ -697,20 +773,31 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     // The ID maps were collected as element ID to home tile. Now that the
     // block roots are known, store the root instead: neighbouring elements
     // share a block far more often than a home tile, so runs get longer.
+    // The elements of a root with several blocks are all listed in
+    // `placed`; between two of them the map may say anything.
+    for list in placed.iter_mut().flat_map(|m| m.values_mut()) {
+        list.sort_unstable_by_key(|e| e.0);
+    }
     for (ty, b) in idmaps.iter_mut().enumerate() {
         b.finish();
         rep.idmap_home_runs[ty] = b.runs;
         let dir = &store.dir;
+        let placed = &placed[ty];
         let pages: Vec<(u32, Vec<u8>, u64)> = std::mem::take(&mut b.done)
             .par_iter()
             .map(|(pn, bytes)| -> Result<(u32, Vec<u8>, u64)> {
-                let page = Page::decode(bytes)?.remap(|t| {
+                let mut page = Page::decode(bytes)?.remap(|t| {
                     if t == Tile::ABSENT {
                         t
                     } else {
                         dir.root_of(t)
                     }
                 });
+                if let Some(list) = placed.get(pn) {
+                    for &(off, addr) in list {
+                        page.set_from(off, addr);
+                    }
+                }
                 Ok((*pn, page.encode(), page.runs() as u64))
             })
             .collect::<Result<_>>()?;
@@ -744,8 +831,9 @@ impl BuildReport {
         println!("elements: {} nodes ({} tagged), {} ways ({} refs, {} missing nodes), {} relations ({} members, {} inline vertices, {} distinct member ways); {} references to elements not in the file",
             self.counts[0], self.tagged_nodes, self.counts[1], self.way_refs, self.missing_way_nodes,
             self.counts[2], self.rel_members, self.rel_vertices, self.member_ways, self.dangling);
-        println!("blocks: {} holding {:.1} MiB (mean {:.1} KiB)", self.blocks, mib(self.block_bytes),
-            self.block_bytes as f64 / 1024.0 / self.blocks.max(1) as f64);
+        println!("blocks: {} holding {:.1} MiB (mean {:.1} KiB); {} elements are in tiles with more than one block",
+            self.blocks, mib(self.block_bytes),
+            self.block_bytes as f64 / 1024.0 / self.blocks.max(1) as f64, self.placed);
         println!("frames (stored MiB, share, raw MiB):");
         for f in 0..NFRAMES {
             println!("  {:<20} {:>10.1} {:>6.1}% {:>10.1}", crate::block::FRAME_NAMES[f],

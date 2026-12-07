@@ -416,12 +416,14 @@ fn main() -> Result<()> {
             let counts = sink.finish(&output)?;
             println!("{st:#?}");
             println!("wrote {counts:?} elements");
+            let read = st.bytes_read + st.node_bytes_read + st.parent_bytes_read;
             println!(
-                "read {:.1} MiB of {:.1} MiB ({:.2}%), output {:.1} MiB",
-                util::mib(st.bytes_read + st.node_bytes_read),
+                "read {:.1} MiB of {:.1} MiB ({:.2}%), output {:.1} MiB; the blocks of the tiles over the box hold {:.1} MiB",
+                util::mib(read),
                 util::mib(store.file_len()),
-                100.0 * (st.bytes_read + st.node_bytes_read) as f64 / store.file_len() as f64,
-                util::mib(std::fs::metadata(&output)?.len())
+                100.0 * read as f64 / store.file_len() as f64,
+                util::mib(std::fs::metadata(&output)?.len()),
+                util::mib(st.bytes_candidates)
             );
             println!(
                 "extract: open {t_open:.2} s, select {:.2} s, write {:.2} s; {:.2} s cpu, peak RSS {:.0} MiB",
@@ -470,6 +472,11 @@ fn main() -> Result<()> {
                 "elements: {:?}; {} way vertices ({} without a node), {} member vertices, {} members without geometry, {} ring relations",
                 rep.counts, rep.way_vertices, rep.way_vertices_missing, rep.member_vertices,
                 rep.members_without_geometry, rep.ring_relations
+            );
+            println!(
+                "blocks: {}; {} tiles have more than one block, at most {}; the heaviest block weighs {} ({} elements; the bound is {})",
+                store.dir.len(), rep.split_tiles, rep.most_parts, rep.heaviest, rep.heaviest_elements,
+                store.sb.target_weight
             );
             println!(
                 "tables: {} dangling references, {} relation pairs; space: {} extents, {:.1} MiB in use, {:.1} MiB free, {:.1} MiB slack in allocation units",
