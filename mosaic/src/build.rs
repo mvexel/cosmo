@@ -1,0 +1,705 @@
+//! PBF to Mosaic.
+//!
+//! Three parallel passes over the sorted input (nodes, ways, relations)
+//! write every element, with its geometry resolved, into a spill file
+//! partitioned by coarse tile. A fourth pass loads one partition at a time,
+//! splits it into blocks by the quadtree rule and appends the blocks to the
+//! output. Memory is bounded by the largest partition, not by the input.
+//! The ID maps are built on the way, because the input is in ID order.
+
+use crate::batch::{Batch, Meta, MEMBER_NODE, MEMBER_REL, MEMBER_WAY};
+use crate::block::{Encoder, NFRAMES};
+use crate::spill::{Spill, Worker, Workers};
+use crate::nodeidx::{IdSet, NodeIndex, NodeIndexWriter, WayGeoms};
+use crate::pbf::PbfIndex;
+use crate::rings;
+use crate::store::{IdMapBuilder, Page, Store, NODE, PAGE_BITS, REL, WAY};
+use crate::tile::{BBox, Tile, NO_COORD, ZMAX};
+use crate::util::{mib, peak_rss_mib, Phases};
+use anyhow::{bail, Context, Result};
+use osmpbf::{PrimitiveBlock, RelMemberType};
+use rayon::prelude::*;
+use std::path::{Path, PathBuf};
+
+pub struct BuildOpts {
+    /// Zoom of the build partitions.
+    pub part_zoom: u8,
+    /// Block size bound, in estimated stored bytes.
+    pub target_weight: u32,
+    /// zstd level of the final blocks.
+    pub level: i32,
+    /// Heap size at which a worker's partition buffer is spilled.
+    pub spill_batch: usize,
+    pub tmp: PathBuf,
+    pub sync: bool,
+}
+
+#[derive(Default)]
+pub struct BuildReport {
+    pub counts: [u64; 3],
+    pub tagged_nodes: u64,
+    pub way_refs: u64,
+    pub missing_way_nodes: u64,
+    pub rel_members: u64,
+    pub rel_vertices: u64,
+    pub member_ways: u64,
+    pub spill_bytes: u64,
+    pub blocks: u64,
+    pub block_bytes: u64,
+    pub frame_bytes: [u64; NFRAMES],
+    pub frame_raw: [u64; NFRAMES],
+    pub idmap_runs: [u64; 3],
+    pub idmap_home_runs: [u64; 3],
+    pub idmap_bytes: [u64; 3],
+    pub idmap_pages: [u64; 3],
+    pub file_bytes: u64,
+    pub phases: Vec<(String, f64, f64)>,
+    pub peak_rss_mib: f64,
+}
+
+fn partition_of(home: Tile, zp: u8) -> u64 {
+    if !home.is_spatial() {
+        Tile::NONE.0
+    } else if home.z() >= zp {
+        home.ancestor(zp).0
+    } else {
+        // Features too large for a partition tile share one partition.
+        Tile::ROOT.0
+    }
+}
+
+fn check_coord(lon: i32, lat: i32) -> Result<()> {
+    if !(-1_800_000_000..=1_800_000_000).contains(&lon) || !(-900_000_000..=900_000_000).contains(&lat) {
+        bail!("coordinate out of range: {lon} {lat}");
+    }
+    Ok(())
+}
+
+struct NodeOut {
+    ids: Vec<i64>,
+    xy: Vec<[i32; 2]>,
+    runs: Vec<(i64, Tile)>,
+    tagged: u64,
+}
+
+fn node_block(block: &PrimitiveBlock, w: &mut Worker, opts: &BuildOpts, spill: &Spill) -> Result<NodeOut> {
+    let mut out = NodeOut {
+        ids: Vec::with_capacity(8000),
+        xy: Vec::with_capacity(8000),
+        runs: Vec::new(),
+        tagged: 0,
+    };
+    let mut last = (Tile::ABSENT, u64::MAX);
+    let mut note = |out: &mut NodeOut, id: i64, lon: i32, lat: i32, home: Tile| {
+        out.ids.push(id);
+        out.xy.push([lon, lat]);
+        let page = id as u64 >> PAGE_BITS;
+        if home != last.0 || page != last.1 {
+            out.runs.push((id, home));
+            last = (home, page);
+        }
+    };
+    for g in block.groups() {
+        for n in g.dense_nodes() {
+            let (id, lon, lat) = (n.id(), n.decimicro_lon(), n.decimicro_lat());
+            check_coord(lon, lat)?;
+            let home = Tile::of_point(lon, lat, ZMAX);
+            let i = w.slot(home.ancestor(opts.part_zoom).0);
+            let meta = match n.info() {
+                Some(info) => {
+                    let user = w.user(i, info.user().context("user name")?);
+                    Meta {
+                        version: info.version() as u32,
+                        ts: (info.milli_timestamp() / 1000) as u32,
+                        cs: info.changeset() as u32,
+                        uid: info.uid() as u32,
+                        user,
+                    }
+                }
+                None => Meta::default(),
+            };
+            let b = &mut w.batches[i];
+            b.push_node(id, lon, lat, meta);
+            let mut any = false;
+            for (k, v) in n.tags() {
+                let k = b.strings.intern(k.as_bytes());
+                let v = b.strings.intern(v.as_bytes());
+                b.push_node_tag(k, v);
+                any = true;
+            }
+            out.tagged += any as u64;
+            note(&mut out, id, lon, lat, home);
+        }
+        for n in g.nodes() {
+            let (id, lon, lat) = (n.id(), n.decimicro_lon(), n.decimicro_lat());
+            check_coord(lon, lat)?;
+            let home = Tile::of_point(lon, lat, ZMAX);
+            let i = w.slot(home.ancestor(opts.part_zoom).0);
+            let info = n.info();
+            let user = match info.user() {
+                Some(u) => w.user(i, u.context("user name")?),
+                None => 0,
+            };
+            let meta = Meta {
+                version: info.version().unwrap_or(0) as u32,
+                ts: (info.milli_timestamp().unwrap_or(0) / 1000) as u32,
+                cs: info.changeset().unwrap_or(0) as u32,
+                uid: info.uid().unwrap_or(0) as u32,
+                user,
+            };
+            let b = &mut w.batches[i];
+            b.push_node(id, lon, lat, meta);
+            let mut any = false;
+            for (k, v) in n.tags() {
+                let k = b.strings.intern(k.as_bytes());
+                let v = b.strings.intern(v.as_bytes());
+                b.push_node_tag(k, v);
+                any = true;
+            }
+            out.tagged += any as u64;
+            note(&mut out, id, lon, lat, home);
+        }
+    }
+    w.after_block(opts.spill_batch, spill)?;
+    Ok(out)
+}
+
+#[derive(Default)]
+struct WayOut {
+    runs: Vec<(i64, Tile)>,
+    count: u64,
+    refs: u64,
+    missing: u64,
+    /// Geometry of relation member ways: id, vertex count; then coordinates.
+    geoms: Vec<(i64, u32)>,
+    glon: Vec<i32>,
+    glat: Vec<i32>,
+}
+
+fn way_block(
+    block: &PrimitiveBlock,
+    w: &mut Worker,
+    opts: &BuildOpts,
+    spill: &Spill,
+    nodes: &NodeIndex,
+    members: &IdSet,
+) -> Result<WayOut> {
+    let mut out = WayOut::default();
+    let mut last = (Tile::ABSENT, u64::MAX);
+    let mut hint = 0usize;
+    for g in block.groups() {
+        for way in g.ways() {
+            let id = way.id();
+            let mut refs = std::mem::take(&mut w.refs);
+            let mut lons = std::mem::take(&mut w.lons);
+            let mut lats = std::mem::take(&mut w.lats);
+            refs.clear();
+            lons.clear();
+            lats.clear();
+            let mut bbox = BBox::EMPTY;
+            for r in way.refs() {
+                refs.push(r);
+                match nodes.lookup(r, &mut hint) {
+                    Some((lon, lat)) => {
+                        bbox.add(lon, lat);
+                        lons.push(lon);
+                        lats.push(lat);
+                    }
+                    None => {
+                        out.missing += 1;
+                        lons.push(NO_COORD);
+                        lats.push(NO_COORD);
+                    }
+                }
+            }
+            let home = Tile::home_of_bbox(&bbox);
+            let i = w.slot(partition_of(home, opts.part_zoom));
+            let info = way.info();
+            let user = match info.user() {
+                Some(u) => w.user(i, u.context("user name")?),
+                None => 0,
+            };
+            let meta = Meta {
+                version: info.version().unwrap_or(0) as u32,
+                ts: (info.milli_timestamp().unwrap_or(0) / 1000) as u32,
+                cs: info.changeset().unwrap_or(0) as u32,
+                uid: info.uid().unwrap_or(0) as u32,
+                user,
+            };
+            let b = &mut w.batches[i];
+            b.push_way(id, meta);
+            for (k, v) in way.tags() {
+                let k = b.strings.intern(k.as_bytes());
+                let v = b.strings.intern(v.as_bytes());
+                b.push_way_tag(k, v);
+            }
+            b.wr_id.extend_from_slice(&refs);
+            b.wr_lon.extend_from_slice(&lons);
+            b.wr_lat.extend_from_slice(&lats);
+            if let Some(s) = b.w_ref.last_mut() {
+                s.len = refs.len() as u32;
+            }
+            if members.contains(id) {
+                out.geoms.push((id, lons.len() as u32));
+                out.glon.extend_from_slice(&lons);
+                out.glat.extend_from_slice(&lats);
+            }
+            out.count += 1;
+            out.refs += refs.len() as u64;
+            let page = id as u64 >> PAGE_BITS;
+            if home != last.0 || page != last.1 {
+                out.runs.push((id, home));
+                last = (home, page);
+            }
+            w.refs = refs;
+            w.lons = lons;
+            w.lats = lats;
+        }
+    }
+    w.after_block(opts.spill_batch, spill)?;
+    Ok(out)
+}
+
+#[derive(Default)]
+struct RelOut {
+    runs: Vec<(i64, Tile)>,
+    count: u64,
+    members: u64,
+    vertices: u64,
+    /// (member relation, parent relation).
+    relrel: Vec<(i64, i64)>,
+}
+
+fn rel_block(
+    block: &PrimitiveBlock,
+    w: &mut Worker,
+    opts: &BuildOpts,
+    spill: &Spill,
+    nodes: &NodeIndex,
+    ways: &WayGeoms,
+) -> Result<RelOut> {
+    let mut out = RelOut::default();
+    let mut last = (Tile::ABSENT, u64::MAX);
+    let mut hint = 0usize;
+    // Geometry is resolved into scratch first: the partition depends on it.
+    let mut mem: Vec<(u8, i64, &str, u32)> = Vec::new();
+    let mut lons: Vec<i32> = Vec::new();
+    let mut lats: Vec<i32> = Vec::new();
+    for g in block.groups() {
+        for rel in g.relations() {
+            let id = rel.id();
+            mem.clear();
+            lons.clear();
+            lats.clear();
+            let mut bbox = BBox::EMPTY;
+            for m in rel.members() {
+                let role = m.role().context("member role")?;
+                let before = lons.len();
+                let ty = match m.member_type {
+                    RelMemberType::Node => {
+                        if let Some((lon, lat)) = nodes.lookup(m.member_id, &mut hint) {
+                            lons.push(lon);
+                            lats.push(lat);
+                        }
+                        MEMBER_NODE
+                    }
+                    RelMemberType::Way => {
+                        if let Some((wl, wa)) = ways.get(m.member_id) {
+                            lons.extend_from_slice(wl);
+                            lats.extend_from_slice(wa);
+                        }
+                        MEMBER_WAY
+                    }
+                    RelMemberType::Relation => {
+                        out.relrel.push((m.member_id, id));
+                        MEMBER_REL
+                    }
+                };
+                for k in before..lons.len() {
+                    bbox.add(lons[k], lats[k]);
+                }
+                mem.push((ty, m.member_id, role, (lons.len() - before) as u32));
+            }
+            let home = Tile::home_of_bbox(&bbox);
+            let i = w.slot(partition_of(home, opts.part_zoom));
+            let info = rel.info();
+            let user = match info.user() {
+                Some(u) => w.user(i, u.context("user name")?),
+                None => 0,
+            };
+            let meta = Meta {
+                version: info.version().unwrap_or(0) as u32,
+                ts: (info.milli_timestamp().unwrap_or(0) / 1000) as u32,
+                cs: info.changeset().unwrap_or(0) as u32,
+                uid: info.uid().unwrap_or(0) as u32,
+                user,
+            };
+            let b = &mut w.batches[i];
+            let row = b.push_rel(id, meta);
+            for (k, v) in rel.tags() {
+                let k = b.strings.intern(k.as_bytes());
+                let v = b.strings.intern(v.as_bytes());
+                b.push_rel_tag(k, v);
+            }
+            let mut at = 0usize;
+            for &(ty, mid, role, n) in &mem {
+                let role = b.strings.intern(role.as_bytes());
+                b.push_member(ty, mid, role);
+                let n = n as usize;
+                b.g_lon.extend_from_slice(&lons[at..at + n]);
+                b.g_lat.extend_from_slice(&lats[at..at + n]);
+                if let Some(s) = b.m_geom.last_mut() {
+                    s.len = n as u32;
+                }
+                at += n;
+            }
+            if rings::is_area_relation(b, row) {
+                let words = rings::assemble(b, row);
+                b.set_rings(&words);
+            }
+            out.count += 1;
+            out.members += mem.len() as u64;
+            out.vertices += lons.len() as u64;
+            let page = id as u64 >> PAGE_BITS;
+            if home != last.0 || page != last.1 {
+                out.runs.push((id, home));
+                last = (home, page);
+            }
+        }
+    }
+    w.after_block(opts.spill_batch, spill)?;
+    Ok(out)
+}
+
+/// An element placed in the quadtree.
+#[derive(Clone, Copy)]
+pub struct Item {
+    pub key: u64,
+    pub z: u8,
+    pub kind: u8,
+    pub row: u32,
+    pub w: u32,
+}
+
+/// Every row of `b` as an item at its home tile, sorted in path order.
+pub fn items_of(b: &Batch) -> Vec<Item> {
+    let n: Vec<u32> = (0..b.n_id.len() as u32).collect();
+    let w: Vec<u32> = (0..b.w_id.len() as u32).collect();
+    let r: Vec<u32> = (0..b.r_id.len() as u32).collect();
+    items_of_rows(b, &n, &w, &r)
+}
+
+/// The given rows of `b` as items at their home tiles, sorted in path order.
+pub fn items_of_rows(b: &Batch, nodes: &[u32], ways: &[u32], rels: &[u32]) -> Vec<Item> {
+    let mut items = Vec::with_capacity(nodes.len() + ways.len() + rels.len());
+    for &row in nodes {
+        let (key, z) = b.node_home(row).path_key();
+        items.push(Item {
+            key,
+            z,
+            kind: 0,
+            row,
+            w: b.node_weight(row),
+        });
+    }
+    for &row in ways {
+        let (key, z) = b.way_home(row).path_key();
+        items.push(Item {
+            key,
+            z,
+            kind: 1,
+            row,
+            w: b.way_weight(row),
+        });
+    }
+    for &row in rels {
+        let (key, z) = b.rel_home(row).path_key();
+        items.push(Item {
+            key,
+            z,
+            kind: 2,
+            row,
+            w: b.rel_weight(row),
+        });
+    }
+    items.sort_unstable_by_key(|i| (i.key, i.z));
+    items
+}
+
+/// Split the items of tile `t`'s subtree into blocks. A subtree that fits
+/// the bound is one block. Otherwise the features homed exactly at `t` form
+/// its block and each child subtree is split in turn.
+pub fn split_tree(
+    t: Tile,
+    items: &mut [Item],
+    bound: u64,
+    f: &mut impl FnMut(Tile, &mut [Item]) -> Result<()>,
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    if !t.is_spatial() {
+        return f(t, items);
+    }
+    let total: u64 = items.iter().map(|i| i.w as u64).sum();
+    let (tk, tz) = t.path_key();
+    if total <= bound || tz >= ZMAX {
+        return f(t, items);
+    }
+    let own = items.partition_point(|it| it.key == tk && it.z == tz);
+    if own == items.len() {
+        return f(t, items);
+    }
+    let (mine, mut rest) = items.split_at_mut(own);
+    if !mine.is_empty() {
+        f(t, mine)?;
+    }
+    for dx in 0..2 {
+        for dy in 0..2 {
+            let c = Tile::new(tz + 1, t.x() * 2 + dx, t.y() * 2 + dy);
+            let end = c.path_end();
+            let n = rest.partition_point(|it| it.key < end);
+            let (sub, r) = std::mem::take(&mut rest).split_at_mut(n);
+            split_tree(c, sub, bound, f)?;
+            rest = r;
+        }
+    }
+    Ok(())
+}
+
+/// Encode the given items of `b` as one block.
+pub fn encode_items(b: &Batch, items: &mut [Item], enc: &mut Encoder, out: &mut Vec<u8>) -> Result<()> {
+    let id_of = |it: &Item| match it.kind {
+        0 => b.n_id[it.row as usize],
+        1 => b.w_id[it.row as usize],
+        _ => b.r_id[it.row as usize],
+    };
+    items.sort_unstable_by_key(|it| (it.kind, id_of(it)));
+    let n0 = items.partition_point(|it| it.kind < 1);
+    let n1 = items.partition_point(|it| it.kind < 2);
+    let rows = |s: &[Item]| s.iter().map(|it| it.row).collect::<Vec<u32>>();
+    enc.encode(b, &rows(&items[..n0]), &rows(&items[n0..n1]), &rows(&items[n1..]), out)
+}
+
+struct PartOut {
+    blocks: Vec<(Tile, Vec<u8>)>,
+    frame_bytes: [u64; NFRAMES],
+    frame_raw: [u64; NFRAMES],
+}
+
+fn build_partition(part: Tile, chunks: &[(u64, u32)], spill: &Spill, opts: &BuildOpts) -> Result<PartOut> {
+    let mut pb = Batch::new();
+    spill.load(chunks, &mut pb)?;
+    let mut items = items_of(&pb);
+    let mut enc = Encoder::new(opts.level)?;
+    let mut blocks = Vec::new();
+    split_tree(part, &mut items, opts.target_weight as u64, &mut |t, its| {
+        let mut out = Vec::new();
+        encode_items(&pb, its, &mut enc, &mut out)?;
+        blocks.push((t, out));
+        Ok(())
+    })?;
+    Ok(PartOut {
+        blocks,
+        frame_bytes: enc.frame_bytes,
+        frame_raw: enc.frame_raw,
+    })
+}
+
+pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildReport> {
+    let mut rep = BuildReport::default();
+    let mut ph = Phases::default();
+    let idx = PbfIndex::open(input)?;
+    ph.mark("index blobs");
+
+    let spill = Spill::create(&opts.tmp, "spill")?;
+    let workers = Workers::new()?;
+    let threads = rayon::current_num_threads();
+
+    // Which ways do relations refer to?
+    let member_ids: Vec<Vec<i64>> = idx.unordered(idx.rel_range(), |block| {
+        let mut ids = Vec::new();
+        for g in block.groups() {
+            for rel in g.relations() {
+                for m in rel.members() {
+                    if m.member_type == RelMemberType::Way {
+                        ids.push(m.member_id);
+                    }
+                }
+            }
+        }
+        Ok(ids)
+    })?;
+    let members = IdSet::from_ids(member_ids.iter().flatten().copied());
+    drop(member_ids);
+    ph.mark("scan relation members");
+
+    // Nodes.
+    let mut node_writer = NodeIndexWriter::create(&opts.tmp)?;
+    let mut idmaps: [IdMapBuilder; 3] = Default::default();
+    idx.ordered(
+        idx.node_range(),
+        |block| node_block(block, &mut *workers.get()?, opts, &spill),
+        |out: NodeOut| {
+            node_writer.append(&out.ids, &out.xy)?;
+            rep.tagged_nodes += out.tagged;
+            for (id, t) in out.runs {
+                idmaps[NODE].push(id, t)?;
+            }
+            Ok(())
+        },
+    )?;
+    if !node_writer.sorted {
+        bail!("node IDs in the input are not sorted; sort it first (osmium sort)");
+    }
+    rep.counts[NODE] = node_writer.count;
+    let nodes = node_writer.finish()?;
+    workers.flush_all(&spill)?;
+    ph.mark("nodes");
+
+    // Ways.
+    let mut way_geoms = WayGeoms::default();
+    idx.ordered(
+        idx.way_range(),
+        |block| way_block(block, &mut *workers.get()?, opts, &spill, &nodes, &members),
+        |out: WayOut| {
+            rep.counts[WAY] += out.count;
+            rep.way_refs += out.refs;
+            rep.missing_way_nodes += out.missing;
+            let mut at = 0usize;
+            for (id, n) in out.geoms {
+                let n = n as usize;
+                way_geoms.push(id, &out.glon[at..at + n], &out.glat[at..at + n]);
+                at += n;
+            }
+            for (id, t) in out.runs {
+                idmaps[WAY].push(id, t)?;
+            }
+            Ok(())
+        },
+    )?;
+    workers.flush_all(&spill)?;
+    rep.member_ways = way_geoms.len() as u64;
+    ph.mark("ways");
+
+    // Relations.
+    let mut relrel: Vec<(i64, i64)> = Vec::new();
+    idx.ordered(
+        idx.rel_range(),
+        |block| rel_block(block, &mut *workers.get()?, opts, &spill, &nodes, &way_geoms),
+        |out: RelOut| {
+            rep.counts[REL] += out.count;
+            rep.rel_members += out.members;
+            rep.rel_vertices += out.vertices;
+            relrel.extend(out.relrel);
+            for (id, t) in out.runs {
+                idmaps[REL].push(id, t)?;
+            }
+            Ok(())
+        },
+    )?;
+    workers.flush_all(&spill)?;
+    drop(workers);
+    drop(way_geoms);
+    drop(nodes);
+    ph.mark("relations");
+
+    // Partitions to blocks.
+    let (spill_bytes, parts) = spill.take_index()?;
+    let mut parts: Vec<(Tile, Vec<(u64, u32)>)> =
+        parts.into_iter().map(|(k, c)| (Tile(k), c)).collect();
+    rep.spill_bytes = spill_bytes;
+    parts.sort_unstable_by_key(|p| p.0.path_key());
+    let mut store = Store::create(output, opts.target_weight)?;
+    store.sync = opts.sync;
+    for group in parts.chunks(threads.max(1)) {
+        let outs: Vec<Result<PartOut>> = group
+            .par_iter()
+            .map(|(part, chunks)| build_partition(*part, chunks, &spill, opts))
+            .collect();
+        for out in outs {
+            let out = out?;
+            let (tiles, bytes): (Vec<Tile>, Vec<Vec<u8>>) = out.blocks.into_iter().unzip();
+            let exts = store.append_all(&bytes)?;
+            for (t, e) in tiles.into_iter().zip(exts) {
+                if store.dir.set(t, e).is_some() {
+                    bail!("two blocks for tile {t:?}");
+                }
+                rep.blocks += 1;
+                rep.block_bytes += e.len as u64;
+            }
+            for f in 0..NFRAMES {
+                rep.frame_bytes[f] += out.frame_bytes[f];
+                rep.frame_raw[f] += out.frame_raw[f];
+            }
+        }
+    }
+    drop(spill);
+    ph.mark("blocks");
+
+    // The ID maps were collected as element ID to home tile. Now that the
+    // block roots are known, store the root instead: neighbouring elements
+    // share a block far more often than a home tile, so runs get longer.
+    for (ty, b) in idmaps.iter_mut().enumerate() {
+        b.finish();
+        rep.idmap_home_runs[ty] = b.runs;
+        let dir = &store.dir;
+        let pages: Vec<(u32, Vec<u8>, u64)> = std::mem::take(&mut b.done)
+            .par_iter()
+            .map(|(pn, bytes)| -> Result<(u32, Vec<u8>, u64)> {
+                let page = Page::decode(bytes)?.remap(|t| {
+                    if t == Tile::ABSENT {
+                        t
+                    } else {
+                        dir.root_of(t)
+                    }
+                });
+                Ok((*pn, page.encode(), page.runs() as u64))
+            })
+            .collect::<Result<_>>()?;
+        rep.idmap_runs[ty] = pages.iter().map(|p| p.2).sum();
+        rep.idmap_pages[ty] = pages.len() as u64;
+        rep.idmap_bytes[ty] = pages.iter().map(|p| p.1.len() as u64).sum();
+        store.idmap_install(ty, pages.into_iter().map(|p| (p.0, p.1)).collect())?;
+    }
+    for (c, p) in relrel {
+        store.relrel_insert(c, p);
+    }
+    store.sb.counts = rep.counts;
+    store.sb.repl_seq = idx.repl_seq;
+    store.sb.repl_ts = idx.repl_ts;
+    store.commit()?;
+    rep.file_bytes = store.file_len();
+    ph.mark("ID maps and commit");
+
+    rep.phases = ph.rows;
+    rep.peak_rss_mib = peak_rss_mib();
+    Ok(rep)
+}
+
+impl BuildReport {
+    pub fn print(&self, input_bytes: u64) {
+        let total: u64 = self.frame_bytes.iter().sum();
+        println!("elements: {} nodes ({} tagged), {} ways ({} refs, {} missing nodes), {} relations ({} members, {} inline vertices, {} distinct member ways)",
+            self.counts[0], self.tagged_nodes, self.counts[1], self.way_refs, self.missing_way_nodes,
+            self.counts[2], self.rel_members, self.rel_vertices, self.member_ways);
+        println!("blocks: {} holding {:.1} MiB (mean {:.1} KiB)", self.blocks, mib(self.block_bytes),
+            self.block_bytes as f64 / 1024.0 / self.blocks.max(1) as f64);
+        println!("frames (stored MiB, share, raw MiB):");
+        for f in 0..NFRAMES {
+            println!("  {:<20} {:>10.1} {:>6.1}% {:>10.1}", crate::block::FRAME_NAMES[f],
+                mib(self.frame_bytes[f]), 100.0 * self.frame_bytes[f] as f64 / total.max(1) as f64,
+                mib(self.frame_raw[f]));
+        }
+        for (ty, name) in ["node", "way", "relation"].iter().enumerate() {
+            println!("{name} ID map: {} pages, {} runs ({} by home tile), {:.1} MiB ({:.3} bytes per element)",
+                self.idmap_pages[ty], self.idmap_runs[ty], self.idmap_home_runs[ty], mib(self.idmap_bytes[ty]),
+                self.idmap_bytes[ty] as f64 / self.counts[ty].max(1) as f64);
+        }
+        println!("spill: {:.1} MiB", mib(self.spill_bytes));
+        println!("file: {:.1} MiB, {:.3}x the input ({:.1} MiB)", mib(self.file_bytes),
+            self.file_bytes as f64 / input_bytes.max(1) as f64, mib(input_bytes));
+        let (wall, cpu) = self.phases.iter().fold((0.0, 0.0), |a, r| (a.0 + r.1, a.1 + r.2));
+        println!("time: {wall:.1} s wall, {cpu:.1} s cpu, peak RSS {:.0} MiB", self.peak_rss_mib);
+    }
+}
