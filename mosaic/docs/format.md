@@ -167,9 +167,17 @@ recipe = rings << 1 | incomplete
 members' coordinates concatenated in the listed order, each reversed when
 its flag is set, with the duplicate joining vertex dropped. `inner` is set
 when every member of the ring has the role `inner`. `incomplete` is set when
-some way member is in no closed ring. The recipe refers to members, not to
+some way member is in no ring. The recipe refers to members, not to
 coordinates, so an update that moves a vertex rewrites the member's
 coordinates and leaves the recipe valid unless the way's ends changed.
+
+Ways are joined where their end points have the same coordinates. A ring
+has at least four vertices and its first and last are equal. A shorter loop
+(two ways over the same segment, a closed way of three nodes) is not a ring;
+its ways are left out and `incomplete` is set. A way with a vertex whose
+node is not in the file is left out as well. Nothing else is checked: rings
+touch or cross if the member ways do, and which ring lies inside which is
+left to the reader.
 
 ## 4. File layout
 

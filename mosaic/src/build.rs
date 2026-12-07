@@ -574,8 +574,13 @@ pub fn encode_items(
 
 struct PartOut {
     blocks: Vec<(Tile, Vec<u8>)>,
-    /// Every element of the tiles that have more than one block.
-    placed: Vec<(usize, i64, Tile)>,
+    /// For each block of a tile that has several, and each element type in
+    /// it: the type, the smallest ID and the block. The blocks of a tile
+    /// are cut in (type, ID) order, so these are the boundaries between
+    /// them.
+    bounds: Vec<(usize, i64, Tile)>,
+    /// Elements in tiles that have more than one block.
+    placed: u64,
     frame_bytes: [u64; NFRAMES],
     frame_raw: [u64; NFRAMES],
 }
@@ -613,17 +618,21 @@ fn build_partition(
         .filter(|r| r.0.part() != 0)
         .map(|r| r.0.tile())
         .collect();
-    let placed: Vec<(usize, i64, Tile)> = ranges
-        .iter()
-        .filter(|r| several.contains(&r.0.tile()))
-        .flat_map(|&(t, start, len)| {
-            let pb = &pb;
-            items[start..start + len].iter().map(move |it| {
-                let (ty, id) = item_id(pb, it);
-                (ty, id, t)
-            })
-        })
-        .collect();
+    let mut bounds: Vec<(usize, i64, Tile)> = Vec::new();
+    let mut placed = 0u64;
+    for &(t, start, len) in ranges.iter().filter(|r| several.contains(&r.0.tile())) {
+        let mut first = [i64::MAX; 3];
+        for it in &items[start..start + len] {
+            let (ty, id) = item_id(&pb, it);
+            first[ty] = first[ty].min(id);
+        }
+        placed += len as u64;
+        bounds.extend(
+            (0..3)
+                .filter(|&ty| first[ty] != i64::MAX)
+                .map(|ty| (ty, first[ty], t)),
+        );
+    }
     type Encoded = (Tile, Vec<u8>, [u64; NFRAMES], [u64; NFRAMES]);
     let encoded: Vec<Result<Encoded>> = ranges
         .par_iter()
@@ -643,6 +652,7 @@ fn build_partition(
         .collect();
     let mut po = PartOut {
         blocks: Vec::with_capacity(encoded.len()),
+        bounds,
         placed,
         frame_bytes: [0; NFRAMES],
         frame_raw: [0; NFRAMES],
@@ -781,7 +791,8 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     parts.sort_unstable_by_key(|p| p.0.path_key());
     let mut store = Store::create(output, opts.target_weight)?;
     store.sync = opts.sync;
-    let mut placed: [HashMap<u32, Vec<(u32, Tile)>>; 3] = Default::default();
+    // Per element type and tile with several blocks: (first ID, block).
+    let mut bounds: [HashMap<Tile, Vec<(i64, Tile)>>; 3] = Default::default();
     for group in parts.chunks(threads.max(1)) {
         let outs: Vec<Result<PartOut>> = group
             .par_iter()
@@ -789,12 +800,9 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
             .collect();
         for out in outs {
             let out = out?;
-            rep.placed += out.placed.len() as u64;
-            for (ty, id, addr) in out.placed {
-                placed[ty]
-                    .entry((id as u64 >> PAGE_BITS) as u32)
-                    .or_default()
-                    .push(((id as u64 & ((1 << PAGE_BITS) - 1)) as u32, addr));
+            rep.placed += out.placed;
+            for (ty, id, addr) in out.bounds {
+                bounds[ty].entry(addr.tile()).or_default().push((id, addr));
             }
             let (tiles, bytes): (Vec<Tile>, Vec<Vec<u8>>) = out.blocks.into_iter().unzip();
             let exts = store.append_all(&bytes)?;
@@ -817,35 +825,41 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     // The ID maps were collected as element ID to home tile. Now that the
     // block roots are known, store the root instead: neighbouring elements
     // share a block far more often than a home tile, so runs get longer.
-    // The elements of a root with several blocks are all listed in
-    // `placed`; between two of them the map may say anything.
-    for list in placed.iter_mut().flat_map(|m| m.values_mut()) {
+    // A root with several blocks holds only elements homed at it, each
+    // block a range of IDs: a run homed there is cut where the next block
+    // begins.
+    for list in bounds.iter_mut().flat_map(|m| m.values_mut()) {
         list.sort_unstable_by_key(|e| e.0);
     }
     for (ty, b) in idmaps.iter_mut().enumerate() {
         b.finish();
         rep.idmap_home_runs[ty] = b.runs;
         let dir = &store.dir;
-        let placed = &placed[ty];
-        let pages: Vec<(u32, Vec<u8>, u64)> =
-            std::mem::take(&mut b.done)
-                .par_iter()
-                .map(|(pn, bytes)| -> Result<(u32, Vec<u8>, u64)> {
-                    let mut page = Page::decode(bytes)?.remap(|t| {
-                        if t == Tile::ABSENT {
-                            t
-                        } else {
-                            dir.root_of(t)
-                        }
-                    });
-                    if let Some(list) = placed.get(pn) {
-                        for &(off, addr) in list {
-                            page.set_from(off, addr);
-                        }
+        let bounds = &bounds[ty];
+        let pages: Vec<(u32, Vec<u8>, u64)> = std::mem::take(&mut b.done)
+            .par_iter()
+            .map(|(pn, bytes)| -> Result<(u32, Vec<u8>, u64)> {
+                let base = (*pn as i64) << PAGE_BITS;
+                let page = Page::decode(bytes)?.remap_runs(|start, end, t, emit| {
+                    if t == Tile::ABSENT {
+                        return emit(start, t);
                     }
-                    Ok((*pn, page.encode(), page.runs() as u64))
-                })
-                .collect::<Result<_>>()?;
+                    let root = dir.root_of(t);
+                    let Some(list) = bounds.get(&root) else {
+                        return emit(start, root);
+                    };
+                    // The block of the first ID of the run, then every
+                    // block that begins inside the run.
+                    let (lo, hi) = (base + start as i64, base + end as i64);
+                    let i = list.partition_point(|b| b.0 <= lo);
+                    emit(start, list[i.saturating_sub(1)].1);
+                    for b in list[i..].iter().take_while(|b| b.0 < hi) {
+                        emit((b.0 - base) as u32, b.1);
+                    }
+                });
+                Ok((*pn, page.encode(), page.runs() as u64))
+            })
+            .collect::<Result<_>>()?;
         rep.idmap_runs[ty] = pages.iter().map(|p| p.2).sum();
         rep.idmap_pages[ty] = pages.len() as u64;
         rep.idmap_bytes[ty] = pages.iter().map(|p| p.1.len() as u64).sum();

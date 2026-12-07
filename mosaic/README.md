@@ -22,7 +22,7 @@ zstd is built from bundled C sources, so a C compiler is needed.
 
 ```bash
 # Convert a PBF (sorted by type and ID) to a Mosaic file.
-mosaic build input.osm.pbf out.mosaic [--tmp DIR] [--buffer-mib N]
+mosaic build input.osm.pbf out.mosaic [--tmp DIR] [--block-weight N]
 
 # Write every element back to a sorted PBF.
 mosaic export out.mosaic back.osm.pbf
@@ -44,11 +44,19 @@ mosaic verify out.mosaic
 # Compare the elements of a Mosaic file with those of a PBF.
 mosaic check out.mosaic reference.osm.pbf
 
-# Read benchmarks and measurements.
+# Where the bytes of a file are: blocks by zoom, tables, free space.
+mosaic stats out.mosaic
+
+# Read benchmarks: decode everything, or geometry only; the same totals
+# from a PBF; build the rings of every multipolygon from its own record.
 mosaic scan out.mosaic [--what geometry]
 mosaic scan-pbf input.osm.pbf
 mosaic rings out.mosaic
+
+# Measure an input too large to convert: the node ID map it would get, and
+# the vertices its relations would carry.
 mosaic sim-idmap planet.osm.pbf
+mosaic sim-relations planet.osm.pbf
 ```
 
 `--jobs N` before the command sets the number of threads.
@@ -63,6 +71,9 @@ mosaic sim-idmap planet.osm.pbf
 | `scripts/crash-test.sh` | Kill an update inside every write and check the file |
 | `scripts/bench.sh` | Run commands in shuffled rounds; wall, CPU, memory |
 | `scripts/bench-read-write.sh` | Read and write benchmarks against osmium and osmpbf |
+| `scripts/evidence.sh` | Every measurement of the report, in stages |
+
+The scripts need osmium, GNU time and `shuf`.
 
 ## Tests
 

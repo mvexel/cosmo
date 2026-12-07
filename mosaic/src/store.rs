@@ -453,42 +453,17 @@ impl Page {
         true
     }
 
-    /// Set the block of `off` and of every ID after it up to the end of
-    /// the run `off` is in.
-    pub fn set_from(&mut self, off: u32, t: Tile) {
-        let mut i = self.find(off);
-        if self.codes[i] == t {
-            return;
-        }
-        if self.starts[i] == off {
-            self.codes[i] = t;
-        } else {
-            i += 1;
-            self.starts.insert(i, off);
-            self.codes.insert(i, t);
-        }
-        if i + 1 < self.codes.len() && self.codes[i + 1] == t {
-            self.starts.remove(i + 1);
-            self.codes.remove(i + 1);
-        }
-        if i > 0 && self.codes[i - 1] == t {
-            self.starts.remove(i);
-            self.codes.remove(i);
-        }
-    }
-
-    /// The same page with every tile replaced by `f(tile)`.
-    pub fn remap(&self, f: impl Fn(Tile) -> Tile) -> Page {
+    /// The same page with every run replaced by the runs `f` gives for it.
+    /// `f(start, end, tile, emit)` calls `emit(offset, tile)` with ascending
+    /// offsets in `start..end`, the first of them `start`.
+    pub fn remap_runs(&self, mut f: impl FnMut(u32, u32, Tile, &mut dyn FnMut(u32, Tile))) -> Page {
         let mut p = Page {
             starts: Vec::with_capacity(self.starts.len()),
             codes: Vec::with_capacity(self.starts.len()),
         };
-        for (&s, &c) in self.starts.iter().zip(&self.codes) {
-            let t = f(c);
-            if p.codes.last() != Some(&t) {
-                p.starts.push(s);
-                p.codes.push(t);
-            }
+        for (i, (&start, &t)) in self.starts.iter().zip(&self.codes).enumerate() {
+            let end = self.starts.get(i + 1).copied().unwrap_or(PAGE_SIZE);
+            f(start, end, t, &mut |off, t| p.push_run(off, t));
         }
         p
     }
@@ -1324,27 +1299,30 @@ mod tests {
         assert_eq!(q.get(7).tile(), t);
         assert_eq!(q.get(8).tile(), g);
 
-        // set_from changes a run from one ID on.
-        let mut p = Page::empty();
-        p.set(0, t);
-        p.set_from(0, t);
-        assert_eq!(p.runs(), 2);
-        let mut p = Page {
-            starts: vec![0, 100],
-            codes: vec![t, g],
+        // remap_runs replaces a run by one run or by several, and merges
+        // equal neighbours.
+        let p = Page {
+            starts: vec![0, 100, 200, 300],
+            codes: vec![t, g, t, Tile::ABSENT],
         };
-        p.set_from(10, t.with_part(1));
-        p.set_from(20, t.with_part(1));
-        p.set_from(30, t.with_part(2));
-        p.set_from(40, t);
-        assert_eq!(p.starts, vec![0, 10, 30, 40, 100]);
-        assert_eq!(p.get(9), t);
-        assert_eq!(p.get(29), t.with_part(1));
-        assert_eq!(p.get(39), t.with_part(2));
-        assert_eq!(p.get(99), t);
-        assert_eq!(p.get(100), g);
-        p.set_from(100, t);
-        assert_eq!(p.starts, vec![0, 10, 30, 40]);
+        let q = p.remap_runs(|start, end, c, emit| {
+            if c == g {
+                // Cut in three, the last equal to what follows.
+                emit(start, t.with_part(1));
+                emit(start + 10, t.with_part(2));
+                emit(end - 5, t);
+            } else {
+                emit(start, c);
+            }
+        });
+        assert_eq!(q.starts, vec![0, 100, 110, 195, 300]);
+        assert_eq!(q.get(99), t);
+        assert_eq!(q.get(100), t.with_part(1));
+        assert_eq!(q.get(194), t.with_part(2));
+        assert_eq!(q.get(250), t);
+        assert_eq!(q.get(300), Tile::ABSENT);
+        // Everything mapped to one block leaves one run.
+        assert_eq!(p.remap_runs(|start, _, _, emit| emit(start, g)).runs(), 1);
     }
 
     #[test]

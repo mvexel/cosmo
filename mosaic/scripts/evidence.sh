@@ -14,11 +14,10 @@
 #   EXTRACTS  boxes of the extract test, as name=bbox words (default: see
 #             extract-test.sh)
 #
-# The us stage needs about 70 GB of disk for a 14 GB input: the file, the
-# build's temporary files, and osmium's output and node index. usdiffs
-# applies the diffs to the file of the us stage, which is gone afterwards;
-# it compares elements and extracts with osmium, but not way geometry,
-# which would need that much disk again.
+# The us and usdiffs stages need about 80 GB of disk for a 14 GB input: the
+# file, the build's temporary files or osmium's reference, and osmium's
+# output with way locations and its node index. usdiffs applies the diffs
+# to the file of the us stage, which is gone afterwards.
 #
 # Needs osmium, GNU time (GNU_TIME names it if it is not /usr/bin/time) and
 # shuf.
@@ -140,7 +139,13 @@ stage_usdiffs() {
   # Extracts after the diffs, against osmium on the reference.
   # shellcheck disable=SC2086
   bash "$here/extract-test.sh" "$MOSAIC" "$d/day.mosaic" "$d/reference.osm.pbf" "$d/extracts" ${EXTRACTS:-} || return 1
-  rm -rf "$d/extracts" "$d/reference.osm.pbf" "$d/day.mosaic"
+  rm -rf "$d/extracts"
+  # Way geometry after the diffs against osmium's on the reference.
+  T "osmium add-locations-to-ways" osmium add-locations-to-ways --keep-untagged-nodes --no-progress --overwrite \
+    -i "sparse_file_array,$d/osmium-nodes.idx" -o "$d/locations.osm.pbf" "$d/reference.osm.pbf" || return 1
+  rm -f "$d/osmium-nodes.idx" "$d/reference.osm.pbf"
+  T "mosaic check (way geometry)" "$MOSAIC" check "$d/day.mosaic" "$d/locations.osm.pbf" || return 1
+  rm -f "$d/locations.osm.pbf" "$d/day.mosaic"
 }
 
 stage_planet() {
