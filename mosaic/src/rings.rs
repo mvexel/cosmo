@@ -12,6 +12,7 @@
 //! `incomplete` is set when some way member with geometry is in no ring.
 
 use crate::batch::{Batch, MEMBER_WAY};
+use crate::tile::NO_COORD;
 use std::collections::HashMap;
 
 pub fn is_area_relation(b: &Batch, row: u32) -> bool {
@@ -33,6 +34,7 @@ pub fn assemble(b: &Batch, row: u32) -> Vec<u32> {
     let mut open: Vec<(u32, (i32, i32), (i32, i32))> = Vec::new();
     let mut rings: Vec<Vec<u32>> = Vec::new();
     let mut ways = 0usize;
+    let mut used_all = true;
     for m in mem.range() {
         if b.m_type[m] != MEMBER_WAY {
             continue;
@@ -42,6 +44,11 @@ pub fn assemble(b: &Batch, row: u32) -> Vec<u32> {
             continue;
         }
         ways += 1;
+        // A way with a vertex whose node is not in the file closes nothing.
+        if b.g_lon[g.clone()].contains(&NO_COORD) {
+            used_all = false;
+            continue;
+        }
         let a = (b.g_lon[g.start], b.g_lat[g.start]);
         let z = (b.g_lon[g.end - 1], b.g_lat[g.end - 1]);
         let idx = (m - base) as u32;
@@ -56,7 +63,6 @@ pub fn assemble(b: &Batch, row: u32) -> Vec<u32> {
     if ways == 0 {
         return Vec::new();
     }
-    let mut used_all = true;
     if !open.is_empty() {
         let mut ends: HashMap<(i32, i32), Vec<u32>> = HashMap::with_capacity(open.len() * 2);
         for (i, &(_, a, z)) in open.iter().enumerate() {

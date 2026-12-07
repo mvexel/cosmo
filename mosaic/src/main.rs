@@ -1,5 +1,5 @@
 //! Mosaic: prototype of a spatially indexed, diff-updatable OSM file format
-//! with inline geometry. See docs/mosaic/ in the repository.
+//! with inline geometry. See README.md and docs/ next to this crate.
 
 mod apply;
 #[cfg(test)]

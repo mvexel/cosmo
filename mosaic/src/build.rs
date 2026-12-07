@@ -511,19 +511,47 @@ fn build_partition(part: Tile, chunks: &[(u64, u32)], spill: &Spill, opts: &Buil
     let mut pb = Batch::new();
     spill.load(chunks, &mut pb)?;
     let mut items = items_of(&pb);
-    let mut enc = Encoder::new(opts.level)?;
-    let mut blocks = Vec::new();
+    // Decide the blocks first, then encode them in parallel: partitions
+    // differ in size by orders of magnitude, and a large one would
+    // otherwise hold one thread while the others wait for the next group.
+    let base = items.as_ptr() as usize;
+    let mut ranges: Vec<(Tile, usize, usize)> = Vec::new();
     split_tree(part, &mut items, opts.target_weight as u64, &mut |t, its| {
-        let mut out = Vec::new();
-        encode_items(&pb, its, &mut enc, &mut out)?;
-        blocks.push((t, out));
+        let start = (its.as_ptr() as usize - base) / std::mem::size_of::<Item>();
+        ranges.push((t, start, its.len()));
         Ok(())
     })?;
-    Ok(PartOut {
-        blocks,
-        frame_bytes: enc.frame_bytes,
-        frame_raw: enc.frame_raw,
-    })
+    type Encoded = (Tile, Vec<u8>, [u64; NFRAMES], [u64; NFRAMES]);
+    let encoded: Vec<Result<Encoded>> = ranges
+        .par_iter()
+        .map_init(
+            || Encoder::new(opts.level),
+            |enc, &(t, start, len)| {
+                let enc = enc.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+                let mut its = items[start..start + len].to_vec();
+                let mut out = Vec::new();
+                encode_items(&pb, &mut its, enc, &mut out)?;
+                let stats = (enc.frame_bytes, enc.frame_raw);
+                enc.frame_bytes = [0; NFRAMES];
+                enc.frame_raw = [0; NFRAMES];
+                Ok((t, out, stats.0, stats.1))
+            },
+        )
+        .collect();
+    let mut po = PartOut {
+        blocks: Vec::with_capacity(encoded.len()),
+        frame_bytes: [0; NFRAMES],
+        frame_raw: [0; NFRAMES],
+    };
+    for e in encoded {
+        let (t, out, fb, fr) = e?;
+        po.blocks.push((t, out));
+        for f in 0..NFRAMES {
+            po.frame_bytes[f] += fb[f];
+            po.frame_raw[f] += fr[f];
+        }
+    }
+    Ok(po)
 }
 
 pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildReport> {
