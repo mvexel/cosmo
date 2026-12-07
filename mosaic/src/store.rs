@@ -300,7 +300,9 @@ impl Directory {
     /// The blocks of a tile, by part number.
     pub fn parts(&self, tile: Tile) -> impl DoubleEndedIterator<Item = (Tile, Extent)> + '_ {
         let (k, z) = tile.path_key();
-        self.map.range((k, z, 0)..=(k, z, u16::MAX)).map(|(_, v)| *v)
+        self.map
+            .range((k, z, 0)..=(k, z, u16::MAX))
+            .map(|(_, v)| *v)
     }
 
     /// The root whose blocks store features homed at `home`. The world tile
@@ -513,7 +515,10 @@ impl Page {
         for (&s, &t) in self.starts.iter().zip(&self.codes) {
             let z = t.z();
             let part = t.part();
-            put_u(&mut raw, (((s - ps) as u64) << 2) | (((part != 0) as u64) << 1) | (z != pz) as u64);
+            put_u(
+                &mut raw,
+                (((s - ps) as u64) << 2) | (((part != 0) as u64) << 1) | (z != pz) as u64,
+            );
             if z != pz {
                 raw.push(z);
                 pz = z;
@@ -614,18 +619,6 @@ pub struct IdMap {
     dirty: BTreeSet<u32>,
     /// The page table has changed since it was last written.
     table_dirty: bool,
-}
-
-impl IdMap {
-    pub fn page_count(&self) -> usize {
-        self.pages.iter().filter(|e| !e.is_null()).count()
-    }
-    pub fn stored_bytes(&self) -> u64 {
-        self.pages.iter().map(|e| e.len as u64).sum()
-    }
-    pub fn page_extents(&self) -> &[Extent] {
-        &self.pages
-    }
 }
 
 /// Builds an ID map from (id, home) pairs arriving in ascending ID order.
@@ -744,8 +737,10 @@ impl Store {
             .truncate(true)
             .open(path)
             .with_context(|| format!("create {}", path.display()))?;
-        let mut alloc = Allocator::default();
-        alloc.end_units = DATA_START / UNIT;
+        let alloc = Allocator {
+            end_units: DATA_START / UNIT,
+            ..Default::default()
+        };
         Ok(Store {
             file,
             sb: Super {
@@ -885,7 +880,10 @@ impl Store {
         let k = self.writes.fetch_add(1, Ordering::Relaxed) + 1;
         if self.crash_at != 0 && k == self.crash_at {
             let _ = self.file.write_all_at(&bytes[..bytes.len() / 2], off);
-            eprintln!("crash injected in write {k} ({} bytes at {off})", bytes.len());
+            eprintln!(
+                "crash injected in write {k} ({} bytes at {off})",
+                bytes.len()
+            );
             std::process::abort();
         }
         self.file
@@ -925,10 +923,6 @@ impl Store {
         } else {
             Ok(std::borrow::Cow::Owned(self.read_ext(e)?))
         }
-    }
-
-    pub fn is_mapped(&self) -> bool {
-        self.mmap.is_some()
     }
 
     fn read_table(&self, e: Extent) -> Result<Vec<u8>> {
@@ -1118,7 +1112,12 @@ impl Store {
     pub fn live_extents(&self) -> Vec<(Extent, &'static str)> {
         let mut v: Vec<(Extent, &'static str)> = Vec::new();
         v.extend(self.dir.iter().map(|d| (d.1, "block")));
-        v.extend(self.dir.chunk_extents().into_iter().map(|e| (e, "directory chunk")));
+        v.extend(
+            self.dir
+                .chunk_extents()
+                .into_iter()
+                .map(|e| (e, "directory chunk")),
+        );
         for m in &self.idmaps {
             v.extend(m.pages.iter().map(|e| (*e, "ID map page")));
         }
@@ -1350,8 +1349,10 @@ mod tests {
 
     #[test]
     fn allocator_reuse() {
-        let mut a = Allocator::default();
-        a.end_units = 10;
+        let mut a = Allocator {
+            end_units: 10,
+            ..Default::default()
+        };
         let x = a.alloc(5);
         let y = a.alloc(7);
         let z = a.alloc(3);
@@ -1384,7 +1385,8 @@ mod tests {
             s.dir.set(Tile::new(8, 40, 90).with_part(3), e);
             s.dir.set(Tile::new(9, 80, 180), e);
             assert_eq!(s.dir.remove(Tile::new(9, 80, 180)), Some(e));
-            s.idmap_set(NODE, 5_000_000_000, Tile::new(16, 5, 6)).unwrap();
+            s.idmap_set(NODE, 5_000_000_000, Tile::new(16, 5, 6))
+                .unwrap();
             s.commit().unwrap();
             let e2 = s.write_new(b"second", 0).unwrap();
             let old = s.dir.set(Tile::ROOT, e2);
@@ -1396,14 +1398,23 @@ mod tests {
         assert_eq!(s.dir.len(), 3);
         let t = Tile::new(8, 40, 90);
         assert_eq!(s.dir.part_count(t), 2);
-        assert_eq!(s.dir.parts(t).map(|p| p.0.part()).collect::<Vec<_>>(), vec![0, 3]);
+        assert_eq!(
+            s.dir.parts(t).map(|p| p.0.part()).collect::<Vec<_>>(),
+            vec![0, 3]
+        );
         assert!(s.dir.is_root(t) && !s.dir.is_root(Tile::new(9, 80, 180)));
         assert!(s.dir.has_roots_below(Tile::ROOT) && !s.dir.has_roots_below(t));
         let e = s.dir.get(Tile::ROOT).unwrap();
         assert_eq!(s.read_ext(e).unwrap(), b"second");
-        assert_eq!(s.dir.root_of(Tile::new(16, 40 << 8, 90 << 8)), Tile::new(8, 40, 90));
+        assert_eq!(
+            s.dir.root_of(Tile::new(16, 40 << 8, 90 << 8)),
+            Tile::new(8, 40, 90)
+        );
         assert_eq!(s.dir.root_of(Tile::new(16, 0, 0)), Tile::ROOT);
-        assert_eq!(s.idmap_get(NODE, 5_000_000_000).unwrap(), Tile::new(16, 5, 6));
+        assert_eq!(
+            s.idmap_get(NODE, 5_000_000_000).unwrap(),
+            Tile::new(16, 5, 6)
+        );
         assert_eq!(s.idmap_get(NODE, 5_000_000_001).unwrap(), Tile::ABSENT);
         assert_eq!(s.idmap_get(WAY, 1).unwrap(), Tile::ABSENT);
         std::fs::remove_dir_all(&dir).ok();

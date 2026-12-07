@@ -40,10 +40,15 @@ impl Spill {
 
     fn put(&self, part: u64, bytes: &[u8]) -> Result<()> {
         let off = {
-            let mut st = self.state.lock().map_err(|_| anyhow::anyhow!("spill lock"))?;
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("spill lock"))?;
             let off = st.0;
             st.0 += bytes.len() as u64;
-            st.1.entry(part).or_default().push((off, bytes.len() as u32));
+            st.1.entry(part)
+                .or_default()
+                .push((off, bytes.len() as u32));
             off
         };
         self.file.write_all_at(bytes, off).context("spill write")
@@ -51,7 +56,10 @@ impl Spill {
 
     /// Bytes written, and the chunk list of every partition, sorted by key.
     pub fn take_index(&self) -> Result<(u64, Vec<(u64, Vec<(u64, u32)>)>)> {
-        let mut st = self.state.lock().map_err(|_| anyhow::anyhow!("spill lock"))?;
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("spill lock"))?;
         let mut parts: Vec<_> = st.1.drain().collect();
         parts.sort_unstable_by_key(|p| p.0);
         Ok((st.0, parts))
@@ -63,7 +71,9 @@ impl Spill {
         let mut buf = Vec::new();
         for &(off, len) in chunks {
             buf.resize(len as usize, 0);
-            self.file.read_exact_at(&mut buf, off).context("spill read")?;
+            self.file
+                .read_exact_at(&mut buf, off)
+                .context("spill read")?;
             dec.decode(&buf, M_ALL, dst)?;
         }
         Ok(())
@@ -161,11 +171,6 @@ impl Worker {
         sid
     }
 
-    /// Forget the cached user name (the source strings are going away).
-    pub fn forget_user(&mut self) {
-        self.ucache.0 = usize::MAX;
-    }
-
     fn flush(&mut self, i: usize, spill: &Spill) -> Result<()> {
         let b = &self.batches[i];
         if b.is_empty() {
@@ -203,7 +208,9 @@ impl Worker {
             }
         }
         if self.high_total > self.budget {
-            let mut order: Vec<usize> = (0..self.batches.len()).filter(|&i| self.high[i] > 0).collect();
+            let mut order: Vec<usize> = (0..self.batches.len())
+                .filter(|&i| self.high[i] > 0)
+                .collect();
             order.sort_unstable_by_key(|&i| self.stamp[i]);
             for i in order {
                 if self.high_total <= self.budget / 2 {
@@ -251,7 +258,9 @@ impl Workers {
     pub fn get(&self) -> Result<MutexGuard<'_, Worker>> {
         let n = self.workers.len() - 1;
         let i = rayon::current_thread_index().map(|i| i % n).unwrap_or(n);
-        self.workers[i].lock().map_err(|_| anyhow::anyhow!("worker lock"))
+        self.workers[i]
+            .lock()
+            .map_err(|_| anyhow::anyhow!("worker lock"))
     }
 
     pub fn flush_all(&self, spill: &Spill) -> Result<()> {

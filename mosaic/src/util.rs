@@ -49,11 +49,6 @@ impl Phases {
         self.start = Instant::now();
         self.cpu = cpu;
     }
-    pub fn total(&self) -> (f64, f64) {
-        self.rows
-            .iter()
-            .fold((0.0, 0.0), |a, r| (a.0 + r.1, a.1 + r.2))
-    }
 }
 
 pub fn mib(b: u64) -> f64 {

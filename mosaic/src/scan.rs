@@ -83,14 +83,20 @@ fn totals_of(b: &Batch) -> Totals {
             .wrapping_add(b.r_meta[i].uid as u64);
     }
     for i in 0..b.m_ref.len() {
-        s = s.wrapping_add(b.m_ref[i] as u64).wrapping_add(b.m_type[i] as u64);
+        s = s
+            .wrapping_add(b.m_ref[i] as u64)
+            .wrapping_add(b.m_type[i] as u64);
     }
     for i in 0..b.g_lon.len() {
-        s = s.wrapping_add(b.g_lon[i] as u64).wrapping_add(b.g_lat[i] as u64);
+        s = s
+            .wrapping_add(b.g_lon[i] as u64)
+            .wrapping_add(b.g_lat[i] as u64);
     }
     // Tags and names: the bytes of every string reference are touched.
     let mut bytes = 0u64;
-    for col in [&b.nt_key, &b.nt_val, &b.wt_key, &b.wt_val, &b.rt_key, &b.rt_val, &b.m_role] {
+    for col in [
+        &b.nt_key, &b.nt_val, &b.wt_key, &b.wt_val, &b.rt_key, &b.rt_val, &b.m_role,
+    ] {
         for &sid in col.iter() {
             bytes += b.strings.get(sid).len() as u64;
         }
@@ -132,8 +138,11 @@ pub struct RingTotals {
     pub rings: u64,
     pub inner: u64,
     pub vertices: u64,
-    /// Rings whose first and last vertex differ. Must be zero.
+    /// Rings of fewer than four vertices or whose first and last vertex
+    /// differ. Must be zero.
     pub open: u64,
+    /// One relation with such a ring, if any.
+    pub open_example: i64,
 }
 
 /// Build the polygon rings of every multipolygon and boundary relation from
@@ -164,6 +173,9 @@ pub fn rings(store: &Store) -> Result<RingTotals> {
                             && lons.first() == lons.last()
                             && lats.first() == lats.last();
                         t.open += !closed as u64;
+                        if !closed {
+                            t.open_example = batch.r_id[row as usize];
+                        }
                     }
                 }
                 Ok(t)
@@ -176,6 +188,7 @@ pub fn rings(store: &Store) -> Result<RingTotals> {
             a.inner += b.inner;
             a.vertices += b.vertices;
             a.open += b.open;
+            a.open_example = a.open_example.max(b.open_example);
             Ok(a)
         })
 }
@@ -321,7 +334,16 @@ impl Canon {
     pub fn new() -> Self {
         Canon { buf: Vec::new() }
     }
-    pub fn start(&mut self, ty: u8, id: i64, version: u32, ts: u32, cs: u32, uid: u32, user: &[u8]) {
+    pub fn start(
+        &mut self,
+        ty: u8,
+        id: i64,
+        version: u32,
+        ts: u32,
+        cs: u32,
+        uid: u32,
+        user: &[u8],
+    ) {
         self.buf.clear();
         self.buf.push(ty);
         self.buf.extend_from_slice(&id.to_le_bytes());
@@ -347,10 +369,23 @@ impl Canon {
 }
 
 /// Per-element hashes of a batch, optionally collected as (type, id, hash).
-pub fn digest_batch(b: &Batch, c: &mut Canon, d: &mut Digest, mut each: Option<&mut Vec<(u8, i64, u128)>>) {
+pub fn digest_batch(
+    b: &Batch,
+    c: &mut Canon,
+    d: &mut Digest,
+    mut each: Option<&mut Vec<(u8, i64, u128)>>,
+) {
     for r in 0..b.n_id.len() {
         let m = b.n_meta[r];
-        c.start(0, b.n_id[r], m.version, m.ts, m.cs, m.uid, b.strings.get(m.user));
+        c.start(
+            0,
+            b.n_id[r],
+            m.version,
+            m.ts,
+            m.cs,
+            m.uid,
+            b.strings.get(m.user),
+        );
         c.u32(b.n_tag[r].len);
         for i in b.n_tag[r].range() {
             c.bytes(b.strings.get(b.nt_key[i]));
@@ -365,7 +400,15 @@ pub fn digest_batch(b: &Batch, c: &mut Canon, d: &mut Digest, mut each: Option<&
     }
     for r in 0..b.w_id.len() {
         let m = b.w_meta[r];
-        c.start(1, b.w_id[r], m.version, m.ts, m.cs, m.uid, b.strings.get(m.user));
+        c.start(
+            1,
+            b.w_id[r],
+            m.version,
+            m.ts,
+            m.cs,
+            m.uid,
+            b.strings.get(m.user),
+        );
         c.u32(b.w_tag[r].len);
         for i in b.w_tag[r].range() {
             c.bytes(b.strings.get(b.wt_key[i]));
@@ -392,7 +435,15 @@ pub fn digest_batch(b: &Batch, c: &mut Canon, d: &mut Digest, mut each: Option<&
     }
     for r in 0..b.r_id.len() {
         let m = b.r_meta[r];
-        c.start(2, b.r_id[r], m.version, m.ts, m.cs, m.uid, b.strings.get(m.user));
+        c.start(
+            2,
+            b.r_id[r],
+            m.version,
+            m.ts,
+            m.cs,
+            m.uid,
+            b.strings.get(m.user),
+        );
         c.u32(b.r_tag[r].len);
         for i in b.r_tag[r].range() {
             c.bytes(b.strings.get(b.rt_key[i]));

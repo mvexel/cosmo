@@ -88,11 +88,19 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// `2026-11-30T12:34:56Z` to seconds since the epoch.
 pub fn parse_timestamp(s: &str) -> Result<u32> {
     let b = s.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         bail!("bad timestamp: {s}");
     }
     let num = |r: std::ops::Range<usize>| -> Result<i64> {
-        s.get(r).and_then(|x| x.parse::<i64>().ok()).with_context(|| format!("bad timestamp: {s}"))
+        s.get(r)
+            .and_then(|x| x.parse::<i64>().ok())
+            .with_context(|| format!("bad timestamp: {s}"))
     };
     let days = days_from_civil(num(0..4)?, num(5..7)?, num(8..10)?);
     let t = days * 86400 + num(11..13)? * 3600 + num(14..16)? * 60 + num(17..19)?;
@@ -316,7 +324,12 @@ fn esc(s: &str, out: &mut String) {
 fn coord(v: i32) -> String {
     let neg = v < 0;
     let a = (v as i64).abs();
-    format!("{}{}.{:07}", if neg { "-" } else { "" }, a / 10_000_000, a % 10_000_000)
+    format!(
+        "{}{}.{:07}",
+        if neg { "-" } else { "" },
+        a / 10_000_000,
+        a % 10_000_000
+    )
 }
 
 /// Write changes as an osmChange document, in order.
@@ -336,7 +349,11 @@ pub fn write(out: &mut impl Write, changes: &[Change]) -> Result<()> {
         esc(&c.user, &mut s);
         s.push_str(&format!("\" changeset=\"{}\"", c.cs));
         if c.kind == 0 {
-            s.push_str(&format!(" lat=\"{}\" lon=\"{}\"", coord(c.lat), coord(c.lon)));
+            s.push_str(&format!(
+                " lat=\"{}\" lon=\"{}\"",
+                coord(c.lat),
+                coord(c.lon)
+            ));
         }
         s.push('>');
         for (k, v) in &c.tags {
@@ -376,7 +393,15 @@ mod tests {
         assert_eq!(parse_coord("180").unwrap(), 1_800_000_000);
         assert_eq!(parse_coord("1.23456785").unwrap(), 12_345_679);
         assert!(parse_coord("abc").is_err());
-        for v in [-1_223_015_709, 375_589_970, 0, -1, 1, 1_800_000_000, -900_000_000] {
+        for v in [
+            -1_223_015_709,
+            375_589_970,
+            0,
+            -1,
+            1,
+            1_800_000_000,
+            -900_000_000,
+        ] {
             assert_eq!(parse_coord(&coord(v)).unwrap(), v);
         }
     }
@@ -384,8 +409,17 @@ mod tests {
     #[test]
     fn timestamps() {
         assert_eq!(parse_timestamp("1970-01-01T00:00:00Z").unwrap(), 0);
-        assert_eq!(parse_timestamp("2024-12-13T07:56:21Z").unwrap(), 1_734_076_581);
-        for t in [0u32, 1_734_076_581, 951_782_400, 1_709_251_199, 4_000_000_000] {
+        assert_eq!(
+            parse_timestamp("2024-12-13T07:56:21Z").unwrap(),
+            1_734_076_581
+        );
+        for t in [
+            0u32,
+            1_734_076_581,
+            951_782_400,
+            1_709_251_199,
+            4_000_000_000,
+        ] {
             assert_eq!(parse_timestamp(&format_timestamp(t)).unwrap(), t);
         }
     }

@@ -107,13 +107,19 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
                 // is homed at the tile itself.
                 let tile = root.tile();
                 let several = store.dir.part_count(tile) > 1;
-                let misplaced = |home: Tile| store.dir.root_of(home) != tile || (several && home != tile);
+                let misplaced =
+                    |home: Tile| store.dir.root_of(home) != tile || (several && home != tile);
                 for r in 0..b.n_id.len() {
                     out.nodes.push((b.n_id[r], b.n_lon[r], b.n_lat[r], bi));
                     out.weight += b.node_weight(r as u32) as u64;
                     let home = b.node_home(r as u32);
                     if misplaced(home) {
-                        err(&|| format!("node {} is in block {root:?}, its home is {home:?}", b.n_id[r]));
+                        err(&|| {
+                            format!(
+                                "node {} is in block {root:?}, its home is {home:?}",
+                                b.n_id[r]
+                            )
+                        });
                     }
                 }
                 for r in 0..b.w_id.len() {
@@ -121,7 +127,12 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
                     out.weight += b.way_weight(r as u32) as u64;
                     let home = b.way_home(r as u32);
                     if misplaced(home) {
-                        err(&|| format!("way {} is in block {root:?}, its home is {home:?}", b.w_id[r]));
+                        err(&|| {
+                            format!(
+                                "way {} is in block {root:?}, its home is {home:?}",
+                                b.w_id[r]
+                            )
+                        });
                     }
                     if r > 0 && b.w_id[r - 1] >= b.w_id[r] {
                         err(&|| format!("ways out of order in block {root:?}"));
@@ -129,17 +140,33 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
                 }
                 dec.rel_boxes(&bytes, boxes)?;
                 if boxes.len() != b.r_id.len() {
-                    err(&|| format!("block {root:?}: {} relation boxes for {} relations", boxes.len(), b.r_id.len()));
+                    err(&|| {
+                        format!(
+                            "block {root:?}: {} relation boxes for {} relations",
+                            boxes.len(),
+                            b.r_id.len()
+                        )
+                    });
                 }
                 for r in 0..b.r_id.len() {
                     out.rels.push((b.r_id[r], bi));
                     out.weight += b.rel_weight(r as u32) as u64;
                     if boxes.get(r) != Some(&b.rel_bbox(r as u32)) {
-                        err(&|| format!("relation {}: stored box differs from its coordinates", b.r_id[r]));
+                        err(&|| {
+                            format!(
+                                "relation {}: stored box differs from its coordinates",
+                                b.r_id[r]
+                            )
+                        });
                     }
                     let home = b.rel_home(r as u32);
                     if misplaced(home) {
-                        err(&|| format!("relation {} is in block {root:?}, its home is {home:?}", b.r_id[r]));
+                        err(&|| {
+                            format!(
+                                "relation {} is in block {root:?}, its home is {home:?}",
+                                b.r_id[r]
+                            )
+                        });
                     }
                     if r > 0 && b.r_id[r - 1] >= b.r_id[r] {
                         err(&|| format!("relations out of order in block {root:?}"));
@@ -170,7 +197,12 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
         }
         // A block is over twice the bound only if it is a single element.
         if p.weight > 2 * store.sb.target_weight as u64 && p.elements > 1 {
-            err(&|| format!("a block of {} elements weighs {}, over twice the bound", p.elements, p.weight));
+            err(&|| {
+                format!(
+                    "a block of {} elements weighs {}, over twice the bound",
+                    p.elements, p.weight
+                )
+            });
         }
     }
     {
@@ -187,7 +219,12 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
     rep.counts = [nodes.len() as u64, ways.len() as u64, rels.len() as u64];
     for ty in 0..3 {
         if rep.counts[ty] != store.sb.counts[ty] {
-            err(&|| format!("superblock counts {:?}, blocks hold {:?}", store.sb.counts, rep.counts));
+            err(&|| {
+                format!(
+                    "superblock counts {:?}, blocks hold {:?}",
+                    store.sb.counts, rep.counts
+                )
+            });
             break;
         }
     }
@@ -211,7 +248,9 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
                         None => Tile::ABSENT,
                     };
                     if got != want {
-                        err(&|| format!("ID map: {name} {id} is in {want:?}, the map says {got:?}"));
+                        err(&|| {
+                            format!("ID map: {name} {id} is in {want:?}, the map says {got:?}")
+                        });
                     }
                 }
                 Ok(())
@@ -246,7 +285,12 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
                         let have = (lons[i] != NO_COORD).then_some((lons[i], lats[i]));
                         let want = lookup(&nodes, refs[i]);
                         if have != want {
-                            err(&|| format!("way {id}: node {} is at {want:?}, the way holds {have:?}", refs[i]));
+                            err(&|| {
+                                format!(
+                                    "way {id}: node {} is at {want:?}, the way holds {have:?}",
+                                    refs[i]
+                                )
+                            });
                         }
                         if have.is_none() {
                             out.missing += 1;
@@ -401,13 +445,20 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
         leaked += end - at;
     }
     if leaked > 0 {
-        err(&|| format!("{leaked} units ({} bytes) are neither in use nor free", leaked * UNIT));
+        err(&|| {
+            format!(
+                "{leaked} units ({} bytes) are neither in use nor free",
+                leaked * UNIT
+            )
+        });
     }
     rep.slack_bytes = ((end - crate::store::DATA_START / UNIT) * UNIT)
         .saturating_sub(rep.live_bytes)
         .saturating_sub(rep.free_bytes);
 
-    let e = errs.into_inner().map_err(|_| anyhow::anyhow!("error list poisoned"))?;
+    let e = errs
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("error list poisoned"))?;
     rep.errors = e.count;
     rep.messages = e.first;
     Ok(rep)

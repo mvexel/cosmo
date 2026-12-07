@@ -628,9 +628,7 @@ impl Decoder {
             .off
             .checked_add(stored_len)
             .context("block frame out of bounds")?;
-        let src = data
-            .get(f.off..end)
-            .context("block frame out of bounds")?;
+        let src = data.get(f.off..end).context("block frame out of bounds")?;
         if f.comp_len == 0 {
             buf.extend_from_slice(src);
         } else {
@@ -640,7 +638,10 @@ impl Decoder {
                 .decompress_to_buffer(src, &mut buf[..])
                 .context("zstd decompress")?;
             if n != f.raw_len {
-                bail!("block frame {id}: inflated {n} bytes, header says {}", f.raw_len);
+                bail!(
+                    "block frame {id}: inflated {n} bytes, header says {}",
+                    f.raw_len
+                );
             }
         }
         Ok(())
@@ -1177,7 +1178,10 @@ mod tests {
         assert_eq!(d.n_lon[1], -1_222_000_000);
         assert_eq!(d.n_meta[1].cs, 123_456);
         assert_eq!(d.strings.get(d.n_meta[1].user), b"mapper");
-        assert_eq!(d.strings.get(d.nt_key[d.n_tag[0].start as usize]), b"highway");
+        assert_eq!(
+            d.strings.get(d.nt_key[d.n_tag[0].start as usize]),
+            b"highway"
+        );
         assert_eq!(d.way_refs(0), &[10, 11, 15, 10]);
         assert_eq!(d.way_lons(0), &[1, 3, 5, 1]);
         assert_eq!(d.way_lats(1), &[4, 6]);
@@ -1196,7 +1200,10 @@ mod tests {
         let c2 = dec.decode(&out, M_ALL, &mut d).unwrap();
         assert_eq!(c2.ways, 2);
         assert_eq!(d.way_refs(2), &[10, 11, 15, 10]);
-        assert_eq!(d.wt_key[d.w_tag[2].start as usize], d.wt_key[d.w_tag[0].start as usize]);
+        assert_eq!(
+            d.wt_key[d.w_tag[2].start as usize],
+            d.wt_key[d.w_tag[0].start as usize]
+        );
     }
 
     #[test]
@@ -1242,7 +1249,11 @@ mod tests {
         b.push_member_coord(-1_800_000_000, 900_000_000);
         b.push_rel(3, Meta::default());
         b.push_member(MEMBER_WAY, 7, 0);
-        for (x, y) in [(10, -20), (-30, 40), (crate::tile::NO_COORD, crate::tile::NO_COORD)] {
+        for (x, y) in [
+            (10, -20),
+            (-30, 40),
+            (crate::tile::NO_COORD, crate::tile::NO_COORD),
+        ] {
             b.push_member_coord(x, y);
         }
         b.push_rel(4, Meta::default());

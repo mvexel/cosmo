@@ -14,7 +14,7 @@
 //! box, every node of those ways, relations with such a node or way as a
 //! member, and the parent relations of those relations, recursively.
 
-use crate::batch::{Batch, MEMBER_REL};
+use crate::batch::Batch;
 use crate::block::{Decoder, M_ALL, M_META, M_NT, M_NU, M_R, M_TAGS};
 use crate::pbfwrite::PbfSink;
 use crate::store::{Directory, Extent, Store, REL};
@@ -25,7 +25,6 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default, Debug, Clone)]
 pub struct ExtractStats {
-    pub blocks_total: usize,
     /// Blocks whose tiles can hold a feature that reaches into the box.
     pub blocks_read: usize,
     /// Size of those blocks.
@@ -53,7 +52,12 @@ pub fn candidates(dir: &Directory, bbox: &BBox) -> Vec<(Tile, Extent)> {
         if t.z() < ZMAX && dir.has_roots_below(t) {
             for dx in 0..2 {
                 for dy in 0..2 {
-                    walk(dir, q, Tile::new(t.z() + 1, t.x() * 2 + dx, t.y() * 2 + dy), out);
+                    walk(
+                        dir,
+                        q,
+                        Tile::new(t.z() + 1, t.x() * 2 + dx, t.y() * 2 + dy),
+                        out,
+                    );
                 }
             }
         }
@@ -99,7 +103,6 @@ struct BlockOut {
 
 pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<ExtractStats> {
     let mut st = ExtractStats {
-        blocks_total: store.dir.len(),
         ..Default::default()
     };
     let cands = candidates(&store.dir, bbox);
@@ -264,13 +267,4 @@ pub fn export(store: &Store, sink: &PbfSink) -> Result<()> {
         )
         .collect::<Result<Vec<()>>>()?;
     Ok(())
-}
-
-/// Number of relation members of type relation in a batch row (used by
-/// callers that maintain the relation table).
-pub fn relation_members(b: &Batch, row: u32) -> impl Iterator<Item = i64> + '_ {
-    b.r_mem[row as usize]
-        .range()
-        .filter(|&m| b.m_type[m] == MEMBER_REL)
-        .map(|m| b.m_ref[m])
 }

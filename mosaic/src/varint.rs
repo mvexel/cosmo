@@ -35,7 +35,11 @@ pub struct Rd<'a> {
 
 impl<'a> Rd<'a> {
     pub fn new(b: &'a [u8]) -> Self {
-        Rd { b, p: 0, err: false }
+        Rd {
+            b,
+            p: 0,
+            err: false,
+        }
     }
 
     #[inline]
@@ -101,10 +105,6 @@ impl<'a> Rd<'a> {
     pub fn pos(&self) -> usize {
         self.p
     }
-
-    pub fn at_end(&self) -> bool {
-        self.p >= self.b.len()
-    }
 }
 
 #[cfg(test)]
@@ -122,7 +122,7 @@ mod tests {
         for v in vals {
             assert_eq!(r.get_i(), v);
         }
-        assert!(r.at_end() && !r.err);
+        assert!(r.pos() == b.len() && !r.err);
         assert_eq!(r.get_u(), 0);
         assert!(r.err);
     }

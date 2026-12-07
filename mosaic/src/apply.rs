@@ -191,7 +191,8 @@ impl<'a> Applier<'a> {
         }
         let mut t = home;
         loop {
-            if self.store.dir.is_root(t) || (!self.pending.is_empty() && self.pending.contains(&t)) {
+            if self.store.dir.is_root(t) || (!self.pending.is_empty() && self.pending.contains(&t))
+            {
                 return t;
             }
             match t.parent() {
@@ -436,7 +437,10 @@ impl<'a> Applier<'a> {
             }
             None => HashMap::new(),
         };
-        let (mut lons, mut lats) = (Vec::with_capacity(c.refs.len()), Vec::with_capacity(c.refs.len()));
+        let (mut lons, mut lats) = (
+            Vec::with_capacity(c.refs.len()),
+            Vec::with_capacity(c.refs.len()),
+        );
         for &r in &c.refs {
             let p = match self.node_now.get(&r) {
                 Some(n) => *n,
@@ -516,7 +520,10 @@ impl<'a> Applier<'a> {
                     for &row in &b.rows[WAY] {
                         let id = b.batch.w_id[row as usize];
                         if !self.way_now.contains_key(&id)
-                            && b.batch.way_refs(row).iter().any(|r| self.node_was.contains_key(r))
+                            && b.batch
+                                .way_refs(row)
+                                .iter()
+                                .any(|r| self.node_was.contains_key(r))
                         {
                             hits.insert((root, id));
                         }
@@ -541,7 +548,9 @@ impl<'a> Applier<'a> {
                     let mut v = Vec::new();
                     for row in 0..b.w_id.len() as u32 {
                         let id = b.w_id[row as usize];
-                        if !now.contains_key(&id) && b.way_refs(row).iter().any(|r| was.contains_key(r)) {
+                        if !now.contains_key(&id)
+                            && b.way_refs(row).iter().any(|r| was.contains_key(r))
+                        {
                             v.push((root, id));
                         }
                     }
@@ -574,7 +583,10 @@ impl<'a> Applier<'a> {
             };
             let blk = self.blocks.get_mut(&root).context("block cache")?;
             let span = blk.batch.w_ref[row as usize].range();
-            if let Some(p) = first_valid(&blk.batch.wr_lon[span.clone()], &blk.batch.wr_lat[span.clone()]) {
+            if let Some(p) = first_valid(
+                &blk.batch.wr_lon[span.clone()],
+                &blk.batch.wr_lat[span.clone()],
+            ) {
                 self.way_was.insert(id, p);
             }
             for i in span.clone() {
@@ -671,9 +683,17 @@ impl<'a> Applier<'a> {
 
     /// Coordinates of a relation member: from this diff, else from the
     /// relation as it was, else from the member itself.
-    fn member_geom(&mut self, ty: u8, id: i64, known: &HashMap<(u8, i64), Coords>) -> Result<Coords> {
+    fn member_geom(
+        &mut self,
+        ty: u8,
+        id: i64,
+        known: &HashMap<(u8, i64), Coords>,
+    ) -> Result<Coords> {
         let fresh = match ty {
-            MEMBER_NODE => self.node_now.get(&id).map(|n| n.map(|(x, y)| (vec![x], vec![y]))),
+            MEMBER_NODE => self
+                .node_now
+                .get(&id)
+                .map(|n| n.map(|(x, y)| (vec![x], vec![y]))),
             MEMBER_WAY => self.way_now.get(&id).cloned(),
             _ => return Ok((Vec::new(), Vec::new())),
         };
@@ -721,7 +741,10 @@ impl<'a> Applier<'a> {
             for m in b.r_mem[row as usize].range() {
                 if b.m_type[m] != MEMBER_REL && b.member_has_geom(m) {
                     let g = b.m_geom[m].range();
-                    known.insert((b.m_type[m], b.m_ref[m]), (b.g_lon[g.clone()].to_vec(), b.g_lat[g].to_vec()));
+                    known.insert(
+                        (b.m_type[m], b.m_ref[m]),
+                        (b.g_lon[g.clone()].to_vec(), b.g_lat[g].to_vec()),
+                    );
                 }
             }
         }

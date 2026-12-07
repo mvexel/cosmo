@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Produce the measurements of docs/report.md, one stage after another.
+#
+#   evidence.sh <stage>...        stages: ca extracts crash week bench sims us usdiffs planet
+#
+# Each stage writes $WORK/logs/<stage>.log and is skipped if
+# $WORK/logs/<stage>.done exists. Paths come from the environment:
+#
+#   MOSAIC  the binary                      WORK    scratch directory
+#   CA_PBF  regional extract                CA_POLY its boundary (.poly)
+#   US_PBF  a larger extract                US_POLY its boundary
+#   PLANET  planet PBF (read only)          HOURS, MINUTES  planet diffs
+#   CITY_BOX  box of the crash test (default: San Francisco)
+#   EXTRACTS  boxes of the extract test, as name=bbox words (default: see
+#             extract-test.sh)
+#
+# The us stage needs about 70 GB of disk for a 14 GB input: the file, the
+# build's temporary files, and osmium's output and node index. usdiffs
+# applies the diffs to the file of the us stage, which is gone afterwards;
+# it compares elements and extracts with osmium, but not way geometry,
+# which would need that much disk again.
+#
+# Needs osmium, GNU time (GNU_TIME names it if it is not /usr/bin/time) and
+# shuf.
+set -uo pipefail
+: "${MOSAIC:?}" "${WORK:?}"
+here=$(cd "$(dirname "$0")" && pwd)
+L="$WORK/logs"; mkdir -p "$L"
+TIME=${GNU_TIME:-/usr/bin/time}
+CITY_BOX=${CITY_BOX:--122.52,37.70,-122.35,37.83}
+T() { "$TIME" -f "$1: %e s wall, %U+%S s cpu, %M KiB RSS" "${@:2}"; }
+
+stage_ca() {
+  mkdir -p "$WORK/ca"
+  T "mosaic build" "$MOSAIC" build "$CA_PBF" "$WORK/ca/ca.mosaic" --tmp "$WORK/ca" || return 1
+  "$MOSAIC" stats "$WORK/ca/ca.mosaic" || return 1
+  "$MOSAIC" verify "$WORK/ca/ca.mosaic" || return 1
+  "$MOSAIC" check "$WORK/ca/ca.mosaic" "$CA_PBF" || return 1
+  "$MOSAIC" rings "$WORK/ca/ca.mosaic" || return 1
+  T "mosaic export" "$MOSAIC" export "$WORK/ca/ca.mosaic" "$WORK/ca/export.osm.pbf" --tmp "$WORK/ca" | tail -2
+  osmium diff -q "$CA_PBF" "$WORK/ca/export.osm.pbf" && echo "export, osmium diff: identical" || { echo "export, osmium diff: DIFFERENT"; return 1; }
+  rm -f "$WORK/ca/export.osm.pbf"
+  # Way geometry against osmium's.
+  T "osmium add-locations-to-ways" osmium add-locations-to-ways --keep-untagged-nodes --no-progress --overwrite \
+    -o "$WORK/ca/locations.osm.pbf" "$CA_PBF" || return 1
+  "$MOSAIC" check "$WORK/ca/ca.mosaic" "$WORK/ca/locations.osm.pbf" || return 1
+  rm -f "$WORK/ca/locations.osm.pbf"
+  # Block size against file size.
+  for bw in 32768 131072 262144; do
+    echo "== block weight $bw"
+    "$MOSAIC" build "$CA_PBF" "$WORK/ca/bw.mosaic" --block-weight "$bw" --tmp "$WORK/ca" 2>/dev/null | grep -E "^blocks:|^file:|^time:"
+  done
+  rm -f "$WORK/ca/bw.mosaic"
+}
+
+stage_extracts() {
+  # shellcheck disable=SC2086
+  bash "$here/extract-test.sh" "$MOSAIC" "$WORK/ca/ca.mosaic" "$CA_PBF" "$WORK/extracts" ${EXTRACTS:-} || return 1
+  rm -rf "$WORK/extracts"
+}
+
+stage_crash() {
+  local d="$WORK/crash"; rm -rf "$d"; mkdir -p "$d"
+  osmium extract -b "$CITY_BOX" -s complete_ways --overwrite -o "$d/city.osm.pbf" "$CA_PBF" || return 1
+  "$MOSAIC" build "$d/city.osm.pbf" "$d/city.mosaic" --tmp "$d" 2>/dev/null | grep -E "^file:" || return 1
+  local diffs; diffs=$(ls "$HOURS"/*.osc.gz | sed -n 2,4p)
+  cp "$d/city.mosaic" "$d/probe.mosaic"
+  # Regional diffs for the city; the crash test uses the one with most changes.
+  # shellcheck disable=SC2086
+  "$MOSAIC" regional-apply "$d/probe.mosaic" $diffs --region="$CITY_BOX" --out-dir "$d/regional" --filter-only | tail -1
+  local diff; diff=$(ls -S "$d"/regional/*.osc.gz | head -1)
+  echo "diff: $diff ($(wc -c < "$diff") bytes)"
+  bash "$here/crash-test.sh" "$MOSAIC" "$d/city.mosaic" "$diff" "$d/run" 400 || return 1
+  rm -rf "$d"
+}
+
+stage_week() {
+  rm -rf "$WORK/week"
+  bash "$here/week-test.sh" "$MOSAIC" "$WORK/ca/ca.mosaic" "$CA_PBF" "$CA_POLY" "$HOURS" "$MINUTES" "$WORK/week" || return 1
+  "$MOSAIC" stats "$WORK/week/week.mosaic" || return 1
+  "$MOSAIC" rings "$WORK/week/week.mosaic" || return 1
+  # Way geometry after the week against osmium's on the reference.
+  osmium add-locations-to-ways --keep-untagged-nodes --no-progress --overwrite \
+    -o "$WORK/week/locations.osm.pbf" "$WORK/week/reference.osm.pbf" || return 1
+  "$MOSAIC" check "$WORK/week/week.mosaic" "$WORK/week/locations.osm.pbf" || return 1
+  rm -f "$WORK/week/locations.osm.pbf" "$WORK/week/export.osm.pbf"
+  # The same data converted afresh, for the size comparison.
+  "$MOSAIC" build "$WORK/week/reference.osm.pbf" "$WORK/week/fresh.mosaic" --tmp "$WORK/week" 2>/dev/null | grep -E "^file:"
+  ls -l "$WORK/week/reference.osm.pbf" "$WORK/week/week.mosaic" "$WORK/week/fresh.mosaic" | awk '{print $5, $9}'
+  rm -f "$WORK/week/fresh.mosaic"
+}
+
+stage_bench() {
+  bash "$here/bench-read-write.sh" "$MOSAIC" "$CA_PBF" "$WORK/ca/ca.mosaic" "$WORK/bench" "${BENCH_ROUNDS:-5}" "${BENCH_PAUSE:-30}" || return 1
+  rm -f "$WORK/bench/bench.mosaic" "$WORK"/bench/altw*.osm.pbf
+}
+
+stage_sims() {
+  for f in "$CA_PBF" "$US_PBF"; do
+    echo "== $f"
+    "$MOSAIC" sim-relations "$f" 2>/dev/null || return 1
+    "$MOSAIC" sim-idmap "$f" 2>/dev/null || return 1
+  done
+}
+
+stage_us() {
+  mkdir -p "$WORK/us"
+  T "mosaic build" "$MOSAIC" build "$US_PBF" "$WORK/us/us.mosaic" --tmp "$WORK/us" --buffer-mib 2048 || return 1
+  "$MOSAIC" stats "$WORK/us/us.mosaic" || return 1
+  T "mosaic check" "$MOSAIC" check "$WORK/us/us.mosaic" "$US_PBF" || return 1
+  "$MOSAIC" rings "$WORK/us/us.mosaic" || return 1
+  cat "$US_PBF" > /dev/null
+  T "mosaic scan all" "$MOSAIC" scan "$WORK/us/us.mosaic" || return 1
+  T "mosaic scan geometry" "$MOSAIC" scan "$WORK/us/us.mosaic" --what geometry || return 1
+  T "osmpbf scan" "$MOSAIC" scan-pbf "$US_PBF" || return 1
+  T "osmium fileinfo" osmium fileinfo -e --no-progress "$US_PBF" > /dev/null || return 1
+  T "osmium add-locations-to-ways" osmium add-locations-to-ways --keep-untagged-nodes --no-progress --overwrite --fsync \
+    -i "sparse_file_array,$WORK/us/osmium-nodes.idx" -o "$WORK/us/locations.osm.pbf" "$US_PBF" || return 1
+  rm -f "$WORK/us/osmium-nodes.idx"
+  T "mosaic check (way geometry)" "$MOSAIC" check "$WORK/us/us.mosaic" "$WORK/us/locations.osm.pbf" || return 1
+  rm -f "$WORK/us/locations.osm.pbf"
+  # shellcheck disable=SC2086
+  bash "$here/extract-test.sh" "$MOSAIC" "$WORK/us/us.mosaic" "$US_PBF" "$WORK/us/extracts" ${EXTRACTS:-} || return 1
+  rm -rf "$WORK/us/extracts"
+}
+
+stage_usdiffs() {
+  local d="$WORK/us"
+  rm -rf "$d/regional" "$d/apply-hour.tsv"
+  # In place, to stay inside the disk budget: the file of the us stage is
+  # consumed, and a second run needs that stage again.
+  mv "$d/us.mosaic" "$d/day.mosaic" || { echo "no $d/us.mosaic: remove $L/us.done and run the us stage again"; return 1; }
+  rm -f "$L/us.done"
+  ls "$HOURS"/*.osc.gz | head -24 | xargs "$MOSAIC" regional-apply "$d/day.mosaic" \
+    --region-poly "$US_POLY" --out-dir "$d/regional" --stats "$d/apply-hour.tsv" || return 1
+  "$MOSAIC" stats "$d/day.mosaic" || return 1
+  T "osmium apply-changes" osmium apply-changes "$US_PBF" "$d"/regional/*.osc.gz -o "$d/reference.osm.pbf" -f pbf --overwrite || return 1
+  T "mosaic check" "$MOSAIC" check "$d/day.mosaic" "$d/reference.osm.pbf" || return 1
+  "$MOSAIC" rings "$d/day.mosaic" || return 1
+  # Extracts after the diffs, against osmium on the reference.
+  # shellcheck disable=SC2086
+  bash "$here/extract-test.sh" "$MOSAIC" "$d/day.mosaic" "$d/reference.osm.pbf" "$d/extracts" ${EXTRACTS:-} || return 1
+  rm -rf "$d/extracts" "$d/reference.osm.pbf" "$d/day.mosaic"
+}
+
+stage_planet() {
+  "$MOSAIC" sim-relations "$PLANET" 2>/dev/null || return 1
+  "$MOSAIC" sim-idmap "$PLANET" 2>/dev/null || return 1
+}
+
+for s in "$@"; do
+  if [ -f "$L/$s.done" ]; then echo "$s: already done"; continue; fi
+  echo "$s: start $(date -u +%H:%M:%S)"
+  if "stage_$s" > "$L/$s.log" 2>&1; then
+    touch "$L/$s.done"; echo "$s: done $(date -u +%H:%M:%S)"
+  else
+    echo "$s: FAILED $(date -u +%H:%M:%S); see $L/$s.log"; exit 1
+  fi
+done

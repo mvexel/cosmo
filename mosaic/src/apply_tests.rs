@@ -78,7 +78,9 @@ impl Model {
         if !self.ghosts[k].is_empty() && rng.chance(30) {
             let i = rng.below(self.ghosts[k].len() as u64) as usize;
             let id = self.ghosts[k].swap_remove(i);
-            if !self.el.contains_key(&(kind, id)) && !pending.iter().any(|p| p.kind == kind && p.id == id) {
+            if !self.el.contains_key(&(kind, id))
+                && !pending.iter().any(|p| p.kind == kind && p.id == id)
+            {
                 return id;
             }
         }
@@ -120,9 +122,21 @@ fn position(rng: &mut Rng) -> (i32, i32) {
 fn tags(rng: &mut Rng, kind: u8) -> Vec<(String, String)> {
     let mut t = Vec::new();
     if kind == 2 && rng.chance(60) {
-        t.push(("type".to_string(), if rng.chance(70) { "multipolygon" } else { "boundary" }.to_string()));
+        t.push((
+            "type".to_string(),
+            if rng.chance(70) {
+                "multipolygon"
+            } else {
+                "boundary"
+            }
+            .to_string(),
+        ));
     }
-    let n = if kind == 0 && rng.chance(70) { 0 } else { rng.below(4) };
+    let n = if kind == 0 && rng.chance(70) {
+        0
+    } else {
+        rng.below(4)
+    };
     for _ in 0..n {
         let k = ["highway", "name", "building", "amenity", "ref", "note"][rng.below(6) as usize];
         if t.iter().any(|(x, _)| x == k) {
@@ -138,7 +152,11 @@ fn meta(rng: &mut Rng, m: &Model, c: &mut Change, version: u32) {
     c.ts = m.ts + rng.below(50) as u32;
     c.cs = 1000 + rng.below(100) as u32;
     c.uid = rng.below(20) as u32;
-    c.user = if c.uid == 0 { String::new() } else { format!("user {}", c.uid) };
+    c.user = if c.uid == 0 {
+        String::new()
+    } else {
+        format!("user {}", c.uid)
+    };
 }
 
 fn diff(rng: &mut Rng, m: &mut Model, ops: usize) -> Vec<Change> {
@@ -149,7 +167,11 @@ fn diff(rng: &mut Rng, m: &mut Model, ops: usize) -> Vec<Change> {
             5..=7 => 1,
             _ => 2,
         };
-        let old = if rng.chance(55) { m.existing(rng, kind) } else { None };
+        let old = if rng.chance(55) {
+            m.existing(rng, kind)
+        } else {
+            None
+        };
         let mut c = Change {
             kind,
             ..Default::default()
@@ -159,7 +181,11 @@ fn diff(rng: &mut Rng, m: &mut Model, ops: usize) -> Vec<Change> {
                 let prev = m.el[&(kind, id)].clone();
                 c = prev.clone();
                 let stale = rng.chance(4) && prev.version > 1;
-                let v = if stale { prev.version - 1 } else { prev.version + 1 + rng.below(2) as u32 };
+                let v = if stale {
+                    prev.version - 1
+                } else {
+                    prev.version + 1 + rng.below(2) as u32
+                };
                 meta(rng, m, &mut c, v);
                 if stale {
                     c.ts = prev.ts.saturating_sub(1);
@@ -265,7 +291,8 @@ fn read_all(store: &Store) -> BTreeMap<(u8, i64), Change> {
     let s = |b: &Batch, id: u32| String::from_utf8(b.strings.get(id).to_vec()).unwrap();
     for (_, ext) in store.dir.iter() {
         let mut b = Batch::new();
-        dec.decode(&store.bytes(ext).unwrap(), M_ALL, &mut b).unwrap();
+        dec.decode(&store.bytes(ext).unwrap(), M_ALL, &mut b)
+            .unwrap();
         for r in 0..b.n_id.len() {
             let m = b.n_meta[r];
             let c = Change {
@@ -278,7 +305,10 @@ fn read_all(store: &Store) -> BTreeMap<(u8, i64), Change> {
                 user: s(&b, m.user),
                 lon: b.n_lon[r],
                 lat: b.n_lat[r],
-                tags: b.n_tag[r].range().map(|i| (s(&b, b.nt_key[i]), s(&b, b.nt_val[i]))).collect(),
+                tags: b.n_tag[r]
+                    .range()
+                    .map(|i| (s(&b, b.nt_key[i]), s(&b, b.nt_val[i])))
+                    .collect(),
                 ..Default::default()
             };
             assert!(out.insert((0, c.id), c).is_none(), "node stored twice");
@@ -293,7 +323,10 @@ fn read_all(store: &Store) -> BTreeMap<(u8, i64), Change> {
                 cs: m.cs,
                 uid: m.uid,
                 user: s(&b, m.user),
-                tags: b.w_tag[r].range().map(|i| (s(&b, b.wt_key[i]), s(&b, b.wt_val[i]))).collect(),
+                tags: b.w_tag[r]
+                    .range()
+                    .map(|i| (s(&b, b.wt_key[i]), s(&b, b.wt_val[i])))
+                    .collect(),
                 refs: b.way_refs(r as u32).to_vec(),
                 ..Default::default()
             };
@@ -309,8 +342,14 @@ fn read_all(store: &Store) -> BTreeMap<(u8, i64), Change> {
                 cs: m.cs,
                 uid: m.uid,
                 user: s(&b, m.user),
-                tags: b.r_tag[r].range().map(|i| (s(&b, b.rt_key[i]), s(&b, b.rt_val[i]))).collect(),
-                members: b.r_mem[r].range().map(|i| (b.m_type[i], b.m_ref[i], s(&b, b.m_role[i]))).collect(),
+                tags: b.r_tag[r]
+                    .range()
+                    .map(|i| (s(&b, b.rt_key[i]), s(&b, b.rt_val[i])))
+                    .collect(),
+                members: b.r_mem[r]
+                    .range()
+                    .map(|i| (b.m_type[i], b.m_ref[i], s(&b, b.m_role[i])))
+                    .collect(),
                 ..Default::default()
             };
             assert!(out.insert((2, c.id), c).is_none(), "relation stored twice");
@@ -377,25 +416,38 @@ fn run(seed: u64, rounds: usize, ops: usize, weight: u32) {
                 match have.get(k) {
                     None => {
                         let home = crate::tile::Tile::of_point(c.lon, c.lat, 16);
-                        let inp: Vec<&Change> = changes.iter().filter(|x| (x.kind, x.id) == *k).collect();
+                        let inp: Vec<&Change> =
+                            changes.iter().filter(|x| (x.kind, x.id) == *k).collect();
                         let roots: Vec<_> = store.dir.iter().map(|d| d.0).collect();
                         panic!("round {round}: {k:?} missing from the file\n model {c:?}\n home {home:?} key {:?} root {:?}\n in diff: {inp:?}\n roots: {roots:?}", home.path_key(), store.dir.root_of(home))
                     }
-                    Some(h) if h != c => panic!("round {round}: {k:?} differs\n file  {h:?}\n model {c:?}"),
+                    Some(h) if h != c => {
+                        panic!("round {round}: {k:?} differs\n file  {h:?}\n model {c:?}")
+                    }
                     _ => {}
                 }
             }
             for k in have.keys() {
-                assert!(want.contains_key(k), "round {round}: {k:?} should not be in the file");
+                assert!(
+                    want.contains_key(k),
+                    "round {round}: {k:?} should not be in the file"
+                );
             }
         }
         let rep = verify::verify(&store).unwrap();
-        assert_eq!(rep.errors, 0, "round {round} (seed {seed}): {:#?}", rep.messages);
+        assert_eq!(
+            rep.errors, 0,
+            "round {round} (seed {seed}): {:#?}",
+            rep.messages
+        );
         parts[0] = parts[0].max(rep.split_tiles);
         parts[1] = parts[1].max(rep.most_parts);
         blocks_max = blocks_max.max(store.dir.len());
     }
-    assert!(blocks_max > 1, "the test should exercise more than one block");
+    assert!(
+        blocks_max > 1,
+        "the test should exercise more than one block"
+    );
     // The paths that matter must have run: ways patched after a node moved,
     // relations patched after a member changed, block splits, stale
     // versions refused, and both reference tables in use.
@@ -405,7 +457,10 @@ fn run(seed: u64, rounds: usize, ops: usize, weight: u32) {
     assert!(seen.iter().all(|&v| v > 0), "paths not exercised: {seen:?}");
     eprintln!("seed {seed}: patched ways, patched relations, splits, refused, max dangling, max relation pairs = {seen:?}; tiles with several blocks, most blocks of a tile, blocks opened below one = {parts:?}; {} elements, {blocks_max} blocks", model.el.len());
     if weight < 1000 {
-        assert!(parts.iter().all(|&v| v > 0) && parts[1] > 2, "tiles with several blocks not exercised: {parts:?}");
+        assert!(
+            parts.iter().all(|&v| v > 0) && parts[1] > 2,
+            "tiles with several blocks not exercised: {parts:?}"
+        );
     }
     std::fs::remove_dir_all(&dir).ok();
 }

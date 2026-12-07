@@ -67,7 +67,10 @@ pub fn node_idmap(input: &Path, nodes_per_block: u64) -> Result<()> {
 
     // Pyramid of counts, zoom 15 down to 0. Saturating: only "more than the
     // bound" matters.
-    let total: u64 = c16.par_chunks(1 << 20).map(|c| c.iter().map(|&v| v as u64).sum::<u64>()).sum();
+    let total: u64 = c16
+        .par_chunks(1 << 20)
+        .map(|c| c.iter().map(|&v| v as u64).sum::<u64>())
+        .sum();
     let mut pyr: Vec<Vec<u32>> = Vec::new();
     let mut prev: Vec<u32> = c16
         .par_chunks(4)
@@ -99,7 +102,11 @@ pub fn node_idmap(input: &Path, nodes_per_block: u64) -> Result<()> {
         blocks: &mut u64,
         by_zoom: &mut [u64],
     ) {
-        let count = if z == ZMAX { c16[i] as u64 } else { pyr[z as usize][i] as u64 };
+        let count = if z == ZMAX {
+            c16[i] as u64
+        } else {
+            pyr[z as usize][i] as u64
+        };
         if count == 0 {
             return;
         }
@@ -114,7 +121,16 @@ pub fn node_idmap(input: &Path, nodes_per_block: u64) -> Result<()> {
             assign(z + 1, i * 4 + k, pyr, c16, bound, root_z, blocks, by_zoom);
         }
     }
-    assign(0, 0, &pyr, &c16, nodes_per_block, &mut root_z, &mut blocks, &mut by_zoom);
+    assign(
+        0,
+        0,
+        &pyr,
+        &c16,
+        nodes_per_block,
+        &mut root_z,
+        &mut blocks,
+        &mut by_zoom,
+    );
     drop(pyr);
     drop(c16);
     ph.mark("derive block tree");
@@ -125,7 +141,9 @@ pub fn node_idmap(input: &Path, nodes_per_block: u64) -> Result<()> {
     let mut runs_in = 0u64;
     let root_of = |lon: i32, lat: i32| -> Tile {
         let (x, y) = (ux(lon) >> 16, uy(lat) >> 16);
-        let z = root_z[interleave(x, y) as usize].saturating_sub(1).min(ZMAX);
+        let z = root_z[interleave(x, y) as usize]
+            .saturating_sub(1)
+            .min(ZMAX);
         Tile::new(z, x >> (ZMAX - z), y >> (ZMAX - z))
     };
     idx.ordered(
@@ -226,7 +244,9 @@ pub fn relation_load(input: &Path, bound: u64) -> Result<()> {
             }
             Ok((ways, refs))
         })?;
-        parts.iter().fold((0u64, 0u64), |a, p| (a.0 + p.0, a.1 + p.1))
+        parts
+            .iter()
+            .fold((0u64, 0u64), |a, p| (a.0 + p.0, a.1 + p.1))
     };
     ph.mark("count nodes per way");
 
@@ -273,7 +293,8 @@ pub fn relation_load(input: &Path, bound: u64) -> Result<()> {
                         }
                         osmpbf::RelMemberType::Way => {
                             a.members[1] += 1;
-                            let n = per_way.get(mem.member_id as usize).copied().unwrap_or(0) as u64;
+                            let n =
+                                per_way.get(mem.member_id as usize).copied().unwrap_or(0) as u64;
                             a.missing_ways += (n == 0) as u64;
                             v += n;
                         }
@@ -334,8 +355,14 @@ pub fn relation_load(input: &Path, bound: u64) -> Result<()> {
         "relation vertices: {total}, {:.1}% of the way node refs",
         100.0 * total as f64 / refs.max(1) as f64
     );
-    for (i, name) in ["multipolygon and boundary", "route", "other"].iter().enumerate() {
-        println!("  {name}: {} relations, {} vertices", t.count[i], t.vertices[i]);
+    for (i, name) in ["multipolygon and boundary", "route", "other"]
+        .iter()
+        .enumerate()
+    {
+        println!(
+            "  {name}: {} relations, {} vertices",
+            t.count[i], t.vertices[i]
+        );
     }
     println!(
         "heavier than one block ({bound}): {} relations with {} vertices ({:.1}% of all); heavier than 16 blocks: {} with {} vertices",
@@ -345,7 +372,10 @@ pub fn relation_load(input: &Path, bound: u64) -> Result<()> {
         t.over16[0],
         t.over16[1]
     );
-    println!("largest: relation {} with {} vertices", t.largest.1, t.largest.0);
+    println!(
+        "largest: relation {} with {} vertices",
+        t.largest.1, t.largest.0
+    );
     println!("by vertex count (up to, relations, vertices):");
     for i in 0..32 {
         if t.hist[i] > 0 {

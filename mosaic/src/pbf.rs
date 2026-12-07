@@ -88,7 +88,13 @@ impl PbfIndex {
         // Highest element type present in a blob is monotone in a sorted file.
         let top = |i: usize| -> Result<u8> {
             let (_, w, r) = kinds(&read_block(&idx.path, idx.blobs[i])?);
-            Ok(if r { 2 } else if w { 1 } else { 0 })
+            Ok(if r {
+                2
+            } else if w {
+                1
+            } else {
+                0
+            })
         };
         let search = |level: u8| -> Result<usize> {
             let (mut lo, mut hi) = (0usize, idx.blobs.len());

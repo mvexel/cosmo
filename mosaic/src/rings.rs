@@ -10,6 +10,12 @@
 //! `[parts << 1 | inner]` followed by `parts` words `member << 1 | reversed`,
 //! where `member` is the index within the relation's member list.
 //! `incomplete` is set when some way member with geometry is in no ring.
+//!
+//! Ways are joined where their end points have the same coordinates. A ring
+//! has at least four vertices and its first and last are equal; a loop of
+//! fewer vertices (two ways over the same segment, a closed way of three
+//! nodes) is not a ring and its ways stay out. Nothing else about validity
+//! is checked: rings may touch or cross if the member ways do.
 
 use crate::batch::{Batch, MEMBER_WAY};
 use crate::tile::NO_COORD;
@@ -30,8 +36,8 @@ pub fn is_area_relation(b: &Batch, row: u32) -> bool {
 pub fn assemble(b: &Batch, row: u32) -> Vec<u32> {
     let mem = b.r_mem[row as usize];
     let base = mem.start as usize;
-    // (member index, first vertex, last vertex)
-    let mut open: Vec<(u32, (i32, i32), (i32, i32))> = Vec::new();
+    // (member index, first vertex, last vertex, vertices)
+    let mut open: Vec<(u32, (i32, i32), (i32, i32), usize)> = Vec::new();
     let mut rings: Vec<Vec<u32>> = Vec::new();
     let mut ways = 0usize;
     let mut used_all = true;
@@ -55,9 +61,11 @@ pub fn assemble(b: &Batch, row: u32) -> Vec<u32> {
         if a == z {
             if g.len() >= 4 {
                 rings.push(vec![idx << 1]);
+            } else {
+                used_all = false;
             }
         } else {
-            open.push((idx, a, z));
+            open.push((idx, a, z, g.len()));
         }
     }
     if ways == 0 {
@@ -65,7 +73,7 @@ pub fn assemble(b: &Batch, row: u32) -> Vec<u32> {
     }
     if !open.is_empty() {
         let mut ends: HashMap<(i32, i32), Vec<u32>> = HashMap::with_capacity(open.len() * 2);
-        for (i, &(_, a, z)) in open.iter().enumerate() {
+        for (i, &(_, a, z, _)) in open.iter().enumerate() {
             ends.entry(a).or_default().push(i as u32);
             ends.entry(z).or_default().push(i as u32);
         }
@@ -78,6 +86,8 @@ pub fn assemble(b: &Batch, row: u32) -> Vec<u32> {
             let origin = open[start].1;
             let mut at = open[start].2;
             let mut parts = vec![open[start].0 << 1];
+            // Vertices of the ring so far; a joint counts once.
+            let mut vertices = open[start].3;
             let mut closed = false;
             loop {
                 if at == origin {
@@ -88,8 +98,9 @@ pub fn assemble(b: &Batch, row: u32) -> Vec<u32> {
                     .get(&at)
                     .and_then(|c| c.iter().copied().find(|&j| !used[j as usize]));
                 let Some(j) = next else { break };
-                let (idx, a, z) = open[j as usize];
+                let (idx, a, z, len) = open[j as usize];
                 used[j as usize] = true;
+                vertices += len - 1;
                 if a == at {
                     parts.push(idx << 1);
                     at = z;
@@ -98,7 +109,7 @@ pub fn assemble(b: &Batch, row: u32) -> Vec<u32> {
                     at = a;
                 }
             }
-            if closed {
+            if closed && vertices >= 4 {
                 rings.push(parts);
             } else {
                 used_all = false;
@@ -206,5 +217,61 @@ mod tests {
             b.push_member_coord(x, y);
         }
         assert_eq!(assemble(&b, 0), vec![1]);
+    }
+
+    /// A loop of fewer than four vertices is not a ring, whether it is one
+    /// way or several, and its ways count as left over.
+    #[test]
+    fn short_loops_are_not_rings() {
+        // Two ways over the same segment: A-B, B-A.
+        let mut b = Batch::new();
+        b.push_rel(1, Meta::default());
+        b.push_member(MEMBER_WAY, 10, 0);
+        for (x, y) in [(0, 0), (10, 0)] {
+            b.push_member_coord(x, y);
+        }
+        b.push_member(MEMBER_WAY, 11, 0);
+        for (x, y) in [(10, 0), (0, 0)] {
+            b.push_member_coord(x, y);
+        }
+        assert_eq!(assemble(&b, 0), vec![1]);
+
+        // A closed way of three nodes, next to a real ring.
+        let mut b = Batch::new();
+        b.push_rel(1, Meta::default());
+        b.push_member(MEMBER_WAY, 10, 0);
+        for (x, y) in [(0, 0), (10, 0), (0, 0)] {
+            b.push_member_coord(x, y);
+        }
+        b.push_member(MEMBER_WAY, 11, 0);
+        for (x, y) in [(0, 0), (10, 0), (10, 10), (0, 0)] {
+            b.push_member_coord(x, y);
+        }
+        let words = assemble(&b, 0);
+        assert_eq!(words, vec![(1 << 1) | 1, 1 << 1, 1 << 1]);
+        b.set_rings(&words);
+        let rings = expand(&b, 0);
+        assert_eq!(rings.len(), 1);
+        assert_eq!(rings[0].1.len(), 4);
+
+        // Three ways of two nodes each make the smallest ring of several ways.
+        let mut b = Batch::new();
+        b.push_rel(1, Meta::default());
+        for (id, pts) in [
+            (10, [(0, 0), (10, 0)]),
+            (11, [(10, 10), (10, 0)]),
+            (12, [(10, 10), (0, 0)]),
+        ] {
+            b.push_member(MEMBER_WAY, id, 0);
+            for (x, y) in pts {
+                b.push_member_coord(x, y);
+            }
+        }
+        let words = assemble(&b, 0);
+        assert_eq!(words[0], 1 << 1);
+        b.set_rings(&words);
+        let rings = expand(&b, 0);
+        assert_eq!(rings[0].1, vec![0, 10, 10, 0]);
+        assert_eq!(rings[0].2, vec![0, 0, 10, 0]);
     }
 }

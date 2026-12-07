@@ -45,8 +45,12 @@ impl NodeIndexWriter {
             }
             self.last = id;
         }
-        self.ids.write_all(as_bytes(ids)).context("node index write")?;
-        self.xy.write_all(as_bytes(xy)).context("node index write")?;
+        self.ids
+            .write_all(as_bytes(ids))
+            .context("node index write")?;
+        self.xy
+            .write_all(as_bytes(xy))
+            .context("node index write")?;
         self.count += ids.len() as u64;
         Ok(())
     }
@@ -82,10 +86,6 @@ pub struct NodeIndex {
 }
 
 impl NodeIndex {
-    pub fn len(&self) -> usize {
-        self.n
-    }
-
     fn ids(&self) -> &[i64] {
         match &self.ids {
             // SAFETY: the mapping is page aligned and holds exactly n i64.
@@ -97,9 +97,7 @@ impl NodeIndex {
     fn xy(&self) -> &[[i32; 2]] {
         match &self.xy {
             // SAFETY: as above, n pairs of i32.
-            Some(m) => unsafe {
-                std::slice::from_raw_parts(m.as_ptr() as *const [i32; 2], self.n)
-            },
+            Some(m) => unsafe { std::slice::from_raw_parts(m.as_ptr() as *const [i32; 2], self.n) },
             None => &[],
         }
     }
@@ -171,10 +169,6 @@ impl WayGeoms {
         self.ids.len()
     }
 
-    pub fn vertices(&self) -> usize {
-        self.lon.len()
-    }
-
     pub fn get(&self, id: i64) -> Option<(&[i32], &[i32])> {
         let i = self.ids.binary_search(&id).ok()?;
         let s = if i == 0 { 0 } else { self.ends[i - 1] as usize };
@@ -229,7 +223,11 @@ mod tests {
         for start in [0usize, 1, 17, 2500, 4999, 9999] {
             for &id in &[7i64, 10, 13, 7 + 3 * 4999, 7 + 3 * 2500, 3007] {
                 let mut h = start;
-                assert_eq!(idx.lookup(id, &mut h), Some((id as i32, -(id as i32))), "{start} {id}");
+                assert_eq!(
+                    idx.lookup(id, &mut h),
+                    Some((id as i32, -(id as i32))),
+                    "{start} {id}"
+                );
                 assert_eq!(idx.ids()[h], id);
             }
             for &id in &[0i64, 6, 8, 9, 7 + 3 * 5000, 1 << 40] {

@@ -1,6 +1,10 @@
 //! Mosaic: prototype of a spatially indexed, diff-updatable OSM file format
 //! with inline geometry. See README.md and docs/ next to this crate.
 
+// Tuples of columns and long argument lists are how the batches are passed
+// around here.
+#![allow(clippy::type_complexity, clippy::too_many_arguments)]
+
 mod apply;
 #[cfg(test)]
 mod apply_tests;
@@ -235,7 +239,10 @@ fn run_apply(
             t_filter_total += t_filter;
             only_filter = *filter_only;
             if only_filter {
-                println!("{name}\tinput {:?}\tkept {:?}\tways leaving {}\tlookups {:?}\t{t_filter:.2} s", st.input, st.kept, st.ways_leaving, st.lookups);
+                println!(
+                    "{name}\tinput {:?}\tkept {:?}\tways leaving {}\tlookups {:?}\t{t_filter:.2} s",
+                    st.input, st.kept, st.ways_leaving, st.lookups
+                );
             }
         }
         if only_filter {
@@ -247,7 +254,12 @@ fn run_apply(
         let t1 = Instant::now();
         let t_parse = if regional.is_some() {
             let tp = Instant::now();
-            let again = osc::read(&regional.as_ref().map(|r| r.1.join(&name)).unwrap_or_default())?;
+            let again = osc::read(
+                &regional
+                    .as_ref()
+                    .map(|r| r.1.join(&name))
+                    .unwrap_or_default(),
+            )?;
             if again.len() != changes.len() {
                 bail!("regional diff {name} does not read back");
             }
@@ -261,8 +273,8 @@ fn run_apply(
         ap.apply(&changes)?;
         let st = ap.stats.clone();
         drop(ap);
-        for i in 0..3 {
-            total[i] += st.applied[i];
+        for (t, a) in total.iter_mut().zip(st.applied) {
+            *t += a;
         }
         let wall = t1.elapsed().as_secs_f64();
         let line = format!(
@@ -370,7 +382,10 @@ fn main() -> Result<()> {
             let t0 = Instant::now();
             let store = store::Store::open(&file, false)?;
             let t = scan::rings(&store)?;
-            println!("{t:?}");
+            println!(
+                "{} multipolygon and boundary relations carry rings, {} of them with every way member in a ring; {} rings ({} inner) of {} vertices; {} rings are not closed",
+                t.relations, t.complete, t.rings, t.inner, t.vertices, t.open
+            );
             println!(
                 "rings: {:.2} s wall, {:.2} s cpu, peak RSS {:.0} MiB",
                 t0.elapsed().as_secs_f64(),
@@ -378,7 +393,11 @@ fn main() -> Result<()> {
                 util::peak_rss_mib()
             );
             if t.open != 0 {
-                bail!("{} rings are not closed", t.open);
+                bail!(
+                    "{} rings are not closed, one of them in relation {}",
+                    t.open,
+                    t.open_example
+                );
             }
         }
         Cmd::ScanPbf { file } => {
@@ -470,7 +489,12 @@ fn main() -> Result<()> {
             std::fs::create_dir_all(&out_dir)?;
             let mut store = store::Store::open(&file, true)?;
             store.sync = !no_sync;
-            run_apply(&mut store, &diffs, stats.as_deref(), Some((region, out_dir, filter_only)))?;
+            run_apply(
+                &mut store,
+                &diffs,
+                stats.as_deref(),
+                Some((region, out_dir, filter_only)),
+            )?;
         }
         Cmd::Verify { file } => {
             let cpu0 = util::cpu_seconds();
@@ -510,7 +534,10 @@ fn main() -> Result<()> {
             input,
             nodes_per_block,
         } => sim::node_idmap(&input, nodes_per_block)?,
-        Cmd::SimRelations { input, block_weight } => sim::relation_load(&input, block_weight)?,
+        Cmd::SimRelations {
+            input,
+            block_weight,
+        } => sim::relation_load(&input, block_weight)?,
         Cmd::Stats { file } => {
             let store = store::Store::open(&file, false)?;
             stats(&store);
@@ -520,7 +547,14 @@ fn main() -> Result<()> {
             let (d, _) = scan::digest_mosaic(&store, false)?;
             println!(
                 "generation {} counts {:?} sum {:032x}{:032x}{:032x} xor {:032x}{:032x}{:032x}",
-                store.sb.generation, d.count, d.sum[0], d.sum[1], d.sum[2], d.xor[0], d.xor[1], d.xor[2]
+                store.sb.generation,
+                d.count,
+                d.sum[0],
+                d.sum[1],
+                d.sum[2],
+                d.xor[0],
+                d.xor[1],
+                d.xor[2]
             );
         }
         Cmd::PbfDiff { a, b, show } => {
@@ -542,12 +576,21 @@ fn main() -> Result<()> {
             let store = store::Store::open(&file, false)?;
             let (dm, _) = scan::digest_mosaic(&store, false)?;
             let (dp, _) = scan::digest_pbf(&pbf, false)?;
-            println!("mosaic: {:?} elements, {} ways with geometry", dm.count, dm.geom_ways);
-            println!("pbf:    {:?} elements, {} ways with geometry", dp.count, dp.geom_ways);
+            println!(
+                "mosaic: {:?} elements, {} ways with geometry",
+                dm.count, dm.geom_ways
+            );
+            println!(
+                "pbf:    {:?} elements, {} ways with geometry",
+                dp.count, dp.geom_ways
+            );
             let same = dm.count == dp.count && dm.sum == dp.sum && dm.xor == dp.xor;
             if dp.geom_ways > 0 {
                 let g = dm.geom_ways == dp.geom_ways && dm.geom_sum == dp.geom_sum;
-                println!("way geometry: {}", if g { "identical" } else { "DIFFERENT" });
+                println!(
+                    "way geometry: {}",
+                    if g { "identical" } else { "DIFFERENT" }
+                );
                 if !g {
                     bail!("way geometry differs");
                 }
@@ -597,12 +640,26 @@ fn stats(store: &store::Store) {
         sizes.push(ext.len);
     }
     sizes.sort_unstable();
-    let pct = |p: f64| sizes.get(((sizes.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(0);
-    println!("file: {} bytes, generation {}, elements {:?}", store.file_len(), store.sb.generation, store.sb.counts);
+    let pct = |p: f64| {
+        sizes
+            .get(((sizes.len() as f64 - 1.0) * p) as usize)
+            .copied()
+            .unwrap_or(0)
+    };
+    println!(
+        "file: {} bytes, generation {}, elements {:?}",
+        store.file_len(),
+        store.sb.generation,
+        store.sb.counts
+    );
     println!("blocks by zoom of their tile (zoom, tiles, blocks, MiB, largest block KiB, most blocks of one tile):");
     let mut total = 0u64;
     for (z, v) in &by_zoom {
-        let name = if *z > tile::ZMAX { "no geometry".to_string() } else { z.to_string() };
+        let name = if *z > tile::ZMAX {
+            "no geometry".to_string()
+        } else {
+            z.to_string()
+        };
         println!(
             "  {name:>11} {:>9} {:>9} {:>10.1} {:>9.1} {:>6}",
             v.tiles,
@@ -631,7 +688,11 @@ fn stats(store: &store::Store) {
     }
     println!("extents (kind, count, MiB of content, MiB of space):");
     for (what, (n, bytes, space)) in &kinds {
-        println!("  {what:<26} {n:>9} {:>10.2} {:>10.2}", util::mib(*bytes), util::mib(*space));
+        println!(
+            "  {what:<26} {n:>9} {:>10.2} {:>10.2}",
+            util::mib(*bytes),
+            util::mib(*space)
+        );
     }
     println!(
         "free: {:.1} MiB in {} extents; tables: {} dangling references, {} relation pairs",

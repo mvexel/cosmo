@@ -39,7 +39,8 @@ impl Region {
     }
 
     pub fn from_poly(path: &Path) -> Result<Region> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
         lines.next().context("empty polygon file")?;
         let mut rings = Vec::new();
@@ -54,8 +55,16 @@ impl Region {
                     break;
                 }
                 let mut it = l.split_whitespace();
-                let x: f64 = it.next().context("polygon vertex")?.parse().context("polygon longitude")?;
-                let y: f64 = it.next().context("polygon vertex")?.parse().context("polygon latitude")?;
+                let x: f64 = it
+                    .next()
+                    .context("polygon vertex")?
+                    .parse()
+                    .context("polygon longitude")?;
+                let y: f64 = it
+                    .next()
+                    .context("polygon vertex")?
+                    .parse()
+                    .context("polygon latitude")?;
                 bbox.add((x * 1e7).floor() as i32, (y * 1e7).floor() as i32);
                 bbox.add((x * 1e7).ceil() as i32, (y * 1e7).ceil() as i32);
                 ring.push((x, y));
@@ -135,7 +144,11 @@ fn present(store: &mut Store, ty: usize, ids: &mut Vec<i64>) -> Result<HashSet<i
                     WAY => &b.w_id,
                     _ => &b.r_id,
                 };
-                Ok(have.iter().copied().filter(|h| ids.binary_search(h).is_ok()).collect())
+                Ok(have
+                    .iter()
+                    .copied()
+                    .filter(|h| ids.binary_search(h).is_ok())
+                    .collect())
             },
         )
         .collect();
@@ -146,7 +159,11 @@ fn present(store: &mut Store, ty: usize, ids: &mut Vec<i64>) -> Result<HashSet<i
     Ok(out)
 }
 
-pub fn filter(store: &mut Store, changes: &[Change], region: &Region) -> Result<(Vec<Change>, RegionStats)> {
+pub fn filter(
+    store: &mut Store,
+    changes: &[Change],
+    region: &Region,
+) -> Result<(Vec<Change>, RegionStats)> {
     let mut st = RegionStats::default();
     for c in changes {
         st.input[c.kind as usize] += 1;
@@ -176,7 +193,11 @@ pub fn filter(store: &mut Store, changes: &[Change], region: &Region) -> Result<
     }
 
     // Ways.
-    let mut ask: Vec<i64> = latest.iter().filter(|c| c.kind == 1).map(|c| c.id).collect();
+    let mut ask: Vec<i64> = latest
+        .iter()
+        .filter(|c| c.kind == 1)
+        .map(|c| c.id)
+        .collect();
     st.lookups[WAY] += ask.len() as u64;
     let have_ways = present(store, WAY, &mut ask)?;
     let mut ask: Vec<i64> = latest
@@ -198,10 +219,12 @@ pub fn filter(store: &mut Store, changes: &[Change], region: &Region) -> Result<
             way_after.insert(c.id, false);
             continue;
         }
-        let complete = c
-            .refs
-            .iter()
-            .all(|r| node_after.get(r).copied().unwrap_or_else(|| have_nodes.contains(r)));
+        let complete = c.refs.iter().all(|r| {
+            node_after
+                .get(r)
+                .copied()
+                .unwrap_or_else(|| have_nodes.contains(r))
+        });
         if complete {
             out.push((*c).clone());
             st.kept[WAY] += 1;
@@ -253,8 +276,14 @@ pub fn filter(store: &mut Store, changes: &[Change], region: &Region) -> Result<
         } else {
             exists
                 || c.members.iter().any(|(ty, id, _)| match *ty {
-                    MEMBER_NODE => node_after.get(id).copied().unwrap_or_else(|| member_in[0].contains(id)),
-                    MEMBER_WAY => way_after.get(id).copied().unwrap_or_else(|| member_in[1].contains(id)),
+                    MEMBER_NODE => node_after
+                        .get(id)
+                        .copied()
+                        .unwrap_or_else(|| member_in[0].contains(id)),
+                    MEMBER_WAY => way_after
+                        .get(id)
+                        .copied()
+                        .unwrap_or_else(|| member_in[1].contains(id)),
                     _ => member_in[2].contains(id),
                 })
         };

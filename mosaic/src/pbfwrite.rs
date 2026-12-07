@@ -92,7 +92,8 @@ fn primitive_block(b: &Batch, kind: u8, rows: &[u32]) -> Vec<u8> {
     let mut group = Vec::new();
     match kind {
         0 => {
-            let (mut ids, mut lats, mut lons, mut kv) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut ids, mut lats, mut lons, mut kv) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let (mut ver, mut ts, mut cs, mut uid, mut usr) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let (mut pid, mut plat, mut plon, mut pts, mut pcs, mut puid, mut pusr) =

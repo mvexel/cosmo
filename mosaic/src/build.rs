@@ -9,10 +9,10 @@
 
 use crate::batch::{Batch, Meta, MEMBER_NODE, MEMBER_REL, MEMBER_WAY};
 use crate::block::{Encoder, NFRAMES};
-use crate::spill::{Spill, Worker, Workers};
 use crate::nodeidx::{IdSet, NodeIndex, NodeIndexWriter, WayGeoms};
 use crate::pbf::PbfIndex;
 use crate::rings;
+use crate::spill::{Spill, Worker, Workers};
 use crate::store::{IdMapBuilder, Page, Store, NODE, PAGE_BITS, REL, WAY};
 use crate::tile::{BBox, Tile, NO_COORD, ZMAX};
 use crate::util::{mib, peak_rss_mib, Phases};
@@ -75,7 +75,9 @@ fn partition_of(home: Tile, zp: u8) -> u64 {
 }
 
 fn check_coord(lon: i32, lat: i32) -> Result<()> {
-    if !(-1_800_000_000..=1_800_000_000).contains(&lon) || !(-900_000_000..=900_000_000).contains(&lat) {
+    if !(-1_800_000_000..=1_800_000_000).contains(&lon)
+        || !(-900_000_000..=900_000_000).contains(&lat)
+    {
         bail!("coordinate out of range: {lon} {lat}");
     }
     Ok(())
@@ -88,7 +90,12 @@ struct NodeOut {
     tagged: u64,
 }
 
-fn node_block(block: &PrimitiveBlock, w: &mut Worker, opts: &BuildOpts, spill: &Spill) -> Result<NodeOut> {
+fn node_block(
+    block: &PrimitiveBlock,
+    w: &mut Worker,
+    opts: &BuildOpts,
+    spill: &Spill,
+) -> Result<NodeOut> {
     let mut out = NodeOut {
         ids: Vec::with_capacity(8000),
         xy: Vec::with_capacity(8000),
@@ -545,12 +552,23 @@ fn sort_for_block(b: &Batch, items: &mut [Item]) {
 }
 
 /// Encode the given items of `b` as one block.
-pub fn encode_items(b: &Batch, items: &mut [Item], enc: &mut Encoder, out: &mut Vec<u8>) -> Result<()> {
+pub fn encode_items(
+    b: &Batch,
+    items: &mut [Item],
+    enc: &mut Encoder,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     sort_for_block(b, items);
     let n0 = items.partition_point(|it| it.kind < 1);
     let n1 = items.partition_point(|it| it.kind < 2);
     let rows = |s: &[Item]| s.iter().map(|it| it.row).collect::<Vec<u32>>();
-    enc.encode(b, &rows(&items[..n0]), &rows(&items[n0..n1]), &rows(&items[n1..]), out)
+    enc.encode(
+        b,
+        &rows(&items[..n0]),
+        &rows(&items[n0..n1]),
+        &rows(&items[n1..]),
+        out,
+    )
 }
 
 struct PartOut {
@@ -561,7 +579,12 @@ struct PartOut {
     frame_raw: [u64; NFRAMES],
 }
 
-fn build_partition(part: Tile, chunks: &[(u64, u32)], spill: &Spill, opts: &BuildOpts) -> Result<PartOut> {
+fn build_partition(
+    part: Tile,
+    chunks: &[(u64, u32)],
+    spill: &Spill,
+    opts: &BuildOpts,
+) -> Result<PartOut> {
     let mut pb = Batch::new();
     spill.load(chunks, &mut pb)?;
     let mut items = items_of(&pb);
@@ -570,15 +593,25 @@ fn build_partition(part: Tile, chunks: &[(u64, u32)], spill: &Spill, opts: &Buil
     // otherwise hold one thread while the others wait for the next group.
     let base = items.as_ptr() as usize;
     let mut ranges: Vec<(Tile, usize, usize)> = Vec::new();
-    split_tree(part, &pb, &mut items, opts.target_weight as u64, &mut |t, piece, its| {
-        if piece > u16::MAX as u32 {
-            bail!("tile {t:?} needs more than {} blocks", u16::MAX);
-        }
-        let start = (its.as_ptr() as usize - base) / std::mem::size_of::<Item>();
-        ranges.push((t.with_part(piece as u16), start, its.len()));
-        Ok(())
-    })?;
-    let several: HashSet<Tile> = ranges.iter().filter(|r| r.0.part() != 0).map(|r| r.0.tile()).collect();
+    split_tree(
+        part,
+        &pb,
+        &mut items,
+        opts.target_weight as u64,
+        &mut |t, piece, its| {
+            if piece > u16::MAX as u32 {
+                bail!("tile {t:?} needs more than {} blocks", u16::MAX);
+            }
+            let start = (its.as_ptr() as usize - base) / std::mem::size_of::<Item>();
+            ranges.push((t.with_part(piece as u16), start, its.len()));
+            Ok(())
+        },
+    )?;
+    let several: HashSet<Tile> = ranges
+        .iter()
+        .filter(|r| r.0.part() != 0)
+        .map(|r| r.0.tile())
+        .collect();
     let placed: Vec<(usize, i64, Tile)> = ranges
         .iter()
         .filter(|r| several.contains(&r.0.tile()))
@@ -708,7 +741,16 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     let mut relrel: Vec<(i64, i64)> = Vec::new();
     idx.ordered(
         idx.rel_range(),
-        |block| rel_block(block, &mut *workers.get()?, opts, &spill, &nodes, &way_geoms),
+        |block| {
+            rel_block(
+                block,
+                &mut *workers.get()?,
+                opts,
+                &spill,
+                &nodes,
+                &way_geoms,
+            )
+        },
         |out: RelOut| {
             rep.counts[REL] += out.count;
             rep.rel_members += out.members;
@@ -783,24 +825,25 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
         rep.idmap_home_runs[ty] = b.runs;
         let dir = &store.dir;
         let placed = &placed[ty];
-        let pages: Vec<(u32, Vec<u8>, u64)> = std::mem::take(&mut b.done)
-            .par_iter()
-            .map(|(pn, bytes)| -> Result<(u32, Vec<u8>, u64)> {
-                let mut page = Page::decode(bytes)?.remap(|t| {
-                    if t == Tile::ABSENT {
-                        t
-                    } else {
-                        dir.root_of(t)
+        let pages: Vec<(u32, Vec<u8>, u64)> =
+            std::mem::take(&mut b.done)
+                .par_iter()
+                .map(|(pn, bytes)| -> Result<(u32, Vec<u8>, u64)> {
+                    let mut page = Page::decode(bytes)?.remap(|t| {
+                        if t == Tile::ABSENT {
+                            t
+                        } else {
+                            dir.root_of(t)
+                        }
+                    });
+                    if let Some(list) = placed.get(pn) {
+                        for &(off, addr) in list {
+                            page.set_from(off, addr);
+                        }
                     }
-                });
-                if let Some(list) = placed.get(pn) {
-                    for &(off, addr) in list {
-                        page.set_from(off, addr);
-                    }
-                }
-                Ok((*pn, page.encode(), page.runs() as u64))
-            })
-            .collect::<Result<_>>()?;
+                    Ok((*pn, page.encode(), page.runs() as u64))
+                })
+                .collect::<Result<_>>()?;
         rep.idmap_runs[ty] = pages.iter().map(|p| p.2).sum();
         rep.idmap_pages[ty] = pages.len() as u64;
         rep.idmap_bytes[ty] = pages.iter().map(|p| p.1.len() as u64).sum();
@@ -836,9 +879,13 @@ impl BuildReport {
             self.block_bytes as f64 / 1024.0 / self.blocks.max(1) as f64, self.placed);
         println!("frames (stored MiB, share, raw MiB):");
         for f in 0..NFRAMES {
-            println!("  {:<20} {:>10.1} {:>6.1}% {:>10.1}", crate::block::FRAME_NAMES[f],
-                mib(self.frame_bytes[f]), 100.0 * self.frame_bytes[f] as f64 / total.max(1) as f64,
-                mib(self.frame_raw[f]));
+            println!(
+                "  {:<20} {:>10.1} {:>6.1}% {:>10.1}",
+                crate::block::FRAME_NAMES[f],
+                mib(self.frame_bytes[f]),
+                100.0 * self.frame_bytes[f] as f64 / total.max(1) as f64,
+                mib(self.frame_raw[f])
+            );
         }
         for (ty, name) in ["node", "way", "relation"].iter().enumerate() {
             println!("{name} ID map: {} pages, {} runs ({} by home tile), {:.1} MiB ({:.3} bytes per element)",
@@ -846,9 +893,19 @@ impl BuildReport {
                 self.idmap_bytes[ty] as f64 / self.counts[ty].max(1) as f64);
         }
         println!("spill: {:.1} MiB", mib(self.spill_bytes));
-        println!("file: {:.1} MiB, {:.3}x the input ({:.1} MiB)", mib(self.file_bytes),
-            self.file_bytes as f64 / input_bytes.max(1) as f64, mib(input_bytes));
-        let (wall, cpu) = self.phases.iter().fold((0.0, 0.0), |a, r| (a.0 + r.1, a.1 + r.2));
-        println!("time: {wall:.1} s wall, {cpu:.1} s cpu, peak RSS {:.0} MiB", self.peak_rss_mib);
+        println!(
+            "file: {:.1} MiB, {:.3}x the input ({:.1} MiB)",
+            mib(self.file_bytes),
+            self.file_bytes as f64 / input_bytes.max(1) as f64,
+            mib(input_bytes)
+        );
+        let (wall, cpu) = self
+            .phases
+            .iter()
+            .fold((0.0, 0.0), |a, r| (a.0 + r.1, a.1 + r.2));
+        println!(
+            "time: {wall:.1} s wall, {cpu:.1} s cpu, peak RSS {:.0} MiB",
+            self.peak_rss_mib
+        );
     }
 }

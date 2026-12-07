@@ -371,7 +371,9 @@ impl Batch {
     /// does not cannot be found from a position, so it is listed in the
     /// file's table of dangling references.
     pub fn member_has_geom(&self, m: usize) -> bool {
-        self.g_lon[self.m_geom[m].range()].iter().any(|&x| x != NO_COORD)
+        self.g_lon[self.m_geom[m].range()]
+            .iter()
+            .any(|&x| x != NO_COORD)
     }
 
     pub fn rel_rings(&self, row: u32) -> &[u32] {
@@ -495,15 +497,6 @@ impl StrMap for Intern {
 #[derive(Default)]
 pub struct SidMap {
     map: Vec<u32>,
-}
-
-impl SidMap {
-    pub fn new() -> Self {
-        SidMap::default()
-    }
-    pub fn reset(&mut self) {
-        self.map.clear();
-    }
 }
 
 impl StrMap for SidMap {

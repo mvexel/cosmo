@@ -11,6 +11,7 @@
 # the file is closed and opened again.
 set -euo pipefail
 M=$1; BASE=$2; PBF=$3; POLY=$4; HOURS=$5; MINUTES=$6; W=$7
+TIME=${GNU_TIME:-/usr/bin/time}
 mkdir -p "$W"
 F="$W/week.mosaic"
 if [ ! -f "$W/applied.done" ]; then
@@ -28,7 +29,7 @@ echo "== verify"
 "$M" verify "$F"
 echo "== reference: osmium apply-changes"
 if [ ! -f "$W/reference.osm.pbf" ]; then
-  /usr/bin/time -f "osmium apply-changes: %e s wall, %U+%S s cpu, %M KiB RSS" \
+  "$TIME" -f "osmium apply-changes: %e s wall, %U+%S s cpu, %M KiB RSS" \
     osmium apply-changes "$PBF" "$W"/regional/hour/*.osc.gz "$W"/regional/minute/*.osc.gz \
       -o "$W/reference.osm.pbf.tmp" -f pbf --overwrite
   mv "$W/reference.osm.pbf.tmp" "$W/reference.osm.pbf"

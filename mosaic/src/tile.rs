@@ -344,6 +344,9 @@ mod tests {
             assert!(c.path_key() > t.path_key());
             assert_eq!(c.parent(), Some(t));
         }
-        assert!(Tile::new(5, 10, 11).path_key().0 >= t.path_end() || Tile::new(5, 10, 11).path_key().0 < k);
+        assert!(
+            Tile::new(5, 10, 11).path_key().0 >= t.path_end()
+                || Tile::new(5, 10, 11).path_key().0 < k
+        );
     }
 }
