@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Produce the measurements of docs/report.md, one stage after another.
 #
-#   evidence.sh <stage>...        stages: ca extracts crash week bench sims us uswrite
-#                                         usdiffs planet planetread sample diffs
+#   evidence.sh <stage>...        stages: inputs ca extracts crash week bench pinned
+#                                         sims us uswrite usdiffs uspinned planet
+#                                         planetread sample diffs
 #
 # Each stage writes $WORK/logs/<stage>.log and is skipped if
 # $WORK/logs/<stage>.done exists. Paths come from the environment:
@@ -16,6 +17,8 @@
 #             extract-test.sh)
 #   SAMPLE_BOX  box that the sample stage cuts from the planet (default:
 #             Germany and its surroundings)
+#   FAST_CPUS  the cores of the pinned stage, as taskset takes them (default:
+#             the cores within a tenth of the highest maximum frequency)
 #
 # The us and usdiffs stages need about 80 GB of disk for a 14 GB input: the
 # file, the build's temporary files or osmium's reference, and osmium's
@@ -31,6 +34,22 @@ L="$WORK/logs"; mkdir -p "$L"
 TIME=${GNU_TIME:-/usr/bin/time}
 CITY_BOX=${CITY_BOX:--122.52,37.70,-122.35,37.83}
 T() { "$TIME" -f "$1: %e s wall, %U+%S s cpu, %M KiB RSS" "${@:2}"; }
+
+# What the measurements were made on and with.
+stage_inputs() {
+  local f
+  for f in "$CA_PBF" "$US_PBF" "$PLANET"; do
+    ls -l "$f"
+    osmium fileinfo --no-progress "$f" | grep -E "^ +(Bounding|With history|osmosis_replication|generator|pbf_|timestamp)|^ +\\(" || true
+  done
+  echo "hourly diffs: $(find "$HOURS" -name '*.osc.gz' | wc -l), minutely diffs: $(find "$MINUTES" -name '*.osc.gz' | wc -l)"
+  osmium --version | head -2
+  rustc --version 2>/dev/null || true
+  uname -sr
+  grep -m1 "model name" /proc/cpuinfo 2>/dev/null || true
+  echo "cores: $(nproc), memory: $(awk '/MemTotal/ {printf "%.1f GiB", $2 / 1048576}' /proc/meminfo 2>/dev/null)"
+  df -h --output=fstype,size,avail "$WORK" 2>/dev/null | tail -1
+}
 
 stage_ca() {
   mkdir -p "$WORK/ca"
@@ -104,6 +123,39 @@ stage_sims() {
     "$MOSAIC" sim-relations "$f" 2>/dev/null || return 1
     "$MOSAIC" sim-idmap "$f" 2>/dev/null || return 1
   done
+}
+
+# The conversion again, every command held to the fast cores and to as many
+# threads. Where cores differ in speed, the CPU time of a program depends on
+# how many of them it keeps busy, and the three commands differ in that.
+#   pinned_write <input.osm.pbf> <rounds> <work dir> [osmium index option]
+pinned_write() {
+  local pbf=$1 rounds=$2 d=$3 idx=${4:-} cpus n
+  cpus=${FAST_CPUS:-$(for c in /sys/devices/system/cpu/cpu[0-9]*; do
+    echo "${c##*cpu} $(cat "$c/cpufreq/cpuinfo_max_freq")"; done | sort -n |
+    awk '{id[NR] = $1; f[NR] = $2; if ($2 > top) top = $2}
+         END {for (i = 1; i <= NR; i++) if (f[i] >= 0.9 * top) printf "%s%s", (n++ ? "," : ""), id[i]}')}
+  [ -n "$cpus" ] || { echo "no cpufreq information; set FAST_CPUS"; return 1; }
+  n=$(( $(echo "$cpus" | tr ',' '\n' | wc -l) ))
+  echo "cores $cpus, $n threads, input $(basename "$pbf")"
+  mkdir -p "$d"; rm -f "$d/write.tsv"
+  # One output name for both osmium commands, to bound the disk in use.
+  bash "$here/bench.sh" "$d/write.tsv" "$rounds" "${BENCH_PAUSE:-30}" \
+    "mosaic-build=taskset -c $cpus $MOSAIC --jobs $n build $pbf $d/p.mosaic --tmp $d" \
+    "osmium-altw-all-nodes=taskset -c $cpus osmium add-locations-to-ways --keep-untagged-nodes --fsync --no-progress --overwrite $idx -o $d/a.osm.pbf $pbf" \
+    "osmium-altw=taskset -c $cpus osmium add-locations-to-ways --fsync --no-progress --overwrite $idx -o $d/a.osm.pbf $pbf" || return 1
+  cat "$d/write.tsv"
+  rm -rf "$d"
+}
+
+stage_pinned() {
+  pinned_write "$CA_PBF" "${PINNED_ROUNDS:-3}" "$WORK/pinned"
+}
+
+# Once on the larger extract. osmium keeps its node locations in a file
+# here, as in the us stage: in memory they would not fit.
+stage_uspinned() {
+  pinned_write "$US_PBF" 1 "$WORK/uspinned" "-i sparse_file_array,$WORK/uspinned/osmium-nodes.idx"
 }
 
 stage_us() {

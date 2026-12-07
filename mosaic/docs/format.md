@@ -73,7 +73,11 @@ member + 4 per member vertex). The bound on a block is 65 536 by default.
 The bulk build chooses roots top-down. For a tile, if the weight of
 everything homed in its subtree is at most the bound, the subtree is one
 block of that tile. Otherwise the elements homed exactly at the tile stay
-with the tile and each child is treated in turn.
+with the tile and each child is treated in turn. The prototype's build
+sorts its input into the tiles of zoom 11 first (`--part-zoom`). It applies
+the rule to each of them, and once more from the world tile to the features
+homed above zoom 11. A sparse area that would fit one block of a larger
+tile therefore gets a block for each zoom-11 tile that has data.
 
 The elements homed exactly at a tile cannot be divided by place: each is
 larger than half the tile. If they exceed the bound they are divided by type
@@ -195,7 +199,7 @@ its byte offset and byte length.
 
 | Bytes | Field |
 |------:|-------|
-| 8 | magic `MOSAIC02` |
+| 8 | magic `MOSAIC03` |
 | 8 | generation |
 | 8 | end of file in bytes (end of the last extent in use) |
 | 8 | replication sequence number of the source, if known |
@@ -316,7 +320,9 @@ apply-changes`.
 - Element IDs must be non-negative. Node coordinates must be within
   ±180° and ±90°.
 - The bulk build needs input sorted by type and ID, as planet files and
-  osmium output are.
+  osmium output are. It keeps the coordinates of every node, 8 bytes each,
+  in a mapped temporary file, and is fast only while that file fits in
+  memory: 82 GiB for a planet.
 - Elements without geometry are grouped 4096 IDs to a tile and are found by
   ID only.
 - A tile has at most 65 536 blocks.

@@ -72,8 +72,11 @@ mosaic sim-relations planet.osm.pbf
 | `scripts/bench.sh` | Run commands in shuffled rounds; wall, CPU, memory |
 | `scripts/bench-read-write.sh` | Read and write benchmarks against osmium and osmpbf |
 | `scripts/evidence.sh` | Every measurement of the report, in stages |
+| `scripts/apply-summary.py` | Per-commit statistics of `apply --stats` in one table |
+| `scripts/report-numbers.py` | Medians, ratios and the planet projection, from the stage logs |
 
-The scripts need osmium, GNU time and `shuf`.
+The scripts need osmium, GNU time and `shuf`; the two `pinned` stages of
+`evidence.sh` also need `taskset`.
 
 ## Tests
 
