@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Produce the measurements of docs/report.md, one stage after another.
 #
-#   evidence.sh <stage>...        stages: ca extracts crash week bench sims us usdiffs planet
+#   evidence.sh <stage>...        stages: ca extracts crash week bench sims us uswrite
+#                                         usdiffs planet planetread sample diffs
 #
 # Each stage writes $WORK/logs/<stage>.log and is skipped if
 # $WORK/logs/<stage>.done exists. Paths come from the environment:
@@ -13,6 +14,8 @@
 #   CITY_BOX  box of the crash test (default: San Francisco)
 #   EXTRACTS  boxes of the extract test, as name=bbox words (default: see
 #             extract-test.sh)
+#   SAMPLE_BOX  box that the sample stage cuts from the planet (default:
+#             Germany and its surroundings)
 #
 # The us and usdiffs stages need about 80 GB of disk for a 14 GB input: the
 # file, the build's temporary files or osmium's reference, and osmium's
@@ -124,6 +127,15 @@ stage_us() {
   rm -rf "$WORK/us/extracts"
 }
 
+# osmium's conversion as it runs by default, which drops untagged nodes.
+stage_uswrite() {
+  mkdir -p "$WORK/us"
+  T "osmium add-locations-to-ways, default" osmium add-locations-to-ways --no-progress --overwrite --fsync \
+    -i "sparse_file_array,$WORK/us/osmium-nodes.idx" -o "$WORK/us/locations-default.osm.pbf" "$US_PBF" || return 1
+  ls -l "$WORK/us/locations-default.osm.pbf"
+  rm -f "$WORK/us/osmium-nodes.idx" "$WORK/us/locations-default.osm.pbf"
+}
+
 stage_usdiffs() {
   local d="$WORK/us"
   rm -rf "$d/regional" "$d/apply-hour.tsv"
@@ -152,6 +164,45 @@ stage_usdiffs() {
 stage_planet() {
   "$MOSAIC" sim-relations "$PLANET" 2>/dev/null || return 1
   "$MOSAIC" sim-idmap "$PLANET" 2>/dev/null || return 1
+}
+
+# How many element versions the planet diffs hold: what "a minute's worth
+# of changes" is.
+stage_diffs() {
+  local d f
+  for d in "$HOURS" "$MINUTES"; do
+    echo "== $(basename "$d")"
+    for f in "$d"/*.osc.gz; do
+      gzip -dc "$f" | grep -c -E '<(node|way|relation) ' || true
+    done | sort -n | awk '{a[NR] = $1; s += $1}
+      END {printf "%d diffs, %d element versions; per diff: mean %.0f, median %d, 95%% %d, largest %d\n",
+           NR, s, s / NR, a[int((NR + 1) / 2)], a[int(NR * 0.95)], a[NR]}'
+  done
+}
+
+# A full decode of the planet PBF by the two PBF readers: the base line of
+# the read projection, and a test of how their cost grows from the larger
+# extract to the planet on this machine.
+stage_planetread() {
+  T "osmium fileinfo" osmium fileinfo -e --no-progress "$PLANET" > /dev/null || return 1
+  T "osmpbf scan" "$MOSAIC" scan-pbf "$PLANET" || return 1
+}
+
+# A region with other mapping habits than the United States, cut from the
+# planet: do the bytes per element of the projection hold there?
+stage_sample() {
+  local d="$WORK/sample" box=${SAMPLE_BOX:-5.8,47.2,15.1,55.1}
+  mkdir -p "$d"
+  T "osmium extract" osmium extract --no-progress --overwrite -s complete_ways -b "$box" \
+    -o "$d/sample.osm.pbf" "$PLANET" || return 1
+  ls -l "$d/sample.osm.pbf"
+  T "mosaic build" "$MOSAIC" build "$d/sample.osm.pbf" "$d/sample.mosaic" --tmp "$d" || return 1
+  "$MOSAIC" stats "$d/sample.mosaic" || return 1
+  T "mosaic check" "$MOSAIC" check "$d/sample.mosaic" "$d/sample.osm.pbf" || return 1
+  "$MOSAIC" rings "$d/sample.mosaic" || return 1
+  T "mosaic scan all" "$MOSAIC" scan "$d/sample.mosaic" || return 1
+  T "osmium fileinfo" osmium fileinfo -e --no-progress "$d/sample.osm.pbf" > /dev/null || return 1
+  rm -rf "$d"
 }
 
 for s in "$@"; do

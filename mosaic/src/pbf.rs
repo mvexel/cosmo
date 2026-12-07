@@ -133,9 +133,18 @@ impl PbfIndex {
         work: impl Fn(&PrimitiveBlock) -> Result<T> + Sync,
         mut consume: impl FnMut(T) -> Result<()>,
     ) -> Result<()> {
+        // A block is a millisecond or two of work. Enough of them under way
+        // that no thread runs dry, and enough results allowed to wait that
+        // one slow block does not stop the rest.
+        let threads = rayon::current_num_threads() as u64;
+        let window = crate::util::Window {
+            active: threads * 4,
+            waiting: threads * 16,
+        };
         crate::util::in_order(
             &self.blobs[range],
-            rayon::current_num_threads() * 4,
+            window,
+            |_| 1,
             |&off| work(&read_block(&self.path, off)?),
             |r| consume(r?),
         )

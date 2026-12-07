@@ -49,8 +49,10 @@ enum Cmd {
         input: PathBuf,
         output: PathBuf,
         /// Zoom of the tiles the input is sorted into before blocks are
-        /// built. Does not change the file; deeper means less memory.
-        #[arg(long, default_value_t = 10)]
+        /// built. Deeper means smaller partitions and less memory, and a
+        /// few more blocks: sparse areas are not gathered into a block
+        /// above this zoom.
+        #[arg(long, default_value_t = 11)]
         part_zoom: u8,
         #[arg(long, default_value_t = 65536)]
         block_weight: u32,

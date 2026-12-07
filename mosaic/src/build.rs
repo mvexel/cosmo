@@ -53,6 +53,8 @@ pub struct BuildReport {
     /// Node index: bytes of the ID set in memory, bytes of the mapped
     /// coordinate file.
     pub node_index: (u64, u64),
+    /// Scratch partitions: how many, and the bytes of the largest.
+    pub partitions: (u64, u64),
     pub blocks: u64,
     pub block_bytes: u64,
     pub frame_bytes: [u64; NFRAMES],
@@ -572,6 +574,11 @@ pub fn encode_items(
     )
 }
 
+thread_local! {
+    /// The block encoder of a pool thread, kept between partitions.
+    static ENCODER: std::cell::RefCell<Option<(i32, Result<Encoder>)>> = const { std::cell::RefCell::new(None) };
+}
+
 struct PartOut {
     blocks: Vec<(Tile, Vec<u8>)>,
     /// For each block of a tile that has several, and each element type in
@@ -585,6 +592,13 @@ struct PartOut {
     frame_raw: [u64; NFRAMES],
 }
 
+/// Scratch bytes from which a partition's blocks are encoded by the pool
+/// instead of by the thread that read it. A thread that waits for the pool
+/// takes other tasks meanwhile, whole partitions among them, and its own
+/// result is late by as long as those take; so only the few partitions
+/// that would otherwise hold one thread for seconds are worth it.
+const PARALLEL_PARTITION: u64 = 16 << 20;
+
 fn build_partition(
     part: Tile,
     chunks: &[(u64, u32)],
@@ -594,9 +608,8 @@ fn build_partition(
     let mut pb = Batch::new();
     spill.load(chunks, &mut pb)?;
     let mut items = items_of(&pb);
-    // Decide the blocks first, then encode them in parallel: partitions
-    // differ in size by orders of magnitude, and a large one would
-    // otherwise hold one thread while the others wait for the next group.
+    let large = chunks.iter().map(|c| c.1 as u64).sum::<u64>() >= PARALLEL_PARTITION;
+    // Decide the blocks first, then encode them.
     let base = items.as_ptr() as usize;
     let mut ranges: Vec<(Tile, usize, usize)> = Vec::new();
     split_tree(
@@ -634,22 +647,34 @@ fn build_partition(
         );
     }
     type Encoded = (Tile, Vec<u8>, [u64; NFRAMES], [u64; NFRAMES]);
-    let encoded: Vec<Result<Encoded>> = ranges
-        .par_iter()
-        .map_init(
-            || Encoder::new(opts.level),
-            |enc, &(t, start, len)| {
-                let enc = enc.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
-                let mut its = items[start..start + len].to_vec();
-                let mut out = Vec::new();
-                encode_items(&pb, &mut its, enc, &mut out)?;
-                let stats = (enc.frame_bytes, enc.frame_raw);
-                enc.frame_bytes = [0; NFRAMES];
-                enc.frame_raw = [0; NFRAMES];
-                Ok((t, out, stats.0, stats.1))
-            },
-        )
-        .collect();
+    let encode =
+        |enc: &mut Result<Encoder>, &(t, start, len): &(Tile, usize, usize)| -> Result<Encoded> {
+            let enc = enc.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut its = items[start..start + len].to_vec();
+            let mut out = Vec::new();
+            encode_items(&pb, &mut its, enc, &mut out)?;
+            let stats = (enc.frame_bytes, enc.frame_raw);
+            enc.frame_bytes = [0; NFRAMES];
+            enc.frame_raw = [0; NFRAMES];
+            Ok((t, out, stats.0, stats.1))
+        };
+    let encoded: Vec<Result<Encoded>> = if large {
+        ranges
+            .par_iter()
+            .map_init(|| Encoder::new(opts.level), encode)
+            .collect()
+    } else {
+        ENCODER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_none_or(|(level, _)| *level != opts.level) {
+                *slot = Some((opts.level, Encoder::new(opts.level)));
+            }
+            let Some((_, enc)) = slot.as_mut() else {
+                return Vec::new();
+            };
+            ranges.iter().map(|r| encode(enc, r)).collect()
+        })
+    };
     let mut po = PartOut {
         blocks: Vec::with_capacity(encoded.len()),
         bounds,
@@ -676,7 +701,6 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
 
     let spill = Spill::create(&opts.tmp, "spill")?;
     let workers = Workers::new(opts.buffer)?;
-    let threads = rayon::current_num_threads();
 
     // Which ways do relations refer to?
     let member_ids: Vec<Vec<i64>> = idx.unordered(idx.rel_range(), |block| {
@@ -793,13 +817,29 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     store.sync = opts.sync;
     // Per element type and tile with several blocks: (first ID, block).
     let mut bounds: [HashMap<Tile, Vec<(i64, Tile)>>; 3] = Default::default();
-    // Two groups of partitions are in memory at a time, so half the threads
-    // to a group; a partition's blocks are encoded by whichever threads are
-    // free. California, 8 threads: 3.8 GB at a group of 4, 4.2 GB at 8, for
-    // one second of wall time.
+    // Partitions differ in size by orders of magnitude and each is read
+    // back by one thread, so they are started by weight, not by count. In
+    // memory a partition is about ten times its scratch bytes while it is
+    // worked on and about once its scratch bytes as finished blocks. The
+    // partitions behind a large one are worked on while it is read; their
+    // blocks wait for it. Both bounds are shares of the buffer budget: they
+    // are about memory, not about any machine's speed.
+    let window = crate::util::Window {
+        active: (opts.buffer as u64 / 8).max(1),
+        waiting: (opts.buffer as u64 / 2).max(1),
+    };
+    rep.partitions = (
+        parts.len() as u64,
+        parts
+            .iter()
+            .map(|p| p.1.iter().map(|c| c.1 as u64).sum::<u64>())
+            .max()
+            .unwrap_or(0),
+    );
     crate::util::in_order(
         &parts,
-        (threads / 2).max(1),
+        window,
+        |(_, chunks)| chunks.iter().map(|c| c.1 as u64).sum(),
         |(part, chunks)| build_partition(*part, chunks, &spill, opts),
         |out| {
             let out = out?;
@@ -913,10 +953,12 @@ impl BuildReport {
                 self.idmap_bytes[ty] as f64 / self.counts[ty].max(1) as f64);
         }
         println!(
-            "temporary: node coordinates {:.1} MiB mapped and node IDs {:.1} MiB in memory, spill {:.1} MiB",
+            "temporary: node coordinates {:.1} MiB mapped and node IDs {:.1} MiB in memory, spill {:.1} MiB in {} partitions, the largest {:.1} MiB",
             mib(self.node_index.1),
             mib(self.node_index.0),
-            mib(self.spill_bytes)
+            mib(self.spill_bytes),
+            self.partitions.0,
+            mib(self.partitions.1)
         );
         println!(
             "file: {:.1} MiB, {:.3}x the input ({:.1} MiB)",

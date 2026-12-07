@@ -11,12 +11,30 @@
 use crate::tile::Tile;
 use crate::varint::{put_i, put_u, Rd};
 use anyhow::{bail, Context, Result};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use xxhash_rust::xxh3::xxh3_64;
+
+thread_local! {
+    /// A page is small, and setting a compressor up costs more than
+    /// deflating one page with it.
+    static PAGE_ZSTD: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+}
+
+fn deflate_page(raw: &[u8]) -> Option<Vec<u8>> {
+    PAGE_ZSTD.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_none() {
+            *c = zstd::bulk::Compressor::new(3).ok();
+        }
+        c.as_mut()?.compress(raw).ok()
+    })
+}
 
 pub const MAGIC: &[u8; 8] = b"MOSAIC03";
 pub const SB_SIZE: u64 = 4096;
@@ -513,7 +531,7 @@ impl Page {
         }
         let mut out = Vec::new();
         if raw.len() >= 64 {
-            if let Ok(c) = zstd::bulk::compress(&raw, 3) {
+            if let Some(c) = deflate_page(&raw) {
                 if c.len() < raw.len() {
                     out.push(1);
                     put_u(&mut out, raw.len() as u64);
@@ -600,35 +618,70 @@ pub struct IdMap {
 /// IDs that never arrive take the home of the ID before them: a lookup of an
 /// ID that does not exist then names a block that does not contain it, which
 /// every caller has to handle anyway, and the map needs no runs for gaps.
+///
+/// Finished pages are encoded by the thread pool, not by the caller: the
+/// caller is the one thread that sees the IDs in order, and encoding its
+/// pages there held a bulk build to the speed of that thread.
 pub struct IdMapBuilder {
     page_no: u32,
     page: Page,
     last: Tile,
     started: bool,
     pub runs: u64,
+    /// Finished pages that have not been handed to the pool yet.
+    pending: Vec<(u32, Page)>,
+    encoded: (
+        Option<mpsc::Sender<Vec<(u32, Vec<u8>)>>>,
+        mpsc::Receiver<Vec<(u32, Vec<u8>)>>,
+    ),
+    /// Every page, in page order, once `finish` has returned.
     pub done: Vec<(u32, Vec<u8>)>,
 }
 
 impl Default for IdMapBuilder {
     fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
         IdMapBuilder {
             page_no: 0,
             page: Page::empty(),
             last: Tile::ABSENT,
             started: false,
             runs: 0,
+            pending: Vec::new(),
+            encoded: (Some(tx), rx),
             done: Vec::new(),
         }
     }
 }
 
 impl IdMapBuilder {
+    /// Pages handed to the pool at a time.
+    const BATCH: usize = 32;
+
     fn flush(&mut self) {
         if self.started {
             let page = std::mem::replace(&mut self.page, Page::empty());
             self.runs += page.runs() as u64;
-            self.done.push((self.page_no, page.encode()));
+            self.pending.push((self.page_no, page));
+            if self.pending.len() >= Self::BATCH {
+                self.hand_over();
+            }
         }
+    }
+
+    fn hand_over(&mut self) {
+        let pages = std::mem::take(&mut self.pending);
+        let Some(tx) = self.encoded.0.clone() else {
+            return;
+        };
+        if pages.is_empty() {
+            return;
+        }
+        rayon::spawn(move || {
+            let out = pages.into_iter().map(|(n, p)| (n, p.encode())).collect();
+            // The receiver is gone if the build failed.
+            let _ = tx.send(out);
+        });
     }
 
     pub fn push(&mut self, id: i64, t: Tile) -> Result<()> {
@@ -659,9 +712,19 @@ impl IdMapBuilder {
         Ok(())
     }
 
+    /// Close the last page and wait for the pool. Must not be called from
+    /// a thread of the pool.
     pub fn finish(&mut self) {
         self.flush();
         self.started = false;
+        self.hand_over();
+        // Every sender but the ones the pool holds is gone after this, so
+        // the loop ends when the last batch has arrived.
+        self.encoded.0 = None;
+        while let Ok(batch) = self.encoded.1.recv() {
+            self.done.extend(batch);
+        }
+        self.done.sort_unstable_by_key(|p| p.0);
     }
 }
 
