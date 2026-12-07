@@ -4,11 +4,13 @@ use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Change {
     /// 0 node, 1 way, 2 relation.
     pub kind: u8,
@@ -264,6 +266,36 @@ pub fn read(path: &Path) -> Result<Vec<Change>> {
         buf.clear();
     }
     Ok(out)
+}
+
+/// The newest version of every element in a change file (version, then
+/// timestamp, then position in the file), ordered by type and ID.
+pub fn latest(changes: &[Change]) -> Vec<&Change> {
+    let mut best: HashMap<(u8, i64), usize> = HashMap::with_capacity(changes.len());
+    for (i, c) in changes.iter().enumerate() {
+        match best.entry((c.kind, c.id)) {
+            Entry::Occupied(mut e) => {
+                let o = &changes[*e.get()];
+                if (c.version, c.ts) >= (o.version, o.ts) {
+                    e.insert(i);
+                }
+            }
+            Entry::Vacant(e) => {
+                e.insert(i);
+            }
+        }
+    }
+    let mut v: Vec<&Change> = best.into_values().map(|i| &changes[i]).collect();
+    v.sort_unstable_by_key(|c| (c.kind, c.id));
+    v
+}
+
+/// Write changes to a gzip-compressed osmChange file.
+pub fn write_gz(path: &Path, changes: &[Change]) -> Result<()> {
+    let f = File::create(path).with_context(|| format!("create {}", path.display()))?;
+    let mut gz = flate2::write::GzEncoder::new(f, flate2::Compression::new(1));
+    write(&mut gz, changes)?;
+    gz.finish().context("finish gzip")?.flush().context("flush")
 }
 
 fn esc(s: &str, out: &mut String) {

@@ -361,10 +361,21 @@ impl Batch {
         Tile::of_point(self.n_lon[row as usize], self.n_lat[row as usize], ZMAX)
     }
     pub fn way_home(&self, row: u32) -> Tile {
-        Tile::home_of_bbox(&self.way_bbox(row))
+        Tile::home_of(&self.way_bbox(row), self.w_id[row as usize])
     }
     pub fn rel_home(&self, row: u32) -> Tile {
-        Tile::home_of_bbox(&self.rel_bbox(row))
+        Tile::home_of(&self.rel_bbox(row), self.r_id[row as usize])
+    }
+
+    /// Whether member `m` carries at least one coordinate. A member that
+    /// does not cannot be found from a position, so it is listed in the
+    /// file's table of dangling references.
+    pub fn member_has_geom(&self, m: usize) -> bool {
+        self.g_lon[self.m_geom[m].range()].iter().any(|&x| x != NO_COORD)
+    }
+
+    pub fn rel_rings(&self, row: u32) -> &[u32] {
+        &self.ring[self.r_ring[row as usize].range()]
     }
 
     /// Estimated stored bytes of a row; block sizes are bounded in this unit.

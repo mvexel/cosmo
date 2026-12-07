@@ -10,51 +10,49 @@
 //! those tiles are scanned (only their ref or member columns are inflated)
 //! and the hits are patched.
 //!
-//! Changed blocks are re-encoded and written to free space; the commit then
-//! switches the superblock. A block that outgrows twice the size bound is
-//! split by the same rule the bulk build uses.
+//! The spatial search cannot find a reference that has no coordinates: a way
+//! node or relation member that is not in the file. Those are listed in the
+//! file's table of dangling references and looked up there when the element
+//! arrives.
+//!
+//! A change is applied unless the file holds a newer version of the element
+//! (version, then timestamp), which is the rule `osmium apply-changes`
+//! follows. Changed blocks are re-encoded and written to free space; the
+//! commit then switches the superblock. A block that outgrows twice the size
+//! bound is split by the same rule the bulk build uses.
 
 use crate::batch::{first_valid, Batch, Intern, Meta, MEMBER_NODE, MEMBER_REL, MEMBER_WAY};
 use crate::block::{Decoder, Encoder, M_ALL, M_R, M_REFS, M_W};
-use crate::build::{encode_items, items_of_rows, split_tree};
-use crate::osc::Change;
+use crate::build::{encode_items, items_of_rows, split_tree, Item};
+use crate::osc::{self, Change};
 use crate::rings;
 use crate::store::{Store, NODE, REL, WAY};
-use crate::tile::{homes_containing, BBox, Tile, NO_COORD, ZMAX};
+use crate::tile::{homes_containing, Tile, NO_COORD, ZMAX};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-#[derive(Clone, Default)]
-pub struct ApplyOpts {
-    /// Apply node changes only inside this box (plus nodes already in the
-    /// file). For keeping a regional file current from planet diffs.
-    pub region: Option<BBox>,
-    /// The file is not a full planet: a way is kept only while all its nodes
-    /// are in the file, a new relation only if one of its members is.
-    pub extract: bool,
-}
-
 #[derive(Default, Clone, Debug)]
 pub struct ApplyStats {
+    /// Element versions in the input, by type.
     pub changes: [u64; 3],
     pub applied: [u64; 3],
+    /// Not applied: older than the file's version, or a delete of an element
+    /// the file does not hold.
     pub skipped: [u64; 3],
-    pub ways_dropped: u64,
     pub moved_nodes: u64,
     pub ways_patched: u64,
     pub rels_patched: u64,
     pub blocks_loaded: u64,
-    pub blocks_scanned: u64,
     pub bytes_loaded: u64,
+    pub blocks_scanned: u64,
+    pub bytes_scanned: u64,
     pub blocks_written: u64,
     pub splits: u64,
     pub block_bytes_written: u64,
     pub idmap_bytes_written: u64,
     pub table_bytes_written: u64,
-    pub full_scans: u64,
-    pub t_parse: f64,
     pub t_nodes: f64,
     pub t_ways: f64,
     pub t_rels: f64,
@@ -62,6 +60,8 @@ pub struct ApplyStats {
     pub t_commit: f64,
 }
 
+/// A decoded block being edited. Rows are appended to the batch; `rows`
+/// lists the live ones by element ID.
 pub struct EditBlock {
     pub batch: Batch,
     pub rows: [Vec<u32>; 3],
@@ -127,42 +127,49 @@ impl EditBlock {
 
 type Coords = (Vec<i32>, Vec<i32>);
 
+/// Whether the file's version of an element is newer than a change.
+fn newer(old: Meta, c: &Change) -> bool {
+    (old.version, old.ts) > (c.version, c.ts)
+}
+
 pub struct Applier<'a> {
     store: &'a mut Store,
-    opts: ApplyOpts,
     blocks: HashMap<Tile, EditBlock>,
     dec: Decoder,
     scratch: Batch,
-    /// Nodes this diff touched: new position, or `None` if deleted.
+    /// Nodes this diff wrote: new position, or `None` if deleted.
     node_now: HashMap<i64, Option<(i32, i32)>>,
     /// Old position of nodes that moved or were deleted.
     node_was: HashMap<i64, (i32, i32)>,
-    /// Ways this diff touched: new coordinates, or `None` if deleted.
+    /// Nodes that are new to the file, moved or were deleted.
+    geom_nodes: HashSet<i64>,
+    /// Ways this diff wrote or patched: new coordinates, or `None` if
+    /// deleted.
     way_now: HashMap<i64, Option<Coords>>,
     /// One old vertex of every way whose geometry changed or that is gone.
     way_was: HashMap<i64, (i32, i32)>,
-    appeared: [Vec<i64>; 2],
+    /// Ways that are new to the file, changed geometry or were deleted.
+    geom_ways: HashSet<i64>,
+    /// Relations this diff wrote.
+    own_rels: HashSet<i64>,
     pub stats: ApplyStats,
-    pub log: Vec<Change>,
-    keep_log: bool,
 }
 
 impl<'a> Applier<'a> {
-    pub fn new(store: &'a mut Store, opts: ApplyOpts, keep_log: bool) -> Result<Self> {
+    pub fn new(store: &'a mut Store) -> Result<Self> {
         Ok(Applier {
             store,
-            opts,
             blocks: HashMap::new(),
             dec: Decoder::new()?,
             scratch: Batch::new(),
             node_now: HashMap::new(),
             node_was: HashMap::new(),
+            geom_nodes: HashSet::new(),
             way_now: HashMap::new(),
             way_was: HashMap::new(),
-            appeared: [Vec::new(), Vec::new()],
+            geom_ways: HashSet::new(),
+            own_rels: HashSet::new(),
             stats: ApplyStats::default(),
-            log: Vec::new(),
-            keep_log,
         })
     }
 
@@ -224,14 +231,7 @@ impl<'a> Applier<'a> {
         }
     }
 
-    fn note(&mut self, c: &Change) {
-        self.stats.applied[c.kind as usize] += 1;
-        if self.keep_log {
-            self.log.push(c.clone());
-        }
-    }
-
-    fn resolve_node(&mut self, id: i64) -> Result<Option<(i32, i32)>> {
+    fn node_pos(&mut self, id: i64) -> Result<Option<(i32, i32)>> {
         if let Some(n) = self.node_now.get(&id) {
             return Ok(*n);
         }
@@ -244,7 +244,7 @@ impl<'a> Applier<'a> {
         })
     }
 
-    fn resolve_way(&mut self, id: i64) -> Result<Option<Coords>> {
+    fn way_coords(&mut self, id: i64) -> Result<Option<Coords>> {
         if let Some(w) = self.way_now.get(&id) {
             return Ok(w.clone());
         }
@@ -257,33 +257,40 @@ impl<'a> Applier<'a> {
         })
     }
 
+    // ---- nodes -------------------------------------------------------------
+
     fn apply_node(&mut self, c: &Change) -> Result<()> {
         let old = match self.locate(NODE, c.id)? {
             Some((root, row)) => {
                 let b = &self.blocks[&root].batch;
-                Some((root, b.n_lon[row as usize], b.n_lat[row as usize]))
+                let r = row as usize;
+                Some((root, b.n_lon[r], b.n_lat[r], b.n_meta[r]))
             }
             None => None,
         };
-        if old.is_none() {
-            let outside = self
-                .opts
-                .region
-                .is_some_and(|r| !r.contains(c.lon, c.lat));
-            if c.delete || outside {
-                self.stats.skipped[0] += 1;
+        match old {
+            Some((_, _, _, m)) if newer(m, c) => {
+                self.stats.skipped[NODE] += 1;
                 return Ok(());
             }
+            None if c.delete => {
+                self.stats.skipped[NODE] += 1;
+                return Ok(());
+            }
+            _ => {}
         }
-        self.note(c);
-        if let Some((root, lon, lat)) = old {
+        self.stats.applied[NODE] += 1;
+        if let Some((root, lon, lat, _)) = old {
             if let Some(b) = self.blocks.get_mut(&root) {
                 b.remove(NODE, c.id);
             }
             if c.delete || (lon, lat) != (c.lon, c.lat) {
                 self.node_was.insert(c.id, (lon, lat));
+                self.geom_nodes.insert(c.id);
                 self.stats.moved_nodes += 1;
             }
+        } else {
+            self.geom_nodes.insert(c.id);
         }
         if c.delete {
             self.node_now.insert(c.id, None);
@@ -292,9 +299,6 @@ impl<'a> Applier<'a> {
         }
         if old.is_none() {
             self.store.sb.counts[NODE] += 1;
-            if c.version > 1 {
-                self.appeared[0].push(c.id);
-            }
         }
         self.scratch.clear();
         let meta = self.meta(c);
@@ -310,78 +314,87 @@ impl<'a> Applier<'a> {
         Ok(())
     }
 
-    /// Remove a way and remember where it was, for the relations that
-    /// carry its geometry.
-    fn drop_way(&mut self, id: i64, root: Tile, row: u32) {
-        if let Some(b) = self.blocks.get_mut(&root) {
-            if let Some(p) = first_valid(b.batch.way_lons(row), b.batch.way_lats(row)) {
+    // ---- ways --------------------------------------------------------------
+
+    /// Take a way's row out of its block: remember one old vertex for the
+    /// relations that carry its geometry, and drop its dangling references.
+    fn unlink_way(&mut self, id: i64, root: Tile, row: u32, geometry_changes: bool) -> Result<()> {
+        let blk = self.blocks.get_mut(&root).context("block cache")?;
+        let b = &blk.batch;
+        if geometry_changes {
+            if let Some(p) = first_valid(b.way_lons(row), b.way_lats(row)) {
                 self.way_was.insert(id, p);
             }
-            b.remove(WAY, id);
+            self.geom_ways.insert(id);
         }
-        self.way_now.insert(id, None);
-        self.store.sb.counts[WAY] -= 1;
+        let span = b.w_ref[row as usize].range();
+        for i in span {
+            if b.wr_lon[i] == NO_COORD {
+                self.store.dangling_remove(NODE, b.wr_id[i], WAY, id);
+            }
+        }
+        blk.remove(WAY, id);
+        Ok(())
     }
 
     fn apply_way(&mut self, c: &Change) -> Result<()> {
         let old = self.locate(WAY, c.id)?;
+        match old {
+            Some((root, row)) if newer(self.blocks[&root].batch.w_meta[row as usize], c) => {
+                self.stats.skipped[WAY] += 1;
+                return Ok(());
+            }
+            None if c.delete => {
+                self.stats.skipped[WAY] += 1;
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.stats.applied[WAY] += 1;
         if c.delete {
-            match old {
-                Some((root, row)) => {
-                    self.note(c);
-                    self.drop_way(c.id, root, row);
-                }
-                None => self.stats.skipped[1] += 1,
+            if let Some((root, row)) = old {
+                self.unlink_way(c.id, root, row, true)?;
             }
+            self.way_now.insert(c.id, None);
+            self.store.sb.counts[WAY] -= 1;
             return Ok(());
         }
+        // Coordinates: from this diff's nodes, else from the way as it was
+        // (its coordinates are current for every node this diff did not
+        // touch), else from the node.
+        let known: HashMap<i64, (i32, i32)> = match old {
+            Some((root, row)) => {
+                let b = &self.blocks[&root].batch;
+                b.w_ref[row as usize]
+                    .range()
+                    .filter(|&i| b.wr_lon[i] != NO_COORD)
+                    .map(|i| (b.wr_id[i], (b.wr_lon[i], b.wr_lat[i])))
+                    .collect()
+            }
+            None => HashMap::new(),
+        };
         let (mut lons, mut lats) = (Vec::with_capacity(c.refs.len()), Vec::with_capacity(c.refs.len()));
-        let mut complete = true;
         for &r in &c.refs {
-            match self.resolve_node(r)? {
-                Some((x, y)) => {
-                    lons.push(x);
-                    lats.push(y);
-                }
-                None => {
-                    complete = false;
-                    lons.push(NO_COORD);
-                    lats.push(NO_COORD);
-                }
-            }
+            let p = match self.node_now.get(&r) {
+                Some(n) => *n,
+                None => match known.get(&r) {
+                    Some(p) => Some(*p),
+                    None => self.node_pos(r)?,
+                },
+            };
+            let (x, y) = p.unwrap_or((NO_COORD, NO_COORD));
+            lons.push(x);
+            lats.push(y);
         }
-        if !complete && self.opts.extract {
-            // A way that leaves the part of the world this file holds.
-            match old {
-                Some((root, row)) => {
-                    let mut gone = c.clone();
-                    gone.delete = true;
-                    gone.refs.clear();
-                    gone.tags.clear();
-                    self.note(&gone);
-                    // (The log entry carries the version that would have
-                    // been written, so it sorts after everything before it.)
-                    self.stats.ways_dropped += 1;
-                    self.drop_way(c.id, root, row);
-                }
-                None => self.stats.skipped[1] += 1,
+        match old {
+            Some((root, row)) => {
+                let b = &self.blocks[&root].batch;
+                let same = b.way_lons(row) == lons.as_slice() && b.way_lats(row) == lats.as_slice();
+                self.unlink_way(c.id, root, row, !same)?;
             }
-            return Ok(());
-        }
-        self.note(c);
-        if let Some((root, row)) = old {
-            let b = self.blocks.get_mut(&root).context("block cache")?;
-            let same = b.batch.way_lons(row) == lons.as_slice() && b.batch.way_lats(row) == lats.as_slice();
-            if !same {
-                if let Some(p) = first_valid(b.batch.way_lons(row), b.batch.way_lats(row)) {
-                    self.way_was.insert(c.id, p);
-                }
-            }
-            b.remove(WAY, c.id);
-        } else {
-            self.store.sb.counts[WAY] += 1;
-            if c.version > 1 {
-                self.appeared[1].push(c.id);
+            None => {
+                self.store.sb.counts[WAY] += 1;
+                self.geom_ways.insert(c.id);
             }
         }
         self.scratch.clear();
@@ -394,6 +407,9 @@ impl<'a> Applier<'a> {
         }
         for i in 0..c.refs.len() {
             self.scratch.push_way_ref(c.refs[i], lons[i], lats[i]);
+            if lons[i] == NO_COORD {
+                self.store.dangling_insert(NODE, c.refs[i], WAY, c.id);
+            }
         }
         let root = self.store.dir.root_of(self.scratch.way_home(0));
         self.insert_scratch(WAY, root, old.map(|o| o.0))?;
@@ -408,20 +424,22 @@ impl<'a> Applier<'a> {
         for (lon, lat) in points {
             homes_containing(lon, lat, |t| {
                 if homes.insert(t) {
-                    roots.insert(self.store.dir.root_of(t));
+                    let r = self.store.dir.root_of(t);
+                    if self.store.dir.get(r).is_some() || self.blocks.contains_key(&r) {
+                        roots.insert(r);
+                    }
                 }
             });
         }
         roots.into_iter().collect()
     }
 
-    /// Ways, outside this diff's own way changes, that use a moved node.
+    /// Ways, outside this diff's own way changes, that use a node whose
+    /// position changed.
     fn patch_ways(&mut self) -> Result<()> {
-        if self.node_was.is_empty() {
-            return Ok(());
-        }
+        let mut hits: HashSet<(Tile, i64)> = HashSet::new();
+        // By position: ways that hold the old coordinates of a node.
         let roots = self.roots_around(self.node_was.values().copied());
-        let mut hits: Vec<(Tile, i64)> = Vec::new();
         let mut cold: Vec<Tile> = Vec::new();
         for root in roots {
             match self.blocks.get(&root) {
@@ -431,7 +449,7 @@ impl<'a> Applier<'a> {
                         if !self.way_now.contains_key(&id)
                             && b.batch.way_refs(row).iter().any(|r| self.node_was.contains_key(r))
                         {
-                            hits.push((root, id));
+                            hits.insert((root, id));
                         }
                     }
                 }
@@ -440,13 +458,13 @@ impl<'a> Applier<'a> {
         }
         self.stats.blocks_scanned += cold.len() as u64;
         let (store, was, now) = (&*self.store, &self.node_was, &self.way_now);
-        let found: Vec<Result<Vec<(Tile, i64)>>> = cold
+        let found: Vec<Result<(u64, Vec<(Tile, i64)>)>> = cold
             .par_iter()
             .map_init(
                 || (Decoder::new(), Batch::new()),
                 |(dec, b), &root| {
                     let Some(ext) = store.dir.get(root) else {
-                        return Ok(Vec::new());
+                        return Ok((0, Vec::new()));
                     };
                     let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                     b.clear();
@@ -458,13 +476,29 @@ impl<'a> Applier<'a> {
                             v.push((root, id));
                         }
                     }
-                    Ok(v)
+                    Ok((ext.len as u64, v))
                 },
             )
             .collect();
         for f in found {
-            hits.extend(f?);
+            let (bytes, v) = f?;
+            self.stats.bytes_scanned += bytes;
+            hits.extend(v);
         }
+        // By the table: ways that were waiting for a node.
+        let waiting: Vec<i64> = self
+            .geom_nodes
+            .iter()
+            .flat_map(|&n| self.store.referrers_of(NODE, n))
+            .filter(|&(ty, id)| ty == WAY && !self.way_now.contains_key(&id))
+            .map(|(_, id)| id)
+            .collect();
+        for id in waiting {
+            if let Some((root, _)) = self.locate(WAY, id)? {
+                hits.insert((root, id));
+            }
+        }
+
         for (root, id) in hits {
             let Some(row) = self.load(root)?.find(WAY, id) else {
                 continue;
@@ -474,38 +508,25 @@ impl<'a> Applier<'a> {
             if let Some(p) = first_valid(&blk.batch.wr_lon[span.clone()], &blk.batch.wr_lat[span.clone()]) {
                 self.way_was.insert(id, p);
             }
-            let mut missing = false;
             for i in span.clone() {
-                if let Some(n) = self.node_now.get(&blk.batch.wr_id[i]) {
-                    let (x, y) = n.unwrap_or((NO_COORD, NO_COORD));
-                    missing |= n.is_none();
-                    blk.batch.wr_lon[i] = x;
-                    blk.batch.wr_lat[i] = y;
+                let n = blk.batch.wr_id[i];
+                if let Some(now) = self.node_now.get(&n) {
+                    match now {
+                        Some((x, y)) => {
+                            blk.batch.wr_lon[i] = *x;
+                            blk.batch.wr_lat[i] = *y;
+                            self.store.dangling_remove(NODE, n, WAY, id);
+                        }
+                        None => {
+                            blk.batch.wr_lon[i] = NO_COORD;
+                            blk.batch.wr_lat[i] = NO_COORD;
+                            self.store.dangling_insert(NODE, n, WAY, id);
+                        }
+                    }
                 }
             }
             blk.dirty = true;
             self.stats.ways_patched += 1;
-            if missing && self.opts.extract {
-                let mut gone = Change {
-                    kind: 1,
-                    id,
-                    delete: true,
-                    ..Default::default()
-                };
-                let m = blk.batch.w_meta[row as usize];
-                // One second later than the version it removes, so that a
-                // tool that orders changes by version and time applies it
-                // last.
-                gone.version = m.version;
-                gone.ts = m.ts + 1;
-                gone.cs = m.cs;
-                gone.uid = m.uid;
-                gone.user = String::from_utf8_lossy(blk.batch.strings.get(m.user)).into_owned();
-                self.note(&gone);
-                self.stats.ways_dropped += 1;
-                self.drop_way(id, root, row);
-                continue;
-            }
             let coords = (
                 blk.batch.wr_lon[span.clone()].to_vec(),
                 blk.batch.wr_lat[span].to_vec(),
@@ -514,6 +535,7 @@ impl<'a> Applier<'a> {
             if new_root != root {
                 self.move_row(WAY, id, root, new_root)?;
             }
+            self.geom_ways.insert(id);
             self.way_now.insert(id, Some(coords));
         }
         Ok(())
@@ -538,78 +560,106 @@ impl<'a> Applier<'a> {
         self.store.idmap_set(ty, id, to)
     }
 
-    fn relrel_of(&mut self, root: Tile, row: u32, id: i64, insert: bool) {
-        let b = &self.blocks[&root].batch;
-        let children: Vec<i64> = b.r_mem[row as usize]
-            .range()
-            .filter(|&m| b.m_type[m] == MEMBER_REL)
-            .map(|m| b.m_ref[m])
-            .collect();
-        for c in children {
-            if insert {
-                self.store.relrel_insert(c, id);
-            } else {
-                self.store.relrel_remove(c, id);
+    // ---- relations ---------------------------------------------------------
+
+    /// Take a relation's row out of its block and drop what the tables hold
+    /// about its members.
+    fn unlink_rel(&mut self, id: i64, root: Tile, row: u32) -> Result<()> {
+        let blk = self.blocks.get_mut(&root).context("block cache")?;
+        let b = &blk.batch;
+        for m in b.r_mem[row as usize].range() {
+            match b.m_type[m] {
+                MEMBER_REL => self.store.relrel_remove(b.m_ref[m], id),
+                ty => self.store.dangling_remove(ty as usize, b.m_ref[m], REL, id),
             }
         }
+        blk.remove(REL, id);
+        Ok(())
+    }
+
+    /// Finish the relation in the scratch batch (tables, rings) and store
+    /// it.
+    fn store_rel(&mut self, old_root: Option<Tile>) -> Result<()> {
+        let id = self.scratch.r_id[0];
+        for m in self.scratch.r_mem[0].range() {
+            let (ty, mid) = (self.scratch.m_type[m], self.scratch.m_ref[m]);
+            if ty == MEMBER_REL {
+                self.store.relrel_insert(mid, id);
+            } else if !self.scratch.member_has_geom(m) {
+                self.store.dangling_insert(ty as usize, mid, REL, id);
+            }
+        }
+        if rings::is_area_relation(&self.scratch, 0) {
+            let words = rings::assemble(&self.scratch, 0);
+            self.scratch.set_rings(&words);
+        }
+        let root = self.store.dir.root_of(self.scratch.rel_home(0));
+        self.insert_scratch(REL, root, old_root)
+    }
+
+    /// Coordinates of a relation member: from this diff, else from the
+    /// relation as it was, else from the member itself.
+    fn member_geom(&mut self, ty: u8, id: i64, known: &HashMap<(u8, i64), Coords>) -> Result<Coords> {
+        let fresh = match ty {
+            MEMBER_NODE => self.node_now.get(&id).map(|n| n.map(|(x, y)| (vec![x], vec![y]))),
+            MEMBER_WAY => self.way_now.get(&id).cloned(),
+            _ => return Ok((Vec::new(), Vec::new())),
+        };
+        if let Some(g) = fresh {
+            return Ok(g.unwrap_or_default());
+        }
+        if let Some(g) = known.get(&(ty, id)) {
+            return Ok(g.clone());
+        }
+        Ok(match ty {
+            MEMBER_NODE => self.node_pos(id)?.map(|(x, y)| (vec![x], vec![y])),
+            _ => self.way_coords(id)?,
+        }
+        .unwrap_or_default())
     }
 
     fn apply_rel(&mut self, c: &Change) -> Result<()> {
         let old = self.locate(REL, c.id)?;
+        match old {
+            Some((root, row)) if newer(self.blocks[&root].batch.r_meta[row as usize], c) => {
+                self.stats.skipped[REL] += 1;
+                return Ok(());
+            }
+            None if c.delete => {
+                self.stats.skipped[REL] += 1;
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.stats.applied[REL] += 1;
+        self.own_rels.insert(c.id);
         if c.delete {
-            match old {
-                Some((root, row)) => {
-                    self.note(c);
-                    self.relrel_of(root, row, c.id, false);
-                    if let Some(b) = self.blocks.get_mut(&root) {
-                        b.remove(REL, c.id);
-                    }
-                    self.store.sb.counts[REL] -= 1;
-                }
-                None => self.stats.skipped[2] += 1,
+            if let Some((root, row)) = old {
+                self.unlink_rel(c.id, root, row)?;
             }
+            self.store.sb.counts[REL] -= 1;
             return Ok(());
         }
-        // Member geometry, resolved before anything is written.
-        let mut geoms: Vec<Coords> = Vec::with_capacity(c.members.len());
-        let mut any = false;
-        for (ty, id, _) in &c.members {
-            let g = match *ty {
-                MEMBER_NODE => match self.resolve_node(*id)? {
-                    Some((x, y)) => {
-                        any = true;
-                        (vec![x], vec![y])
-                    }
-                    None => (Vec::new(), Vec::new()),
-                },
-                MEMBER_WAY => match self.resolve_way(*id)? {
-                    Some(g) => {
-                        any = true;
-                        g
-                    }
-                    None => (Vec::new(), Vec::new()),
-                },
-                _ => {
-                    if !any && old.is_none() && self.opts.extract {
-                        any |= self.locate(REL, *id)?.is_some();
-                    }
-                    (Vec::new(), Vec::new())
-                }
-            };
-            geoms.push(g);
-        }
-        if old.is_none() && self.opts.extract && !any {
-            self.stats.skipped[2] += 1;
-            return Ok(());
-        }
-        self.note(c);
+        // Member geometry the relation already holds. A member without a
+        // located vertex is not taken from here: it may be in the file by
+        // now.
+        let mut known: HashMap<(u8, i64), Coords> = HashMap::new();
         if let Some((root, row)) = old {
-            self.relrel_of(root, row, c.id, false);
-            if let Some(b) = self.blocks.get_mut(&root) {
-                b.remove(REL, c.id);
+            let b = &self.blocks[&root].batch;
+            for m in b.r_mem[row as usize].range() {
+                if b.m_type[m] != MEMBER_REL && b.member_has_geom(m) {
+                    let g = b.m_geom[m].range();
+                    known.insert((b.m_type[m], b.m_ref[m]), (b.g_lon[g.clone()].to_vec(), b.g_lat[g].to_vec()));
+                }
             }
-        } else {
-            self.store.sb.counts[REL] += 1;
+        }
+        let mut geoms: Vec<Coords> = Vec::with_capacity(c.members.len());
+        for (ty, id, _) in &c.members {
+            geoms.push(self.member_geom(*ty, *id, &known)?);
+        }
+        match old {
+            Some((root, row)) => self.unlink_rel(c.id, root, row)?,
+            None => self.store.sb.counts[REL] += 1,
         }
         self.scratch.clear();
         let meta = self.meta(c);
@@ -625,16 +675,8 @@ impl<'a> Applier<'a> {
             for i in 0..g.0.len() {
                 self.scratch.push_member_coord(g.0[i], g.1[i]);
             }
-            if *ty == MEMBER_REL {
-                self.store.relrel_insert(*id, c.id);
-            }
         }
-        if rings::is_area_relation(&self.scratch, 0) {
-            let words = rings::assemble(&self.scratch, 0);
-            self.scratch.set_rings(&words);
-        }
-        let root = self.store.dir.root_of(self.scratch.rel_home(0));
-        self.insert_scratch(REL, root, old.map(|o| o.0))
+        self.store_rel(old.map(|o| o.0))
     }
 
     /// Rebuild a relation whose member geometry is out of date.
@@ -681,49 +723,25 @@ impl<'a> Applier<'a> {
                 }
             }
         }
-        if rings::is_area_relation(&scratch, 0) {
-            let words = rings::assemble(&scratch, 0);
-            scratch.set_rings(&words);
-        }
-        let new_root = self.store.dir.root_of(scratch.rel_home(0));
         self.scratch = scratch;
-        if let Some(b) = self.blocks.get_mut(&root) {
-            b.remove(REL, id);
-        }
+        self.unlink_rel(id, root, row)?;
         self.stats.rels_patched += 1;
-        self.insert_scratch(REL, new_root, Some(root))
+        self.store_rel(Some(root))
     }
 
     /// Relations, outside this diff's own relation changes, that carry the
-    /// geometry of a changed way or a moved node.
-    fn patch_rels(&mut self, own: &HashSet<i64>) -> Result<()> {
-        let scan_all = self.opts.extract && (!self.appeared[0].is_empty() || !self.appeared[1].is_empty());
-        if self.node_was.is_empty() && self.way_was.is_empty() && !scan_all {
-            return Ok(());
-        }
-        let roots: Vec<Tile> = if scan_all {
-            // An element that entered the file may be a member of a relation
-            // that was here before it; no position leads to those.
-            self.stats.full_scans += 1;
-            self.store.dir.iter().map(|d| d.0).collect()
-        } else {
-            self.roots_around(self.node_was.values().chain(self.way_was.values()).copied())
-        };
-        // Members whose geometry differs from what relations hold: moved or
-        // deleted nodes, changed or deleted ways, and anything that entered
-        // the file. A way that was re-uploaded with the same coordinates is
-        // not among them.
-        let new_nodes: HashSet<i64> = self.appeared[0].iter().copied().collect();
-        let new_ways: HashSet<i64> = self.appeared[1].iter().copied().collect();
-        let (nodes, ways) = (&self.node_was, &self.way_was);
+    /// geometry of a node or way whose geometry changed.
+    fn patch_rels(&mut self) -> Result<()> {
+        let mut hits: HashSet<(Tile, i64)> = HashSet::new();
+        let roots = self.roots_around(self.node_was.values().chain(self.way_was.values()).copied());
+        let (nodes, ways, own) = (&self.geom_nodes, &self.geom_ways, &self.own_rels);
         let wanted = |b: &Batch, row: u32| {
             b.r_mem[row as usize].range().any(|m| match b.m_type[m] {
-                MEMBER_WAY => ways.contains_key(&b.m_ref[m]) || new_ways.contains(&b.m_ref[m]),
-                MEMBER_NODE => nodes.contains_key(&b.m_ref[m]) || new_nodes.contains(&b.m_ref[m]),
+                MEMBER_WAY => ways.contains(&b.m_ref[m]),
+                MEMBER_NODE => nodes.contains(&b.m_ref[m]),
                 _ => false,
             })
         };
-        let mut hits: Vec<(Tile, i64)> = Vec::new();
         let mut cold: Vec<Tile> = Vec::new();
         for root in roots {
             match self.blocks.get(&root) {
@@ -731,7 +749,7 @@ impl<'a> Applier<'a> {
                     for &row in &b.rows[REL] {
                         let id = b.batch.r_id[row as usize];
                         if !own.contains(&id) && wanted(&b.batch, row) {
-                            hits.push((root, id));
+                            hits.insert((root, id));
                         }
                     }
                 }
@@ -740,13 +758,13 @@ impl<'a> Applier<'a> {
         }
         self.stats.blocks_scanned += cold.len() as u64;
         let store = &*self.store;
-        let found: Vec<Result<Vec<(Tile, i64)>>> = cold
+        let found: Vec<Result<(u64, Vec<(Tile, i64)>)>> = cold
             .par_iter()
             .map_init(
                 || (Decoder::new(), Batch::new()),
                 |(dec, b), &root| {
                     let Some(ext) = store.dir.get(root) else {
-                        return Ok(Vec::new());
+                        return Ok((0, Vec::new()));
                     };
                     let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                     b.clear();
@@ -758,18 +776,39 @@ impl<'a> Applier<'a> {
                             v.push((root, id));
                         }
                     }
-                    Ok(v)
+                    Ok((ext.len as u64, v))
                 },
             )
             .collect();
         for f in found {
-            hits.extend(f?);
+            let (bytes, v) = f?;
+            self.stats.bytes_scanned += bytes;
+            hits.extend(v);
+        }
+        // By the table: relations that were waiting for a member.
+        let mut waiting: Vec<i64> = Vec::new();
+        for (ty, set) in [(NODE, &self.geom_nodes), (WAY, &self.geom_ways)] {
+            for &m in set {
+                waiting.extend(
+                    self.store
+                        .referrers_of(ty, m)
+                        .filter(|&(rt, id)| rt == REL && !self.own_rels.contains(&id))
+                        .map(|(_, id)| id),
+                );
+            }
+        }
+        for id in waiting {
+            if let Some((root, _)) = self.locate(REL, id)? {
+                hits.insert((root, id));
+            }
         }
         for (root, id) in hits {
             self.patch_rel(root, id)?;
         }
         Ok(())
     }
+
+    // ---- writing -----------------------------------------------------------
 
     /// Re-encode the changed blocks, splitting the ones that grew too large,
     /// and write them to free space.
@@ -790,7 +829,7 @@ impl<'a> Applier<'a> {
                     let mut items = items_of_rows(b, &blk.rows[0], &blk.rows[1], &blk.rows[2]);
                     let total: u64 = items.iter().map(|i| i.w as u64).sum();
                     let mut out: Out = Vec::new();
-                    let mut emit = |t: Tile, its: &mut [crate::build::Item]| -> Result<()> {
+                    let mut emit = |t: Tile, its: &mut [Item]| -> Result<()> {
                         let mut bytes = Vec::new();
                         encode_items(b, its, enc, &mut bytes)?;
                         let ids = if t == *root {
@@ -852,50 +891,43 @@ impl<'a> Applier<'a> {
     /// Apply one osmChange document and commit.
     pub fn apply(&mut self, changes: &[Change]) -> Result<()> {
         let t0 = Instant::now();
-        // Within a file the last version of an element wins.
-        let mut last: HashMap<(u8, i64), usize> = HashMap::with_capacity(changes.len());
-        for (i, c) in changes.iter().enumerate() {
+        for c in changes {
             self.stats.changes[c.kind as usize] += 1;
-            last.insert((c.kind, c.id), i);
         }
-        let mut order: Vec<usize> = last.into_values().collect();
-        order.sort_unstable();
+        // Within a file the newest version of an element wins.
+        let latest = osc::latest(changes);
         let written0 = self.store.written;
 
-        for &i in &order {
-            if changes[i].kind == 0 {
-                self.apply_node(&changes[i])?;
-            }
+        for c in latest.iter().filter(|c| c.kind == 0) {
+            self.apply_node(c)?;
         }
         let t1 = Instant::now();
-        for &i in &order {
-            if changes[i].kind == 1 {
-                self.apply_way(&changes[i])?;
-            }
+        for c in latest.iter().filter(|c| c.kind == 1) {
+            self.apply_way(c)?;
         }
         self.patch_ways()?;
         let t2 = Instant::now();
-        let mut own: HashSet<i64> = HashSet::new();
-        for &i in &order {
-            if changes[i].kind == 2 {
-                own.insert(changes[i].id);
-                self.apply_rel(&changes[i])?;
-            }
+        for c in latest.iter().filter(|c| c.kind == 2) {
+            self.apply_rel(c)?;
         }
-        self.patch_rels(&own)?;
+        self.patch_rels()?;
         let t3 = Instant::now();
         self.flush()?;
         let t4 = Instant::now();
+        if let Some(ts) = latest.iter().map(|c| c.ts as i64).max() {
+            self.store.sb.repl_ts = self.store.sb.repl_ts.max(ts);
+        }
         self.store.commit()?;
         self.store.idmap_trim_cache();
         let t5 = Instant::now();
 
         self.node_now.clear();
         self.node_was.clear();
+        self.geom_nodes.clear();
         self.way_now.clear();
         self.way_was.clear();
-        self.appeared[0].clear();
-        self.appeared[1].clear();
+        self.geom_ways.clear();
+        self.own_rels.clear();
         let w = self.store.written;
         self.stats.idmap_bytes_written += w[1] - written0[1];
         self.stats.table_bytes_written += w[2] - written0[2];

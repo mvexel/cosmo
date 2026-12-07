@@ -2,6 +2,8 @@
 //! with inline geometry. See docs/mosaic/ in the repository.
 
 mod apply;
+#[cfg(test)]
+mod apply_tests;
 mod batch;
 mod block;
 mod build;
@@ -10,13 +12,16 @@ mod nodeidx;
 mod osc;
 mod pbf;
 mod pbfwrite;
+mod regional;
 mod rings;
 mod scan;
+mod sim;
 mod spill;
 mod store;
 mod tile;
 mod util;
 mod varint;
+mod verify;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -82,20 +87,46 @@ enum Cmd {
     Apply {
         file: PathBuf,
         diffs: Vec<PathBuf>,
-        /// Apply node changes only inside min_lon,min_lat,max_lon,max_lat.
-        #[arg(long, allow_hyphen_values = true)]
-        region: Option<String>,
-        /// The file is an extract, not a planet (implied by --region).
-        #[arg(long)]
-        extract: bool,
-        /// Write the changes actually applied here, one .osc.gz per input.
-        #[arg(long)]
-        log_dir: Option<PathBuf>,
         /// Append one line of statistics per diff to this file.
         #[arg(long)]
         stats: Option<PathBuf>,
         #[arg(long)]
         no_sync: bool,
+    },
+    /// Cut planet diffs down to a region, for testing on a regional file:
+    /// for each diff, write the regional diff, then apply it to the file.
+    /// The regional diffs can then be given to another tool.
+    RegionalApply {
+        file: PathBuf,
+        diffs: Vec<PathBuf>,
+        /// min_lon,min_lat,max_lon,max_lat in degrees
+        #[arg(long, allow_hyphen_values = true)]
+        region: Option<String>,
+        /// Osmosis .poly file; new nodes are admitted inside it.
+        #[arg(long)]
+        region_poly: Option<PathBuf>,
+        /// Directory for the regional diffs (same file names).
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        stats: Option<PathBuf>,
+        #[arg(long)]
+        no_sync: bool,
+        /// Only write the regional diffs; do not apply them.
+        #[arg(long)]
+        filter_only: bool,
+    },
+    /// Check a file against itself: inline geometry, ID maps, tables,
+    /// placement, free space.
+    Verify { file: PathBuf },
+    /// Print the element digest of a file.
+    Digest { file: PathBuf },
+    /// Measure the node ID map a PBF would get, without converting it.
+    SimIdmap {
+        input: PathBuf,
+        /// A subtree of the tile tree is one block up to this many nodes.
+        #[arg(long, default_value_t = 3540)]
+        nodes_per_block: u64,
     },
     /// Compare two PBF files element by element.
     PbfDiff {
@@ -147,6 +178,115 @@ fn parse_bbox(s: &str) -> Result<tile::BBox> {
         max_lat: v[3],
     })
 }
+
+/// Apply diffs one commit each, printing a line of statistics per diff. With
+/// a region, each diff is first cut down to the region and the regional
+/// diff written to the directory.
+fn run_apply(
+    store: &mut store::Store,
+    diffs: &[PathBuf],
+    stats: Option<&std::path::Path>,
+    regional: Option<(regional::Region, PathBuf, bool)>,
+) -> Result<()> {
+    use std::io::Write;
+    let mut stats_out = match stats {
+        Some(p) => Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .with_context(|| format!("open {}", p.display()))?,
+        ),
+        None => None,
+    };
+    let cpu0 = util::cpu_seconds();
+    let t0 = Instant::now();
+    let mut total = [0u64; 3];
+    let mut t_filter_total = 0.0;
+    for d in diffs {
+        let name = d
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut changes = osc::read(d)?;
+        let mut t_filter = 0.0;
+        let mut only_filter = false;
+        if let Some((region, dir, filter_only)) = &regional {
+            let tf = Instant::now();
+            let (kept, st) = regional::filter(store, &changes, region)?;
+            osc::write_gz(&dir.join(&name), &kept)?;
+            changes = kept;
+            t_filter = tf.elapsed().as_secs_f64();
+            t_filter_total += t_filter;
+            only_filter = *filter_only;
+            if only_filter {
+                println!("{name}\tinput {:?}\tkept {:?}\tways leaving {}\tlookups {:?}\t{t_filter:.2} s", st.input, st.kept, st.ways_leaving, st.lookups);
+            }
+        }
+        if only_filter {
+            continue;
+        }
+        // Timed from here: parsing the regional diff again would cost what
+        // parsing `changes` did, which is included below as t_parse.
+        let cpu1 = util::cpu_seconds();
+        let t1 = Instant::now();
+        let t_parse = if regional.is_some() {
+            let tp = Instant::now();
+            let again = osc::read(&regional.as_ref().map(|r| r.1.join(&name)).unwrap_or_default())?;
+            if again.len() != changes.len() {
+                bail!("regional diff {name} does not read back");
+            }
+            changes = again;
+            tp.elapsed().as_secs_f64()
+        } else {
+            0.0
+        };
+        let writes0 = store.write_calls();
+        let mut ap = apply::Applier::new(store)?;
+        ap.apply(&changes)?;
+        let st = ap.stats.clone();
+        drop(ap);
+        for i in 0..3 {
+            total[i] += st.applied[i];
+        }
+        let wall = t1.elapsed().as_secs_f64();
+        let line = format!(
+            "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{:.4}",
+            st.changes[0], st.changes[1], st.changes[2],
+            st.applied[0], st.applied[1], st.applied[2],
+            st.skipped[0], st.skipped[1], st.skipped[2],
+            st.moved_nodes, st.ways_patched, st.rels_patched,
+            st.blocks_loaded, st.bytes_loaded, st.blocks_scanned, st.bytes_scanned,
+            st.blocks_written, st.splits,
+            st.block_bytes_written, st.idmap_bytes_written, st.table_bytes_written,
+            t_parse, st.t_nodes, st.t_ways, st.t_rels, st.t_flush, st.t_commit,
+            wall, util::cpu_seconds() - cpu1,
+            store.file_len(), store.alloc.free_units() * store::UNIT, store.alloc.free_extents(),
+            store.write_calls() - writes0, t_filter,
+        );
+        match stats_out.as_mut() {
+            Some(f) => writeln!(f, "{line}")?,
+            None => println!("{line}"),
+        }
+    }
+    println!(
+        "applied {} diffs: {:?} elements; {:.2} s wall ({:.2} s of it cutting diffs to the region), {:.2} s cpu, peak RSS {:.0} MiB; file {:.1} MiB, free {:.1} MiB in {} extents, {} blocks",
+        diffs.len(),
+        total,
+        t0.elapsed().as_secs_f64(),
+        t_filter_total,
+        util::cpu_seconds() - cpu0,
+        util::peak_rss_mib(),
+        util::mib(store.file_len()),
+        util::mib(store.alloc.free_units() * store::UNIT),
+        store.alloc.free_extents(),
+        store.dir.len(),
+    );
+    Ok(())
+}
+
+/// Column names of the statistics line `apply` writes per diff.
+pub const APPLY_COLUMNS: &str = "diff\tin_nodes\tin_ways\tin_rels\tapplied_nodes\tapplied_ways\tapplied_rels\tskipped_nodes\tskipped_ways\tskipped_rels\tmoved_nodes\tways_patched\trels_patched\tblocks_loaded\tbytes_loaded\tblocks_scanned\tbytes_scanned\tblocks_written\tsplits\tblock_bytes_written\tidmap_bytes_written\ttable_bytes_written\tt_parse\tt_nodes\tt_ways\tt_rels\tt_flush\tt_commit\twall\tcpu\tfile_bytes\tfree_bytes\tfree_extents\twrite_calls\tt_filter";
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -270,90 +410,72 @@ fn main() -> Result<()> {
         Cmd::Apply {
             file,
             diffs,
-            region,
-            extract,
-            log_dir,
             stats,
             no_sync,
         } => {
-            let region = region.as_deref().map(parse_bbox).transpose()?;
-            let opts = apply::ApplyOpts {
-                region,
-                extract: extract || region.is_some(),
-            };
             let mut store = store::Store::open(&file, true)?;
             store.sync = !no_sync;
-            if let Some(d) = &log_dir {
-                std::fs::create_dir_all(d)?;
-            }
-            let mut stats_out = match &stats {
-                Some(p) => Some(
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(p)
-                        .with_context(|| format!("open {}", p.display()))?,
-                ),
-                None => None,
+            run_apply(&mut store, &diffs, stats.as_deref(), None)?;
+        }
+        Cmd::RegionalApply {
+            file,
+            diffs,
+            region,
+            region_poly,
+            out_dir,
+            stats,
+            no_sync,
+            filter_only,
+        } => {
+            let region = match (region, region_poly) {
+                (Some(b), None) => regional::Region::from_bbox(parse_bbox(&b)?),
+                (None, Some(p)) => regional::Region::from_poly(&p)?,
+                _ => bail!("give one of --region and --region-poly"),
             };
+            std::fs::create_dir_all(&out_dir)?;
+            let mut store = store::Store::open(&file, true)?;
+            store.sync = !no_sync;
+            run_apply(&mut store, &diffs, stats.as_deref(), Some((region, out_dir, filter_only)))?;
+        }
+        Cmd::Verify { file } => {
             let cpu0 = util::cpu_seconds();
             let t0 = Instant::now();
-            let mut total = [0u64; 3];
-            for d in &diffs {
-                let cpu1 = util::cpu_seconds();
-                let t1 = Instant::now();
-                let changes = osc::read(d)?;
-                let t_parse = t1.elapsed().as_secs_f64();
-                let mut ap = apply::Applier::new(&mut store, opts.clone(), log_dir.is_some())?;
-                ap.apply(&changes)?;
-                let st = ap.stats.clone();
-                let log = std::mem::take(&mut ap.log);
-                drop(ap);
-                let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                if let Some(dir) = &log_dir {
-                    use std::io::Write;
-                    let p = dir.join(format!("{}.osc.gz", name.trim_end_matches(".gz").trim_end_matches(".osc")));
-                    let mut gz = flate2::write::GzEncoder::new(
-                        std::fs::File::create(&p).with_context(|| format!("create {}", p.display()))?,
-                        flate2::Compression::new(1),
-                    );
-                    osc::write(&mut gz, &log)?;
-                    gz.finish()?.flush()?;
-                }
-                for i in 0..3 {
-                    total[i] += st.applied[i];
-                }
-                let wall = t1.elapsed().as_secs_f64();
-                let line = format!(
-                    "{name}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}",
-                    st.changes[0], st.changes[1], st.changes[2],
-                    st.applied[0], st.applied[1], st.applied[2],
-                    st.skipped[0], st.skipped[1], st.skipped[2],
-                    st.ways_dropped, st.moved_nodes, st.ways_patched, st.rels_patched,
-                    st.blocks_loaded, st.blocks_scanned, st.bytes_loaded,
-                    st.blocks_written, st.splits,
-                    st.block_bytes_written, st.idmap_bytes_written, st.table_bytes_written,
-                    t_parse, st.t_nodes, st.t_ways, st.t_rels, st.t_flush, st.t_commit,
-                    wall, util::cpu_seconds() - cpu1,
-                    store.file_len(), store.alloc.free_units() * store::UNIT, st.full_scans,
-                );
-                if let Some(f) = stats_out.as_mut() {
-                    use std::io::Write;
-                    writeln!(f, "{line}")?;
-                } else {
-                    println!("{line}");
-                }
-            }
+            let store = store::Store::open(&file, false)?;
+            let rep = verify::verify(&store)?;
             println!(
-                "applied {} diffs: {:?} elements; {:.2} s wall, {:.2} s cpu, peak RSS {:.0} MiB; file {:.1} MiB, free {:.1} MiB in {} extents",
-                diffs.len(),
-                total,
+                "elements: {:?}; {} way vertices ({} without a node), {} member vertices, {} members without geometry, {} ring relations",
+                rep.counts, rep.way_vertices, rep.way_vertices_missing, rep.member_vertices,
+                rep.members_without_geometry, rep.ring_relations
+            );
+            println!(
+                "tables: {} dangling references, {} relation pairs; space: {} extents, {:.1} MiB in use, {:.1} MiB free, {:.1} MiB slack in allocation units",
+                rep.dangling, rep.relrel, rep.live_extents,
+                util::mib(rep.live_bytes), util::mib(rep.free_bytes), util::mib(rep.slack_bytes)
+            );
+            println!(
+                "verify: {:.2} s wall, {:.2} s cpu, peak RSS {:.0} MiB",
                 t0.elapsed().as_secs_f64(),
                 util::cpu_seconds() - cpu0,
-                util::peak_rss_mib(),
-                util::mib(store.file_len()),
-                util::mib(store.alloc.free_units() * store::UNIT),
-                store.alloc.free_extents(),
+                util::peak_rss_mib()
+            );
+            for m in &rep.messages {
+                println!("  {m}");
+            }
+            if rep.errors > 0 {
+                bail!("{} inconsistencies", rep.errors);
+            }
+            println!("consistent");
+        }
+        Cmd::SimIdmap {
+            input,
+            nodes_per_block,
+        } => sim::node_idmap(&input, nodes_per_block)?,
+        Cmd::Digest { file } => {
+            let store = store::Store::open(&file, false)?;
+            let (d, _) = scan::digest_mosaic(&store, false)?;
+            println!(
+                "generation {} counts {:?} sum {:032x}{:032x}{:032x} xor {:032x}{:032x}{:032x}",
+                store.sb.generation, d.count, d.sum[0], d.sum[1], d.sum[2], d.xor[0], d.xor[1], d.xor[2]
             );
         }
         Cmd::PbfDiff { a, b, show } => {

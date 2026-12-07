@@ -18,6 +18,8 @@
 //! reverse index (which ways use this node?) that updates need.
 
 pub const ZMAX: u8 = 16;
+/// Features without geometry are stored 2^12 IDs to a block.
+pub const HOMELESS_SHIFT: u32 = 12;
 /// Coordinate of a way vertex whose node is not in the file (extracts only).
 pub const NO_COORD: i32 = i32::MIN;
 
@@ -38,8 +40,11 @@ pub struct Tile(pub u64);
 impl Tile {
     pub const ROOT: Tile = Tile(0);
     /// Home of a feature without any geometry (a relation of relations, a
-    /// relation whose members are all outside an extract).
+    /// relation whose members are all outside an extract). Such features
+    /// are grouped by ID, `HOMELESS_SHIFT` bits to a group, so that no block
+    /// of them grows without bound; `NONE` is the group of the lowest IDs.
     pub const NONE: Tile = Tile(31 << 48);
+    const GROUP_MASK: u64 = (1 << 40) - 1;
     /// "No entry" in an ID map.
     pub const ABSENT: Tile = Tile(30 << 48);
 
@@ -90,7 +95,35 @@ impl Tile {
         }
     }
 
-    /// Home of a feature with this bounding box.
+    /// Home of a feature that has no geometry.
+    #[inline]
+    pub fn homeless(id: i64) -> Tile {
+        Tile(Tile::NONE.0 | ((id.max(0) as u64 >> HOMELESS_SHIFT) & Tile::GROUP_MASK))
+    }
+
+    /// The ID group of a non-spatial tile.
+    #[inline]
+    pub fn group(self) -> u64 {
+        self.0 & Tile::GROUP_MASK
+    }
+
+    /// The non-spatial tile with this zoom code and ID group.
+    #[inline]
+    pub fn non_spatial(z: u8, group: u64) -> Tile {
+        Tile(((z as u64) << 48) | (group & Tile::GROUP_MASK))
+    }
+
+    /// Home of the feature `id` with this bounding box.
+    #[inline]
+    pub fn home_of(b: &BBox, id: i64) -> Tile {
+        if b.is_empty() {
+            Tile::homeless(id)
+        } else {
+            Tile::home_of_bbox(b)
+        }
+    }
+
+    /// Home of a feature with this bounding box, which must not be empty.
     pub fn home_of_bbox(b: &BBox) -> Tile {
         if b.is_empty() {
             return Tile::NONE;
@@ -113,7 +146,8 @@ impl Tile {
     #[inline]
     pub fn path_key(self) -> (u64, u8) {
         if !self.is_spatial() {
-            return (u64::MAX, self.z());
+            // After every spatial key, in group order.
+            return ((1 << 40) | self.group(), self.z());
         }
         let z = self.z() as u32;
         let m = interleave(self.x(), self.y());

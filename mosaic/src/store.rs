@@ -15,9 +15,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use xxhash_rust::xxh3::xxh3_64;
 
-pub const MAGIC: &[u8; 8] = b"MOSAIC01";
+pub const MAGIC: &[u8; 8] = b"MOSAIC02";
 pub const SB_SIZE: u64 = 4096;
 pub const DATA_START: u64 = 2 * SB_SIZE;
 pub const UNIT: u64 = 256;
@@ -52,6 +53,8 @@ pub struct Super {
     pub free_root: Extent,
     /// Table of (member relation, parent relation) pairs.
     pub relrel_root: Extent,
+    /// Table of references to elements that have no coordinates in the file.
+    pub dangling_root: Extent,
     pub counts: [u64; 3],
     pub target_weight: u32,
 }
@@ -71,6 +74,7 @@ impl Super {
             self.idmap_root[2],
             self.free_root,
             self.relrel_root,
+            self.dangling_root,
         ] {
             b.extend_from_slice(&e.off.to_le_bytes());
             b.extend_from_slice(&e.len.to_le_bytes());
@@ -86,7 +90,7 @@ impl Super {
     }
 
     fn from_bytes(b: &[u8]) -> Option<Super> {
-        const BODY: usize = 8 + 8 * 4 + 12 * 6 + 24 + 4;
+        const BODY: usize = 8 + 8 * 4 + 12 * 7 + 24 + 4;
         if b.len() < BODY + 8 || &b[..8] != MAGIC {
             return None;
         }
@@ -109,8 +113,9 @@ impl Super {
             idmap_root: [ext(52), ext(64), ext(76)],
             free_root: ext(88),
             relrel_root: ext(100),
-            counts: [u64_at(112), u64_at(120), u64_at(128)],
-            target_weight: u32_at(136),
+            dangling_root: ext(112),
+            counts: [u64_at(124), u64_at(132), u64_at(140)],
+            target_weight: u32_at(148),
         })
     }
 }
@@ -178,6 +183,11 @@ impl Allocator {
 
     pub fn free_extents(&self) -> usize {
         self.free.len()
+    }
+
+    /// Free extents as (offset, length) in units, in file order.
+    pub fn free_list(&self) -> Vec<(u64, u64)> {
+        self.free.iter().map(|(&o, &l)| (o, l)).collect()
     }
 
     fn serialize(&self) -> Vec<u8> {
@@ -259,7 +269,7 @@ impl Directory {
     /// is the root of last resort whether or not it has a block yet.
     pub fn root_of(&self, home: Tile) -> Tile {
         if !home.is_spatial() {
-            return Tile::NONE;
+            return home;
         }
         let mut t = home;
         loop {
@@ -290,7 +300,7 @@ impl Directory {
 
     fn encode_chunk(&self, chunk: u32) -> Vec<u8> {
         let (lo, hi) = if chunk == DIR_CHUNK_NONE {
-            ((u64::MAX, 0u8), (u64::MAX, u8::MAX))
+            ((1u64 << 40, 0u8), (u64::MAX, u8::MAX))
         } else {
             (
                 ((chunk as u64) << DIR_CHUNK_SHIFT, 0u8),
@@ -310,6 +320,11 @@ impl Directory {
             put_u(&mut b, e.len as u64);
         }
         b
+    }
+
+    /// Extents of the stored directory chunks.
+    pub fn chunk_extents(&self) -> Vec<Extent> {
+        self.chunk_ext.values().copied().collect()
     }
 
     fn load_chunk(&mut self, b: &[u8]) -> Result<()> {
@@ -443,6 +458,8 @@ impl Page {
                 put_i(&mut raw, t.y() as i64 - py);
                 px = t.x() as i64;
                 py = t.y() as i64;
+            } else if t != Tile::ABSENT {
+                put_u(&mut raw, t.group());
             }
             ps = s;
         }
@@ -498,8 +515,10 @@ impl Page {
                 px += rd.get_i();
                 py += rd.get_i();
                 Tile::new(pz, px as u32, py as u32)
+            } else if pz == Tile::ABSENT.z() {
+                Tile::ABSENT
             } else {
-                Tile((pz as u64) << 48)
+                Tile::non_spatial(pz, rd.get_u())
             };
             p.starts.push(ps);
             p.codes.push(t);
@@ -517,6 +536,8 @@ pub struct IdMap {
     pages: Vec<Extent>,
     cache: HashMap<u32, Page>,
     dirty: BTreeSet<u32>,
+    /// The page table has changed since it was last written.
+    table_dirty: bool,
 }
 
 impl IdMap {
@@ -609,13 +630,33 @@ pub struct Store {
     pub idmaps: [IdMap; 3],
     pub alloc: Allocator,
     /// (member relation, parent relation) for every relation member of a
-    /// relation: the one reference the spatial index cannot find.
+    /// relation: a reference the spatial index cannot find.
     pub relrel: BTreeSet<(i64, i64)>,
     relrel_dirty: bool,
+    /// (type and ID of an element, type and ID of a way or relation that
+    /// refers to it) for every reference that has no coordinates in the
+    /// file: a way node that is not in the file, a relation member that is
+    /// not in the file or has no located vertex. The other references the
+    /// spatial index cannot find. Empty for a file with full referential
+    /// integrity.
+    pub dangling: BTreeSet<(u8, i64, u8, i64)>,
+    dangling_dirty: bool,
     mmap: Option<memmap2::Mmap>,
     pub sync: bool,
     /// Bytes written since open, by kind: blocks, ID map pages, tables.
     pub written: [u64; 3],
+    /// Write calls since open.
+    writes: AtomicU64,
+    /// Fault injection for the crash test: abort in the middle of this
+    /// write call (`MOSAIC_CRASH_AT_WRITE`).
+    crash_at: u64,
+}
+
+fn crash_at_from_env() -> u64 {
+    std::env::var("MOSAIC_CRASH_AT_WRITE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 impl Store {
@@ -641,9 +682,13 @@ impl Store {
             alloc,
             relrel: BTreeSet::new(),
             relrel_dirty: false,
+            dangling: BTreeSet::new(),
+            dangling_dirty: false,
             mmap: None,
             sync: true,
             written: [0; 3],
+            writes: AtomicU64::new(0),
+            crash_at: crash_at_from_env(),
         })
     }
 
@@ -681,9 +726,13 @@ impl Store {
             alloc: Allocator::default(),
             relrel: BTreeSet::new(),
             relrel_dirty: false,
+            dangling: BTreeSet::new(),
+            dangling_dirty: false,
             mmap,
             sync: true,
             written: [0; 3],
+            writes: AtomicU64::new(0),
+            crash_at: crash_at_from_env(),
         };
         s.alloc.end_units = s.sb.file_end / UNIT;
 
@@ -720,10 +769,8 @@ impl Store {
             }
             s.idmaps[ty].pages = pages;
         }
-        if writable {
-            let b = s.read_table(s.sb.free_root)?;
-            s.alloc.load(&b)?;
-        }
+        let b = s.read_table(s.sb.free_root)?;
+        s.alloc.load(&b)?;
         let b = s.read_table(s.sb.relrel_root)?;
         let mut rd = Rd::new(&b);
         let n = rd.get_u();
@@ -740,7 +787,38 @@ impl Store {
             }
             s.relrel.insert((c, p));
         }
+        let b = s.read_table(s.sb.dangling_root)?;
+        let mut rd = Rd::new(&b);
+        let n = rd.get_u();
+        let (mut m, mut r) = (0i64, 0i64);
+        for _ in 0..n {
+            let tag = rd.get_u8();
+            m += rd.get_i();
+            r += rd.get_i();
+            if rd.err || tag >= 16 {
+                bail!("dangling reference table corrupt");
+            }
+            s.dangling.insert((tag >> 2, m, tag & 3, r));
+        }
         Ok(s)
+    }
+
+    /// Positional write. All writes go through here so that the crash test
+    /// can stop the process in the middle of any of them.
+    fn pwrite(&self, bytes: &[u8], off: u64) -> Result<()> {
+        let k = self.writes.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.crash_at != 0 && k == self.crash_at {
+            let _ = self.file.write_all_at(&bytes[..bytes.len() / 2], off);
+            eprintln!("crash injected in write {k} ({} bytes at {off})", bytes.len());
+            std::process::abort();
+        }
+        self.file
+            .write_all_at(bytes, off)
+            .with_context(|| format!("write {} bytes at {off}", bytes.len()))
+    }
+
+    pub fn write_calls(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
     }
 
     pub fn file_len(&self) -> u64 {
@@ -784,16 +862,26 @@ impl Store {
         let b = self.read_ext(e)?;
         let mut rd = Rd::new(&b);
         let n = rd.get_u() as usize;
-        if rd.err || n > 1 << 30 {
+        let c = rd.get_u() as usize;
+        if rd.err || n > 1 << 30 || rd.pos() + c > b.len() {
             bail!("table header corrupt");
         }
-        zstd::bulk::decompress(&b[rd.pos()..], n).context("table inflate")
+        zstd::bulk::decompress(&b[rd.pos()..rd.pos() + c], n).context("table inflate")
+    }
+
+    /// A table as stored: raw length, compressed length, zstd frame. The
+    /// extent that holds it may be longer.
+    fn table_bytes(raw: &[u8]) -> Result<Vec<u8>> {
+        let c = zstd::bulk::compress(raw, 3).context("table deflate")?;
+        let mut b = Vec::with_capacity(c.len() + 10);
+        put_u(&mut b, raw.len() as u64);
+        put_u(&mut b, c.len() as u64);
+        b.extend_from_slice(&c);
+        Ok(b)
     }
 
     fn write_table(&mut self, raw: &[u8]) -> Result<Extent> {
-        let mut b = Vec::new();
-        put_u(&mut b, raw.len() as u64);
-        b.extend_from_slice(&zstd::bulk::compress(raw, 3).context("table deflate")?);
+        let b = Self::table_bytes(raw)?;
         self.write_new(&b, 2)
     }
 
@@ -804,9 +892,7 @@ impl Store {
             len: bytes.len() as u32,
         };
         let off = self.alloc.alloc(e.units()) * UNIT;
-        self.file
-            .write_all_at(bytes, off)
-            .with_context(|| format!("write {} bytes at {off}", bytes.len()))?;
+        self.pwrite(bytes, off)?;
         self.written[kind] += bytes.len() as u64;
         Ok(Extent {
             off,
@@ -831,7 +917,7 @@ impl Store {
             });
             self.written[0] += p.len() as u64;
         }
-        self.file.write_all_at(&buf, base).context("append")?;
+        self.pwrite(&buf, base)?;
         self.alloc.end_units += buf.len() as u64 / UNIT;
         Ok(out)
     }
@@ -905,8 +991,18 @@ impl Store {
                 m.pages.resize(*pn as usize + 1, Extent::default());
             }
             m.pages[*pn as usize] = e;
+            m.table_dirty = true;
         }
         Ok(())
+    }
+
+    /// One page of an ID map, decoded from the file (not from the cache of
+    /// pending changes). `None` when the page does not exist.
+    pub fn idmap_page(&self, ty: usize, pn: u32) -> Result<Option<Page>> {
+        match self.idmaps[ty].pages.get(pn as usize) {
+            Some(e) if !e.is_null() => Ok(Some(Page::decode(&self.read_ext(*e)?)?)),
+            _ => Ok(None),
+        }
     }
 
     /// Drop decoded ID map pages that are not waiting to be written.
@@ -923,6 +1019,42 @@ impl Store {
 
     pub fn relrel_remove(&mut self, child: i64, parent: i64) {
         self.relrel_dirty |= self.relrel.remove(&(child, parent));
+    }
+
+    pub fn dangling_insert(&mut self, mty: usize, mid: i64, rty: usize, rid: i64) {
+        self.dangling_dirty |= self.dangling.insert((mty as u8, mid, rty as u8, rid));
+    }
+
+    pub fn dangling_remove(&mut self, mty: usize, mid: i64, rty: usize, rid: i64) {
+        self.dangling_dirty |= self.dangling.remove(&(mty as u8, mid, rty as u8, rid));
+    }
+
+    /// Ways and relations that refer to an element without holding
+    /// coordinates for it, as (type, ID).
+    pub fn referrers_of(&self, mty: usize, mid: i64) -> impl Iterator<Item = (usize, i64)> + '_ {
+        self.dangling
+            .range((mty as u8, mid, 0, i64::MIN)..=(mty as u8, mid, u8::MAX, i64::MAX))
+            .map(|d| (d.2 as usize, d.3))
+    }
+
+    /// Every extent the current state uses, with a label, for the
+    /// consistency check.
+    pub fn live_extents(&self) -> Vec<(Extent, &'static str)> {
+        let mut v: Vec<(Extent, &'static str)> = Vec::new();
+        v.extend(self.dir.iter().map(|d| (d.1, "block")));
+        v.extend(self.dir.chunk_extents().into_iter().map(|e| (e, "directory chunk")));
+        for m in &self.idmaps {
+            v.extend(m.pages.iter().map(|e| (*e, "ID map page")));
+        }
+        for e in self.sb.idmap_root {
+            v.push((e, "ID map table"));
+        }
+        v.push((self.sb.dir_root, "directory root"));
+        v.push((self.sb.relrel_root, "relation table"));
+        v.push((self.sb.dangling_root, "dangling reference table"));
+        v.push((self.sb.free_root, "free list"));
+        v.retain(|e| !e.0.is_null());
+        v
     }
 
     /// Relations that have `child` as a member.
@@ -948,8 +1080,13 @@ impl Store {
                     m.pages.resize(*pn as usize + 1, Extent::default());
                 }
                 let old = std::mem::replace(&mut m.pages[*pn as usize], e);
+                m.table_dirty = true;
                 self.release(old);
             }
+            if !self.idmaps[ty].table_dirty {
+                continue;
+            }
+            self.idmaps[ty].table_dirty = false;
             let mut raw = Vec::with_capacity(self.idmaps[ty].pages.len() * 4);
             put_u(&mut raw, self.idmaps[ty].pages.len() as u64);
             for e in &self.idmaps[ty].pages {
@@ -980,6 +1117,24 @@ impl Store {
             self.relrel_dirty = false;
         }
 
+        if self.dangling_dirty {
+            let mut raw = Vec::with_capacity(self.dangling.len() * 6);
+            put_u(&mut raw, self.dangling.len() as u64);
+            let (mut pm, mut pr) = (0i64, 0i64);
+            for &(mt, m, rt, r) in &self.dangling {
+                raw.push((mt << 2) | rt);
+                put_i(&mut raw, m - pm);
+                put_i(&mut raw, r - pr);
+                pm = m;
+                pr = r;
+            }
+            let old = self.sb.dangling_root;
+            self.sb.dangling_root = self.write_table(&raw)?;
+            self.release(old);
+            self.dangling_dirty = false;
+        }
+
+        let dir_changed = !self.dir.dirty.is_empty() || self.sb.dir_root.is_null();
         let dirty: Vec<u32> = std::mem::take(&mut self.dir.dirty).into_iter().collect();
         for chunk in dirty {
             let raw = self.dir.encode_chunk(chunk);
@@ -990,44 +1145,38 @@ impl Store {
                 self.dir.chunk_ext.insert(chunk, e);
             }
         }
-        let mut raw = Vec::new();
-        put_u(&mut raw, self.dir.chunk_ext.len() as u64);
-        for (&c, e) in &self.dir.chunk_ext {
-            put_u(&mut raw, c as u64);
-            put_u(&mut raw, e.off / UNIT);
-            put_u(&mut raw, e.len as u64);
+        if dir_changed {
+            let mut raw = Vec::new();
+            put_u(&mut raw, self.dir.chunk_ext.len() as u64);
+            for (&c, e) in &self.dir.chunk_ext {
+                put_u(&mut raw, c as u64);
+                put_u(&mut raw, e.off / UNIT);
+                put_u(&mut raw, e.len as u64);
+            }
+            let old = self.sb.dir_root;
+            self.sb.dir_root = self.write_table(&raw)?;
+            self.release(old);
         }
-        let old = self.sb.dir_root;
-        self.sb.dir_root = self.write_table(&raw)?;
-        self.release(old);
 
         // The free list describes the state after this commit, so the space
-        // for it is taken before it is serialized.
+        // for it is taken before it is serialized. Its extent is recorded at
+        // the reserved length: the next commit releases all of it.
         let old = self.sb.free_root;
         self.release(old);
         let bound = (self.alloc.free.len() + self.alloc.pending.len() + 4) * 20 + 64;
         let units = (bound as u64).div_ceil(UNIT);
         let off = self.alloc.alloc(units);
-        let raw = self.alloc.serialize();
-        let mut b = Vec::new();
-        put_u(&mut b, raw.len() as u64);
-        b.extend_from_slice(&zstd::bulk::compress(&raw, 3).context("free list deflate")?);
+        let mut b = Self::table_bytes(&self.alloc.serialize())?;
         if b.len() as u64 > units * UNIT {
             bail!("free list larger than its reservation");
         }
-        self.file
-            .write_all_at(&b, off * UNIT)
-            .context("write free list")?;
         self.written[2] += b.len() as u64;
-        // The reservation beyond the bytes used goes back to the free list at
-        // the next commit, when this extent is released by its true length.
-        let used_units = (b.len() as u64).div_ceil(UNIT);
-        if units > used_units {
-            self.alloc.release(off + used_units, units - used_units);
-        }
+        // Padded, so that the whole extent can be read back.
+        b.resize((units * UNIT) as usize, 0);
+        self.pwrite(&b, off * UNIT)?;
         self.sb.free_root = Extent {
             off: off * UNIT,
-            len: b.len() as u32,
+            len: (units * UNIT) as u32,
         };
 
         self.sb.file_end = self.alloc.end_units * UNIT;
@@ -1036,9 +1185,7 @@ impl Store {
             self.file.sync_data().context("sync data")?;
         }
         let slot = self.sb.generation % 2;
-        self.file
-            .write_all_at(&self.sb.to_bytes(), slot * SB_SIZE)
-            .context("write superblock")?;
+        self.pwrite(&self.sb.to_bytes(), slot * SB_SIZE)?;
         if self.sync {
             self.file.sync_data().context("sync superblock")?;
         }

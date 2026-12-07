@@ -40,6 +40,7 @@ pub struct BuildReport {
     pub tagged_nodes: u64,
     pub way_refs: u64,
     pub missing_way_nodes: u64,
+    pub dangling: u64,
     pub rel_members: u64,
     pub rel_vertices: u64,
     pub member_ways: u64,
@@ -170,6 +171,8 @@ struct WayOut {
     count: u64,
     refs: u64,
     missing: u64,
+    /// (missing node, way).
+    dangling: Vec<(i64, i64)>,
     /// Geometry of relation member ways: id, vertex count; then coordinates.
     geoms: Vec<(i64, u32)>,
     glon: Vec<i32>,
@@ -207,12 +210,13 @@ fn way_block(
                     }
                     None => {
                         out.missing += 1;
+                        out.dangling.push((r, id));
                         lons.push(NO_COORD);
                         lats.push(NO_COORD);
                     }
                 }
             }
-            let home = Tile::home_of_bbox(&bbox);
+            let home = Tile::home_of(&bbox, id);
             let i = w.slot(partition_of(home, opts.part_zoom));
             let info = way.info();
             let user = match info.user() {
@@ -268,6 +272,8 @@ struct RelOut {
     vertices: u64,
     /// (member relation, parent relation).
     relrel: Vec<(i64, i64)>,
+    /// (member type, member, relation) for members without coordinates.
+    dangling: Vec<(u8, i64, i64)>,
 }
 
 fn rel_block(
@@ -315,12 +321,17 @@ fn rel_block(
                         MEMBER_REL
                     }
                 };
+                let mut valid = false;
                 for k in before..lons.len() {
                     bbox.add(lons[k], lats[k]);
+                    valid |= lons[k] != NO_COORD;
+                }
+                if !valid && ty != MEMBER_REL {
+                    out.dangling.push((ty, m.member_id, id));
                 }
                 mem.push((ty, m.member_id, role, (lons.len() - before) as u32));
             }
-            let home = Tile::home_of_bbox(&bbox);
+            let home = Tile::home_of(&bbox, id);
             let i = w.slot(partition_of(home, opts.part_zoom));
             let info = rel.info();
             let user = match info.user() {
@@ -439,7 +450,16 @@ pub fn split_tree(
         return Ok(());
     }
     if !t.is_spatial() {
-        return f(t, items);
+        // Features without geometry: one block per ID group.
+        let mut rest = items;
+        while !rest.is_empty() {
+            let (k, z) = (rest[0].key, rest[0].z);
+            let n = rest.partition_point(|it| it.key == k);
+            let (group, r) = std::mem::take(&mut rest).split_at_mut(n);
+            f(Tile::non_spatial(z, k), group)?;
+            rest = r;
+        }
+        return Ok(());
     }
     let total: u64 = items.iter().map(|i| i.w as u64).sum();
     let (tk, tz) = t.path_key();
@@ -558,6 +578,7 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     ph.mark("nodes");
 
     // Ways.
+    let mut dangling: Vec<(u8, i64, u8, i64)> = Vec::new();
     let mut way_geoms = WayGeoms::default();
     idx.ordered(
         idx.way_range(),
@@ -566,6 +587,9 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
             rep.counts[WAY] += out.count;
             rep.way_refs += out.refs;
             rep.missing_way_nodes += out.missing;
+            for (n, w) in out.dangling {
+                dangling.push((NODE as u8, n, WAY as u8, w));
+            }
             let mut at = 0usize;
             for (id, n) in out.geoms {
                 let n = n as usize;
@@ -592,6 +616,9 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
             rep.rel_members += out.members;
             rep.rel_vertices += out.vertices;
             relrel.extend(out.relrel);
+            for (ty, m, r) in out.dangling {
+                dangling.push((ty, m, REL as u8, r));
+            }
             for (id, t) in out.runs {
                 idmaps[REL].push(id, t)?;
             }
@@ -665,6 +692,10 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     for (c, p) in relrel {
         store.relrel_insert(c, p);
     }
+    rep.dangling = dangling.len() as u64;
+    for (mt, m, rt, r) in dangling {
+        store.dangling_insert(mt as usize, m, rt as usize, r);
+    }
     store.sb.counts = rep.counts;
     store.sb.repl_seq = idx.repl_seq;
     store.sb.repl_ts = idx.repl_ts;
@@ -680,9 +711,9 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
 impl BuildReport {
     pub fn print(&self, input_bytes: u64) {
         let total: u64 = self.frame_bytes.iter().sum();
-        println!("elements: {} nodes ({} tagged), {} ways ({} refs, {} missing nodes), {} relations ({} members, {} inline vertices, {} distinct member ways)",
+        println!("elements: {} nodes ({} tagged), {} ways ({} refs, {} missing nodes), {} relations ({} members, {} inline vertices, {} distinct member ways); {} references to elements not in the file",
             self.counts[0], self.tagged_nodes, self.counts[1], self.way_refs, self.missing_way_nodes,
-            self.counts[2], self.rel_members, self.rel_vertices, self.member_ways);
+            self.counts[2], self.rel_members, self.rel_vertices, self.member_ways, self.dangling);
         println!("blocks: {} holding {:.1} MiB (mean {:.1} KiB)", self.blocks, mib(self.block_bytes),
             self.block_bytes as f64 / 1024.0 / self.blocks.max(1) as f64);
         println!("frames (stored MiB, share, raw MiB):");
