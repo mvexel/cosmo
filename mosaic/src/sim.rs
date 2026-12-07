@@ -1,4 +1,7 @@
-//! Size of the node ID map for an input too large to convert here.
+//! Measurements on an input too large to convert here: the size of the node
+//! ID map, and the amount of geometry relations would carry.
+//!
+//! # Node ID map
 //!
 //! The ID map stores, for runs of consecutive node IDs, the block that holds
 //! them. How long the runs are depends on how the IDs of one area interleave
@@ -178,6 +181,178 @@ pub fn node_idmap(input: &Path, nodes_per_block: u64) -> Result<()> {
         bytes as f64 / pages.max(1) as f64
     );
     let _ = runs_in;
+    for (name, wall, cpu) in &ph.rows {
+        println!("  {name}: {wall:.2} s wall, {cpu:.2} s cpu");
+    }
+    println!("peak RSS {:.0} MiB", crate::util::peak_rss_mib());
+    Ok(())
+}
+
+/// How much geometry the relations of an input would carry, without
+/// resolving any coordinate: a relation holds one vertex per node of each
+/// member way and one per member node. Two passes: nodes per way, then the
+/// relations.
+///
+/// In an extract a member may be missing; a missing way counts nothing, a
+/// missing node counts one, so the figure is an upper bound there. On a
+/// planet it is exact.
+pub fn relation_load(input: &Path, bound: u64) -> Result<()> {
+    let mut ph = Phases::default();
+    let idx = PbfIndex::open(input)?;
+    ph.mark("index blobs");
+
+    // Nodes per way, by way ID.
+    const MAX_WAYS: usize = 1 << 31;
+    let mut per_way: Vec<u16> = vec![0; MAX_WAYS];
+    let (ways, refs) = {
+        let ptr = per_way.as_mut_ptr() as usize;
+        let parts = idx.unordered(idx.way_range(), |block| {
+            let (mut ways, mut refs) = (0u64, 0u64);
+            for g in block.groups() {
+                for w in g.ways() {
+                    let n = w.refs().count();
+                    let id = w.id();
+                    if id < 0 || id as usize >= MAX_WAYS {
+                        anyhow::bail!("way ID {id} is out of range for this measurement");
+                    }
+                    // SAFETY: `id` is below the length of `per_way`; the
+                    // vector is not otherwise accessed while the workers
+                    // run, and AtomicU16 has the layout of u16.
+                    let a = unsafe { AtomicU16::from_ptr((ptr as *mut u16).add(id as usize)) };
+                    a.store(n.min(u16::MAX as usize) as u16, Ordering::Relaxed);
+                    ways += 1;
+                    refs += n as u64;
+                }
+            }
+            Ok((ways, refs))
+        })?;
+        parts.iter().fold((0u64, 0u64), |a, p| (a.0 + p.0, a.1 + p.1))
+    };
+    ph.mark("count nodes per way");
+
+    #[derive(Default, Clone)]
+    struct Acc {
+        relations: u64,
+        members: [u64; 3],
+        /// Vertices by kind: multipolygon or boundary, route, other.
+        vertices: [u64; 3],
+        count: [u64; 3],
+        /// Relations by log2 of their vertex count.
+        hist: [u64; 32],
+        hist_vertices: [u64; 32],
+        /// Relations heavier than the block bound: count, vertices.
+        over: [u64; 2],
+        over16: [u64; 2],
+        largest: (u64, i64),
+        missing_ways: u64,
+    }
+    let per_way = &per_way;
+    let parts = idx.unordered(idx.rel_range(), |block| {
+        let mut a = Acc::default();
+        for g in block.groups() {
+            for r in g.relations() {
+                let mut kind = 2usize;
+                let mut tags = 0u64;
+                for (k, v) in r.tags() {
+                    tags += 1;
+                    if k == "type" {
+                        kind = match v {
+                            "multipolygon" | "boundary" => 0,
+                            "route" => 1,
+                            _ => 2,
+                        };
+                    }
+                }
+                let (mut v, mut m) = (0u64, 0u64);
+                for mem in r.members() {
+                    m += 1;
+                    match mem.member_type {
+                        osmpbf::RelMemberType::Node => {
+                            a.members[0] += 1;
+                            v += 1;
+                        }
+                        osmpbf::RelMemberType::Way => {
+                            a.members[1] += 1;
+                            let n = per_way.get(mem.member_id as usize).copied().unwrap_or(0) as u64;
+                            a.missing_ways += (n == 0) as u64;
+                            v += n;
+                        }
+                        osmpbf::RelMemberType::Relation => a.members[2] += 1,
+                    }
+                }
+                a.relations += 1;
+                a.vertices[kind] += v;
+                a.count[kind] += 1;
+                let bucket = (64 - v.leading_zeros()) as usize;
+                a.hist[bucket.min(31)] += 1;
+                a.hist_vertices[bucket.min(31)] += v;
+                let weight = 16 + 4 * tags + 4 * m + 4 * v;
+                if weight > bound {
+                    a.over[0] += 1;
+                    a.over[1] += v;
+                }
+                if weight > 16 * bound {
+                    a.over16[0] += 1;
+                    a.over16[1] += v;
+                }
+                if v > a.largest.0 {
+                    a.largest = (v, r.id());
+                }
+            }
+        }
+        Ok(a)
+    })?;
+    ph.mark("relations");
+    let mut t = Acc::default();
+    for p in &parts {
+        t.relations += p.relations;
+        t.missing_ways += p.missing_ways;
+        for i in 0..3 {
+            t.members[i] += p.members[i];
+            t.vertices[i] += p.vertices[i];
+            t.count[i] += p.count[i];
+        }
+        for i in 0..32 {
+            t.hist[i] += p.hist[i];
+            t.hist_vertices[i] += p.hist_vertices[i];
+        }
+        for i in 0..2 {
+            t.over[i] += p.over[i];
+            t.over16[i] += p.over16[i];
+        }
+        if p.largest.0 > t.largest.0 {
+            t.largest = p.largest;
+        }
+    }
+    let total: u64 = t.vertices.iter().sum();
+    println!("ways: {ways} with {refs} node refs");
+    println!(
+        "relations: {} with {} node, {} way and {} relation members; {} way members are not in the input",
+        t.relations, t.members[0], t.members[1], t.members[2], t.missing_ways
+    );
+    println!(
+        "relation vertices: {total}, {:.1}% of the way node refs",
+        100.0 * total as f64 / refs.max(1) as f64
+    );
+    for (i, name) in ["multipolygon and boundary", "route", "other"].iter().enumerate() {
+        println!("  {name}: {} relations, {} vertices", t.count[i], t.vertices[i]);
+    }
+    println!(
+        "heavier than one block ({bound}): {} relations with {} vertices ({:.1}% of all); heavier than 16 blocks: {} with {} vertices",
+        t.over[0],
+        t.over[1],
+        100.0 * t.over[1] as f64 / total.max(1) as f64,
+        t.over16[0],
+        t.over16[1]
+    );
+    println!("largest: relation {} with {} vertices", t.largest.1, t.largest.0);
+    println!("by vertex count (up to, relations, vertices):");
+    for i in 0..32 {
+        if t.hist[i] > 0 {
+            let upto = if i == 0 { 0 } else { (1u64 << i) - 1 };
+            println!("  {upto:>12} {:>10} {:>14}", t.hist[i], t.hist_vertices[i]);
+        }
+    }
     for (name, wall, cpu) in &ph.rows {
         println!("  {name}: {wall:.2} s wall, {cpu:.2} s cpu");
     }

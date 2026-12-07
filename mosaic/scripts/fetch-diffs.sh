@@ -13,7 +13,8 @@ case "$1" in
   get)
     kind=$2; first=$3; last=$4; dir=$5
     mkdir -p "$dir"
-    seq "$first" "$last" | while read -r n; do
+    # Not `seq`: BSD seq prints large numbers in exponent notation.
+    for ((n = first; n <= last; n++)); do
       f=$(printf '%s/%09d.osc.gz' "$dir" "$n")
       [ -s "$f" ] || echo "$BASE/$kind/$(path "$n").osc.gz $f"
     done | xargs -P 6 -n 2 sh -c 'curl -fsSL --retry 5 -o "$1.part" "$0" && mv "$1.part" "$1"'

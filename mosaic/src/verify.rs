@@ -371,7 +371,7 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
 
     // Space: extents in use and free extents tile the file without overlap.
     // What neither covers is slack inside the last unit of each extent,
-    // which the 256-byte allocation unit accounts for, so the comparison is
+    // which the allocation unit accounts for, so the comparison is
     // made in units.
     let mut spans: Vec<(u64, u64, &'static str)> = store
         .live_extents()

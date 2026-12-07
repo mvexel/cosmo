@@ -179,7 +179,7 @@ offset 4096   superblock slot 1 (4096 bytes)
 offset 8192   extents
 ```
 
-Everything after the superblocks is an *extent*: a run of 256-byte units
+Everything after the superblocks is an *extent*: a run of 32-byte units
 holding one block, one ID map page or one table. An extent is identified by
 its byte offset and byte length.
 

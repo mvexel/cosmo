@@ -127,6 +127,15 @@ enum Cmd {
     Verify { file: PathBuf },
     /// Print the element digest of a file.
     Digest { file: PathBuf },
+    /// Where the bytes of a file are: blocks by zoom, indexes, free space.
+    Stats { file: PathBuf },
+    /// Count the vertices the relations of a PBF would carry, without
+    /// converting it.
+    SimRelations {
+        input: PathBuf,
+        #[arg(long, default_value_t = 65536)]
+        block_weight: u64,
+    },
     /// Measure the node ID map a PBF would get, without converting it.
     SimIdmap {
         input: PathBuf,
@@ -501,6 +510,11 @@ fn main() -> Result<()> {
             input,
             nodes_per_block,
         } => sim::node_idmap(&input, nodes_per_block)?,
+        Cmd::SimRelations { input, block_weight } => sim::relation_load(&input, block_weight)?,
+        Cmd::Stats { file } => {
+            let store = store::Store::open(&file, false)?;
+            stats(&store);
+        }
         Cmd::Digest { file } => {
             let store = store::Store::open(&file, false)?;
             let (d, _) = scan::digest_mosaic(&store, false)?;
@@ -550,4 +564,80 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Print where the bytes of a file are. Reads the directory and the
+/// tables only, no block.
+fn stats(store: &store::Store) {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Z {
+        tiles: u64,
+        blocks: u64,
+        bytes: u64,
+        largest: u64,
+        most_parts: u64,
+    }
+    let mut by_zoom: BTreeMap<u8, Z> = BTreeMap::new();
+    let mut last = None;
+    let mut parts = 0u64;
+    let mut sizes: Vec<u32> = Vec::with_capacity(store.dir.len());
+    for (addr, ext) in store.dir.iter() {
+        let z = by_zoom.entry(addr.z()).or_default();
+        if last != Some(addr.tile()) {
+            z.tiles += 1;
+            parts = 0;
+            last = Some(addr.tile());
+        }
+        parts += 1;
+        z.blocks += 1;
+        z.bytes += ext.len as u64;
+        z.largest = z.largest.max(ext.len as u64);
+        z.most_parts = z.most_parts.max(parts);
+        sizes.push(ext.len);
+    }
+    sizes.sort_unstable();
+    let pct = |p: f64| sizes.get(((sizes.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(0);
+    println!("file: {} bytes, generation {}, elements {:?}", store.file_len(), store.sb.generation, store.sb.counts);
+    println!("blocks by zoom of their tile (zoom, tiles, blocks, MiB, largest block KiB, most blocks of one tile):");
+    let mut total = 0u64;
+    for (z, v) in &by_zoom {
+        let name = if *z > tile::ZMAX { "no geometry".to_string() } else { z.to_string() };
+        println!(
+            "  {name:>11} {:>9} {:>9} {:>10.1} {:>9.1} {:>6}",
+            v.tiles,
+            v.blocks,
+            util::mib(v.bytes),
+            v.largest as f64 / 1024.0,
+            v.most_parts
+        );
+        total += v.bytes;
+    }
+    println!(
+        "blocks: {} holding {:.1} MiB; size median {:.1} KiB, 90% {:.1}, 99% {:.1}, largest {:.1} KiB",
+        sizes.len(),
+        util::mib(total),
+        pct(0.5) as f64 / 1024.0,
+        pct(0.9) as f64 / 1024.0,
+        pct(0.99) as f64 / 1024.0,
+        sizes.last().copied().unwrap_or(0) as f64 / 1024.0
+    );
+    let mut kinds: BTreeMap<&'static str, (u64, u64, u64)> = BTreeMap::new();
+    for (e, what) in store.live_extents() {
+        let k = kinds.entry(what).or_default();
+        k.0 += 1;
+        k.1 += e.len as u64;
+        k.2 += e.units() * store::UNIT;
+    }
+    println!("extents (kind, count, MiB of content, MiB of space):");
+    for (what, (n, bytes, space)) in &kinds {
+        println!("  {what:<26} {n:>9} {:>10.2} {:>10.2}", util::mib(*bytes), util::mib(*space));
+    }
+    println!(
+        "free: {:.1} MiB in {} extents; tables: {} dangling references, {} relation pairs",
+        util::mib(store.alloc.free_units() * store::UNIT),
+        store.alloc.free_extents(),
+        store.dangling.len(),
+        store.relrel.len()
+    );
 }

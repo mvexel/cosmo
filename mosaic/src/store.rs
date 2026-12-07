@@ -1,6 +1,6 @@
 //! The file: two superblocks, then extents.
 //!
-//! Everything after the superblocks is an extent allocated in 256-byte
+//! Everything after the superblocks is an extent allocated in 32-byte
 //! units: element blocks, ID map pages, directory chunks and the free list.
 //! Nothing is overwritten in place. A commit writes the changed extents to
 //! free space, then one superblock that points at them; a reader or a
@@ -21,7 +21,7 @@ use xxhash_rust::xxh3::xxh3_64;
 pub const MAGIC: &[u8; 8] = b"MOSAIC03";
 pub const SB_SIZE: u64 = 4096;
 pub const DATA_START: u64 = 2 * SB_SIZE;
-pub const UNIT: u64 = 256;
+pub const UNIT: u64 = 32;
 
 pub const NODE: usize = 0;
 pub const WAY: usize = 1;
