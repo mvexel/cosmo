@@ -788,14 +788,18 @@ impl Decoder {
                     start: total as u32,
                     len: (len as u32) | (((v & 1) as u32) << 31),
                 });
-                total += len;
-            }
-            let nrefs = (total as usize).wrapping_sub(ref_base);
-            if rd.err || nrefs > data.len() * 2 + 2 * n || total > u32::MAX as u64 {
-                bail!("way frame: bad ref counts");
+                total = total.saturating_add(len);
             }
             if rd.err {
                 bail!("way frame truncated");
+            }
+            // Every stored ref is at least one byte of the inflated refs
+            // frame, and a closed way leaves its last ref out. The size of
+            // the block itself says nothing: a straight way with nodes in
+            // ID order and even steps deflates to a few bytes.
+            let nrefs = (total as usize).wrapping_sub(ref_base);
+            if total > u32::MAX as u64 || nrefs > frames[F_W_REFS].raw_len + n {
+                bail!("way frame: bad ref counts");
             }
             self.bufs[F_W] = buf;
             if mask & M_REFS != 0 {
@@ -1236,6 +1240,34 @@ mod tests {
             let _ = dec.rel_boxes(&bad, &mut boxes);
             let _ = dec.rel_boxes(&out[..i], &mut boxes);
         }
+    }
+
+    /// Found on the United States: a block whose ways deflate to far less
+    /// than a byte per vertex is a valid block.
+    #[test]
+    fn regular_ways_decode() {
+        let mut b = Batch::new();
+        for w in 0..4i64 {
+            b.push_way(w + 1, Meta::default());
+            for i in 0..2000i64 {
+                b.push_way_ref(1_000_000 + i, -1_000_000_000, 400_000_000 + 1000 * i as i32);
+            }
+        }
+        let mut enc = Encoder::new(3).unwrap();
+        let mut out = Vec::new();
+        enc.encode(&b, &[], &[0, 1, 2, 3], &[], &mut out).unwrap();
+        assert!(out.len() < 2000, "{} bytes", out.len());
+        let mut dec = Decoder::new().unwrap();
+        for mask in [M_ALL, M_W, M_W | M_REFS, M_W | M_GEOM] {
+            let mut d = Batch::new();
+            dec.decode(&out, mask, &mut d).unwrap();
+            assert_eq!(d.w_id, [1, 2, 3, 4]);
+            assert_eq!(d.way_refs(3).len(), 2000);
+        }
+        let mut d = Batch::new();
+        dec.decode(&out, M_ALL, &mut d).unwrap();
+        assert_eq!(d.way_refs(2)[1999], 1_001_999);
+        assert_eq!(d.way_lats(1)[1999], 400_000_000 + 1000 * 1999);
     }
 
     #[test]

@@ -74,7 +74,8 @@ impl Spill {
             self.file
                 .read_exact_at(&mut buf, off)
                 .context("spill read")?;
-            dec.decode(&buf, M_ALL, dst)?;
+            dec.decode(&buf, M_ALL, dst)
+                .with_context(|| format!("scratch chunk of {len} bytes at {off}"))?;
         }
         Ok(())
     }
