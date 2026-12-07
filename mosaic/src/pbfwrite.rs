@@ -248,7 +248,7 @@ impl PbfSink {
     pub fn new(tmp: &Path) -> Result<PbfSink> {
         Ok(PbfSink {
             spill: Spill::create(tmp, "pbfsink")?,
-            workers: Workers::new()?,
+            workers: Workers::new(2 << 30)?,
             limit: 512 << 10,
         })
     }

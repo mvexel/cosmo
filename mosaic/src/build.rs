@@ -30,6 +30,8 @@ pub struct BuildOpts {
     pub level: i32,
     /// Heap size at which a worker's partition buffer is spilled.
     pub spill_batch: usize,
+    /// Bound on the heap of all partition buffers together.
+    pub buffer: usize,
     pub tmp: PathBuf,
     pub sync: bool,
 }
@@ -561,7 +563,7 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     ph.mark("index blobs");
 
     let spill = Spill::create(&opts.tmp, "spill")?;
-    let workers = Workers::new()?;
+    let workers = Workers::new(opts.buffer)?;
     let threads = rayon::current_num_threads();
 
     // Which ways do relations refer to?

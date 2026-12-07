@@ -85,11 +85,25 @@ pub struct Worker {
     pub refs: Vec<i64>,
     pub lons: Vec<i32>,
     pub lats: Vec<i32>,
+    /// Heap bytes each buffer has reached since its memory was last given
+    /// back. A cleared buffer keeps its capacity, so this, not the current
+    /// content, is what the worker holds.
+    high: Vec<usize>,
+    high_total: usize,
+    /// When each buffer was last written to, in blocks.
+    stamp: Vec<u64>,
+    clock: u64,
+    budget: usize,
 }
 
 impl Worker {
-    fn new() -> Result<Self> {
+    fn new(budget: usize) -> Result<Self> {
         Ok(Worker {
+            high: Vec::new(),
+            high_total: 0,
+            stamp: Vec::new(),
+            clock: 0,
+            budget,
             index: HashMap::new(),
             keys: Vec::new(),
             batches: Vec::new(),
@@ -117,6 +131,8 @@ impl Worker {
                 self.batches.push(Batch::new());
                 self.keys.push(part);
                 self.is_touched.push(false);
+                self.high.push(0);
+                self.stamp.push(0);
                 self.index.insert(part, self.batches.len() - 1);
                 self.batches.len() - 1
             }
@@ -167,13 +183,36 @@ impl Worker {
     }
 
     /// Spill the buffers that the work since the last call grew past
-    /// `limit` bytes of heap.
+    /// `limit` bytes of heap. When the worker holds more than its budget,
+    /// spill the buffers that have been idle longest and give their memory
+    /// back: the input is in ID order, so the places a worker writes to
+    /// change over time and old buffers would otherwise pile up.
     pub fn after_block(&mut self, limit: usize, spill: &Spill) -> Result<()> {
         self.ucache.0 = usize::MAX;
+        self.clock += 1;
         for i in std::mem::take(&mut self.touched) {
             self.is_touched[i] = false;
-            if self.batches[i].heap_bytes() >= limit {
+            self.stamp[i] = self.clock;
+            let size = self.batches[i].heap_bytes();
+            if size > self.high[i] {
+                self.high_total += size - self.high[i];
+                self.high[i] = size;
+            }
+            if size >= limit {
                 self.flush(i, spill)?;
+            }
+        }
+        if self.high_total > self.budget {
+            let mut order: Vec<usize> = (0..self.batches.len()).filter(|&i| self.high[i] > 0).collect();
+            order.sort_unstable_by_key(|&i| self.stamp[i]);
+            for i in order {
+                if self.high_total <= self.budget / 2 {
+                    break;
+                }
+                self.flush(i, spill)?;
+                self.batches[i] = Batch::new();
+                self.high_total -= self.high[i];
+                self.high[i] = 0;
             }
         }
         self.cur = (u64::MAX, usize::MAX);
@@ -197,11 +236,12 @@ pub struct Workers {
 }
 
 impl Workers {
-    pub fn new() -> Result<Workers> {
+    /// `budget` bounds the heap bytes of all partition buffers together.
+    pub fn new(budget: usize) -> Result<Workers> {
         let n = rayon::current_num_threads().max(1);
         Ok(Workers {
             workers: (0..n + 1)
-                .map(|_| Worker::new().map(Mutex::new))
+                .map(|_| Worker::new(budget / (n + 1)).map(Mutex::new))
                 .collect::<Result<_>>()?,
         })
     }

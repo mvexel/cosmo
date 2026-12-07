@@ -122,6 +122,64 @@ pub fn scan(store: &Store, mask: u32) -> Result<Totals> {
         })
 }
 
+/// What expanding every stored ring recipe yields.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingTotals {
+    /// Relations that carry a recipe.
+    pub relations: u64,
+    /// Of those, relations in which every way member is part of a ring.
+    pub complete: u64,
+    pub rings: u64,
+    pub inner: u64,
+    pub vertices: u64,
+    /// Rings whose first and last vertex differ. Must be zero.
+    pub open: u64,
+}
+
+/// Build the polygon rings of every multipolygon and boundary relation from
+/// the relation's own record: only the member and geometry frames of each
+/// block are inflated, and no other record is looked up.
+pub fn rings(store: &Store) -> Result<RingTotals> {
+    use crate::block::{M_GEOM, M_R};
+    let blocks: Vec<_> = store.dir.iter().collect();
+    blocks
+        .par_iter()
+        .map_init(
+            || (Decoder::new(), Batch::new()),
+            |(dec, batch), (_, ext)| -> Result<RingTotals> {
+                let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+                batch.clear();
+                dec.decode(store.slice(*ext)?, M_R | M_GEOM, batch)?;
+                let mut t = RingTotals::default();
+                for row in 0..batch.r_id.len() as u32 {
+                    let words = batch.rel_rings(row);
+                    let Some(&head) = words.first() else { continue };
+                    t.relations += 1;
+                    t.complete += (head & 1 == 0) as u64;
+                    for (inner, lons, lats) in crate::rings::expand(batch, row) {
+                        t.rings += 1;
+                        t.inner += inner as u64;
+                        t.vertices += lons.len() as u64;
+                        let closed = lons.len() >= 4
+                            && lons.first() == lons.last()
+                            && lats.first() == lats.last();
+                        t.open += !closed as u64;
+                    }
+                }
+                Ok(t)
+            },
+        )
+        .try_reduce(RingTotals::default, |mut a, b| {
+            a.relations += b.relations;
+            a.complete += b.complete;
+            a.rings += b.rings;
+            a.inner += b.inner;
+            a.vertices += b.vertices;
+            a.open += b.open;
+            Ok(a)
+        })
+}
+
 /// The same totals from a PBF through `osmpbf`, for the read benchmark.
 /// Way and relation vertices do not exist in a plain PBF, so `vertices`
 /// stays zero and way coordinates are not in the sum.

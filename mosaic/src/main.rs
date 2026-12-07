@@ -52,6 +52,9 @@ enum Cmd {
         level: i32,
         #[arg(long, default_value_t = 4)]
         spill_mib: usize,
+        /// Memory for the partition buffers of all threads together, in MiB.
+        #[arg(long, default_value_t = 3072)]
+        buffer_mib: usize,
         #[arg(long)]
         tmp: Option<PathBuf>,
         #[arg(long)]
@@ -66,6 +69,9 @@ enum Cmd {
     },
     /// The same count from a PBF through the osmpbf crate.
     ScanPbf { file: PathBuf },
+    /// Build the rings of every multipolygon and boundary relation from the
+    /// relation records alone and count them.
+    Rings { file: PathBuf },
     /// Write every element to a PBF sorted by type and ID.
     Export {
         file: PathBuf,
@@ -304,6 +310,7 @@ fn main() -> Result<()> {
             block_weight,
             level,
             spill_mib,
+            buffer_mib,
             tmp,
             no_sync,
         } => {
@@ -323,6 +330,7 @@ fn main() -> Result<()> {
                 target_weight: block_weight,
                 level,
                 spill_batch: spill_mib << 20,
+                buffer: buffer_mib << 20,
                 tmp,
                 sync: !no_sync,
             };
@@ -347,6 +355,22 @@ fn main() -> Result<()> {
                 util::cpu_seconds() - cpu0,
                 util::peak_rss_mib()
             );
+        }
+        Cmd::Rings { file } => {
+            let cpu0 = util::cpu_seconds();
+            let t0 = Instant::now();
+            let store = store::Store::open(&file, false)?;
+            let t = scan::rings(&store)?;
+            println!("{t:?}");
+            println!(
+                "rings: {:.2} s wall, {:.2} s cpu, peak RSS {:.0} MiB",
+                t0.elapsed().as_secs_f64(),
+                util::cpu_seconds() - cpu0,
+                util::peak_rss_mib()
+            );
+            if t.open != 0 {
+                bail!("{} rings are not closed", t.open);
+            }
         }
         Cmd::ScanPbf { file } => {
             let cpu0 = util::cpu_seconds();
