@@ -133,17 +133,12 @@ impl PbfIndex {
         work: impl Fn(&PrimitiveBlock) -> Result<T> + Sync,
         mut consume: impl FnMut(T) -> Result<()>,
     ) -> Result<()> {
-        let chunk = rayon::current_num_threads() * 4;
-        for part in self.blobs[range].chunks(chunk.max(1)) {
-            let res: Vec<Result<T>> = part
-                .par_iter()
-                .map(|&off| work(&read_block(&self.path, off)?))
-                .collect();
-            for r in res {
-                consume(r?)?;
-            }
-        }
-        Ok(())
+        crate::util::in_order(
+            &self.blobs[range],
+            rayon::current_num_threads() * 4,
+            |&off| work(&read_block(&self.path, off)?),
+            |r| consume(r?),
+        )
     }
 
     /// Run `work` on every block of `range` in parallel, order not kept.

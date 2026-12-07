@@ -62,7 +62,8 @@ stage_crash() {
   local d="$WORK/crash"; rm -rf "$d"; mkdir -p "$d"
   osmium extract -b "$CITY_BOX" -s complete_ways --overwrite -o "$d/city.osm.pbf" "$CA_PBF" || return 1
   "$MOSAIC" build "$d/city.osm.pbf" "$d/city.mosaic" --tmp "$d" 2>/dev/null | grep -E "^file:" || return 1
-  local diffs; diffs=$(ls "$HOURS"/*.osc.gz | sed -n 2,4p)
+  # Every hourly diff: most of them change nothing in a city.
+  local diffs; diffs=$(ls "$HOURS"/*.osc.gz)
   cp "$d/city.mosaic" "$d/probe.mosaic"
   # Regional diffs for the city; the crash test uses the one with most changes.
   # shellcheck disable=SC2086

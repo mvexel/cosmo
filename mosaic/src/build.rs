@@ -793,12 +793,15 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     store.sync = opts.sync;
     // Per element type and tile with several blocks: (first ID, block).
     let mut bounds: [HashMap<Tile, Vec<(i64, Tile)>>; 3] = Default::default();
-    for group in parts.chunks(threads.max(1)) {
-        let outs: Vec<Result<PartOut>> = group
-            .par_iter()
-            .map(|(part, chunks)| build_partition(*part, chunks, &spill, opts))
-            .collect();
-        for out in outs {
+    // Two groups of partitions are in memory at a time, so half the threads
+    // to a group; a partition's blocks are encoded by whichever threads are
+    // free. California, 8 threads: 3.8 GB at a group of 4, 4.2 GB at 8, for
+    // one second of wall time.
+    crate::util::in_order(
+        &parts,
+        (threads / 2).max(1),
+        |(part, chunks)| build_partition(*part, chunks, &spill, opts),
+        |out| {
             let out = out?;
             rep.placed += out.placed;
             for (ty, id, addr) in out.bounds {
@@ -817,8 +820,9 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
                 rep.frame_bytes[f] += out.frame_bytes[f];
                 rep.frame_raw[f] += out.frame_raw[f];
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
     drop(spill);
     ph.mark("blocks");
 
