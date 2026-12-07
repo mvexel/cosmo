@@ -49,7 +49,14 @@ pub fn node_idmap(input: &Path, nodes_per_block: u64) -> Result<()> {
             // not otherwise accessed while the workers run, and AtomicU16
             // has the layout of u16.
             let a = unsafe { AtomicU16::from_ptr((ptr as *mut u16).add(i)) };
-            let _ = a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1));
+            // Count up to the largest value and stay there.
+            let mut v = a.load(Ordering::Relaxed);
+            while v != u16::MAX {
+                match a.compare_exchange_weak(v, v + 1, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(now) => v = now,
+                }
+            }
         };
         idx.unordered(idx.node_range(), |block| {
             for g in block.groups() {

@@ -48,7 +48,9 @@ enum Cmd {
     Build {
         input: PathBuf,
         output: PathBuf,
-        #[arg(long, default_value_t = 8)]
+        /// Zoom of the tiles the input is sorted into before blocks are
+        /// built. Does not change the file; deeper means less memory.
+        #[arg(long, default_value_t = 10)]
         part_zoom: u8,
         #[arg(long, default_value_t = 65536)]
         block_weight: u32,
@@ -57,7 +59,7 @@ enum Cmd {
         #[arg(long, default_value_t = 4)]
         spill_mib: usize,
         /// Memory for the partition buffers of all threads together, in MiB.
-        #[arg(long, default_value_t = 3072)]
+        #[arg(long, default_value_t = 512)]
         buffer_mib: usize,
         #[arg(long)]
         tmp: Option<PathBuf>,

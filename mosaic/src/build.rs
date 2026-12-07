@@ -50,6 +50,9 @@ pub struct BuildReport {
     pub rel_vertices: u64,
     pub member_ways: u64,
     pub spill_bytes: u64,
+    /// Node index: bytes of the ID set in memory, bytes of the mapped
+    /// coordinate file.
+    pub node_index: (u64, u64),
     pub blocks: u64,
     pub block_bytes: u64,
     pub frame_bytes: [u64; NFRAMES],
@@ -201,7 +204,6 @@ fn way_block(
 ) -> Result<WayOut> {
     let mut out = WayOut::default();
     let mut last = (Tile::ABSENT, u64::MAX);
-    let mut hint = 0usize;
     for g in block.groups() {
         for way in g.ways() {
             let id = way.id();
@@ -214,7 +216,7 @@ fn way_block(
             let mut bbox = BBox::EMPTY;
             for r in way.refs() {
                 refs.push(r);
-                match nodes.lookup(r, &mut hint) {
+                match nodes.lookup(r) {
                     Some((lon, lat)) => {
                         bbox.add(lon, lat);
                         lons.push(lon);
@@ -298,7 +300,6 @@ fn rel_block(
 ) -> Result<RelOut> {
     let mut out = RelOut::default();
     let mut last = (Tile::ABSENT, u64::MAX);
-    let mut hint = 0usize;
     // Geometry is resolved into scratch first: the partition depends on it.
     let mut mem: Vec<(u8, i64, &str, u32)> = Vec::new();
     let mut lons: Vec<i32> = Vec::new();
@@ -315,7 +316,7 @@ fn rel_block(
                 let before = lons.len();
                 let ty = match m.member_type {
                     RelMemberType::Node => {
-                        if let Some((lon, lat)) = nodes.lookup(m.member_id, &mut hint) {
+                        if let Some((lon, lat)) = nodes.lookup(m.member_id) {
                             lons.push(lon);
                             lats.push(lat);
                         }
@@ -705,6 +706,7 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     }
     rep.counts[NODE] = node_writer.count;
     let nodes = node_writer.finish()?;
+    rep.node_index = (nodes.set_bytes(), rep.counts[NODE] * 8);
     workers.flush_all(&spill)?;
     ph.mark("nodes");
 
@@ -892,7 +894,12 @@ impl BuildReport {
                 self.idmap_pages[ty], self.idmap_runs[ty], self.idmap_home_runs[ty], mib(self.idmap_bytes[ty]),
                 self.idmap_bytes[ty] as f64 / self.counts[ty].max(1) as f64);
         }
-        println!("spill: {:.1} MiB", mib(self.spill_bytes));
+        println!(
+            "temporary: node coordinates {:.1} MiB mapped and node IDs {:.1} MiB in memory, spill {:.1} MiB",
+            mib(self.node_index.1),
+            mib(self.node_index.0),
+            mib(self.spill_bytes)
+        );
         println!(
             "file: {:.1} MiB, {:.3}x the input ({:.1} MiB)",
             mib(self.file_bytes),

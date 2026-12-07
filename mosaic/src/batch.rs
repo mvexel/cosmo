@@ -492,33 +492,6 @@ impl StrMap for Intern {
     }
 }
 
-/// Translation table filled on demand. Right when many rows are copied
-/// between one pair of batches.
-#[derive(Default)]
-pub struct SidMap {
-    map: Vec<u32>,
-}
-
-impl StrMap for SidMap {
-    #[inline]
-    fn map(&mut self, src: &Batch, dst: &mut Batch, sid: u32) -> u32 {
-        if sid == 0 {
-            return 0;
-        }
-        let i = sid as usize;
-        if i >= self.map.len() {
-            self.map.resize(src.strings.len().max(i + 1), u32::MAX);
-        }
-        let m = self.map[i];
-        if m != u32::MAX {
-            return m;
-        }
-        let id = dst.strings.intern(src.strings.get(sid));
-        self.map[i] = id;
-        id
-    }
-}
-
 /// Bounding box helper for coordinate slices that may hold `NO_COORD`.
 pub fn first_valid(lons: &[i32], lats: &[i32]) -> Option<(i32, i32)> {
     lons.iter()

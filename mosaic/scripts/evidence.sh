@@ -105,7 +105,7 @@ stage_sims() {
 
 stage_us() {
   mkdir -p "$WORK/us"
-  T "mosaic build" "$MOSAIC" build "$US_PBF" "$WORK/us/us.mosaic" --tmp "$WORK/us" --buffer-mib 2048 || return 1
+  T "mosaic build" "$MOSAIC" build "$US_PBF" "$WORK/us/us.mosaic" --tmp "$WORK/us" || return 1
   "$MOSAIC" stats "$WORK/us/us.mosaic" || return 1
   T "mosaic check" "$MOSAIC" check "$WORK/us/us.mosaic" "$US_PBF" || return 1
   "$MOSAIC" rings "$WORK/us/us.mosaic" || return 1
