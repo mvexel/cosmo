@@ -1,0 +1,7 @@
+17:53:40
+rchar: 15754686784
+read_bytes: 13162013356032
+write_bytes: 30712320000
+   2753 05:05:46
+workingset_refault_file 3211152693
+pgmajfault 8572319

@@ -1,0 +1,109 @@
+  index blobs: 0.41 s wall, 0.41 s cpu
+  scan relation members: 0.35 s wall, 1.83 s cpu
+  nodes: 74.42 s wall, 443.49 s cpu; its one consuming thread worked 16.70 s and waited 56.94 s
+  ways: 87.68 s wall, 635.65 s cpu; its one consuming thread worked 6.06 s and waited 80.85 s
+  relations: 4.66 s wall, 26.09 s cpu; its one consuming thread worked 0.06 s and waited 3.29 s
+  blocks: 122.98 s wall, 701.38 s cpu; its one consuming thread worked 17.44 s and waited 104.44 s
+  ID maps and commit: 16.52 s wall, 78.16 s cpu
+elements: 1615898327 nodes (48509825 tagged), 163679025 ways (1878579661 refs, 0 missing nodes), 1638025 relations (14799648 members, 318843088 inline vertices, 7815590 distinct member ways); 113899 references to elements not in the file
+blocks: 1314842 holding 20156.6 MiB (mean 15.7 KiB); 247801541 elements are in tiles with more than one block
+frames (stored MiB, share, raw MiB):
+  strings                  1268.1    6.3%     2072.0
+  tagged nodes              284.6    1.4%      301.7
+  tagged node tags          147.8    0.7%      346.1
+  tagged node meta          177.3    0.9%      325.6
+  untagged nodes           6359.2   31.6%     7848.4
+  untagged node meta       1426.1    7.1%     8453.7
+  way ids                   295.7    1.5%      389.9
+  way node refs            1694.1    8.4%     2719.7
+  way coords               6017.4   29.9%     6569.0
+  way tags                  546.5    2.7%     1334.5
+  way meta                  668.2    3.3%     1189.6
+  relation members           52.0    0.3%       79.2
+  relation geometry        1108.9    5.5%     1235.6
+  relation tags              13.3    0.1%       14.8
+  relation meta              16.7    0.1%       17.2
+  relation boxes             18.5    0.1%       18.5
+node ID map: 217121 pages, 402269734 runs (465679591 by home tile), 787.1 MiB (0.511 bytes per element)
+way ID map: 24143 pages, 71233089 runs (80032143 by home tile), 208.0 MiB (1.332 bytes per element)
+relation ID map: 341 pages, 1163482 runs (1235797 by home tile), 5.2 MiB (3.330 bytes per element)
+temporary: node coordinates 12328.3 MiB mapped and node IDs 1240.5 MiB in memory, spill 20022.9 MiB in 32547 partitions, the largest 431.0 MiB
+file: 21191.9 MiB, 1.619x the input (13085.8 MiB)
+time: 307.0 s wall, 1887.0 s cpu, peak RSS 18311 MiB
+mosaic build: 307.26 s wall, 1772.31+114.94 s cpu, 18750108 KiB RSS
+file: 22221329952 bytes, generation 1, elements [1615898327, 163679025, 1638025]
+blocks by zoom of their tile (zoom, tiles, blocks, MiB, largest block KiB, most blocks of one tile):
+            0         1         9        3.0     932.5      9
+            1         1         1        0.1     150.7      1
+            2         3         6        0.5     308.0      3
+            3         7        30        3.1     271.9     21
+            4        10        60        4.5     316.1     22
+            5        24       207       19.8    6778.0     45
+            6        65       750       45.1    1845.6     70
+            7       177      1084       53.3    1176.8     46
+            8       531      1565       68.3    1505.6     18
+            9      1742      3038      108.1    1218.6     19
+           10      4171      5374      133.8     722.6     24
+           11     31784     33183      358.1     335.3     15
+           12     74668     75775     1029.7     308.4      7
+           13    187582    188019     2937.0     118.8      6
+           14    279442    279491     4065.9      62.9      3
+           15    282765    282774     3628.3      63.7      3
+           16    344734    441216     7696.9      85.2     52
+  no geometry      2260      2260        0.9       3.0      1
+blocks: 1314842 holding 20156.6 MiB; size median 14.3 KiB, 90% 31.9, 99% 46.2, largest 6778.0 KiB
+extents (kind, count, MiB of content, MiB of space):
+  ID map page                   241605    1000.25    1003.83
+  ID map table                       3       1.26       1.26
+  block                        1314842   20156.61   20176.06
+  dangling reference table           1       0.24       0.24
+  directory chunk                  398      10.41      10.42
+  directory root                     1       0.00       0.00
+  free list                          1       0.00       0.00
+  relation table                     1       0.08       0.08
+free: 0.0 MiB in 0 extents; tables: 113522 dangling references, 31200 relation pairs
+mosaic: [1615898327, 163679025, 1638025] elements, 163679025 ways with geometry
+pbf:    [1615898327, 163679025, 1638025] elements, 0 ways with geometry
+elements: identical
+mosaic check: 88.48 s wall, 618.36+11.28 s cpu, 8298424 KiB RSS
+900417 multipolygon and boundary relations carry rings, 899561 of them with every way member in a ring; 2946503 rings (1683166 inner) of 214618916 vertices; 0 rings are not closed
+rings: 2.20 s wall, 13.02 s cpu, peak RSS 20396 MiB
+Totals { nodes: 1615898327, ways: 163679025, rels: 1638025, tags: 725977508, refs: 1878579661, members: 14799648, vertices: 318843088, sum: 7495295556484371010 }
+scan: 14.01 s wall, 107.73 s cpu, peak RSS 20372 MiB
+memory of the reader itself, without the mapped file: 289 MiB at most
+mosaic scan all: 14.14 s wall, 106.87+0.97 s cpu, 20860496 KiB RSS
+Totals { nodes: 48509825, ways: 163679025, rels: 1638025, tags: 725977508, refs: 1878579661, members: 14799648, vertices: 318843088, sum: 17754699625715741599 }
+scan: 7.49 s wall, 55.34 s cpu, peak RSS 20469 MiB
+memory of the reader itself, without the mapped file: 287 MiB at most
+mosaic scan geometry: 7.65 s wall, 54.72+0.77 s cpu, 20959864 KiB RSS
+Totals { nodes: 1615898327, ways: 163679025, rels: 1638025, tags: 725977508, refs: 1878579661, members: 14799648, vertices: 0, sum: 8724100094040770905 }
+scan: 53.55 s wall, 351.78 s cpu, peak RSS 114 MiB
+osmpbf scan: 53.55 s wall, 344.87+6.91 s cpu, 116648 KiB RSS
+osmium fileinfo: 52.90 s wall, 339.66+7.30 s cpu, 88056 KiB RSS
+osmium add-locations-to-ways: 398.66 s wall, 1638.60+49.05 s cpu, 25484228 KiB RSS
+mosaic: [1615898327, 163679025, 1638025] elements, 163679025 ways with geometry
+pbf:    [1615898327, 163679025, 1638025] elements, 163679025 ways with geometry
+way geometry: identical
+elements: identical
+mosaic check (way geometry): 104.25 s wall, 741.43+17.05 s cpu, 15410372 KiB RSS
+== city  bbox -122.52,37.70,-122.35,37.83
+mosaic: 1.22 s wall, 2.37+0.36 s cpu, 572864 KiB RSS
+wrote [2215601, 271827, 6752] elements
+read 40.6 MiB of 21191.9 MiB (0.19%), output 21.2 MiB; the blocks of the tiles over the box hold 48.5 MiB
+extract: open 0.32 s, select 0.10 s, write 0.76 s; 2.70 s cpu, peak RSS 559 MiB
+osmium: 97.16 s wall, 620.86+14.27 s cpu, 3844356 KiB RSS
+osmium diff: identical
+== county  bbox -118.95,33.70,-117.65,34.82
+mosaic: 16.44 s wall, 40.56+2.19 s cpu, 3276284 KiB RSS
+wrote [47608236, 4986343, 66040] elements
+read 561.5 MiB of 21191.9 MiB (2.65%), output 374.4 MiB; the blocks of the tiles over the box hold 555.9 MiB
+extract: open 0.31 s, select 1.47 s, write 14.58 s; 42.68 s cpu, peak RSS 3199 MiB
+osmium: 96.99 s wall, 616.63+14.84 s cpu, 3925116 KiB RSS
+osmium diff: identical
+== region  bbox -124.50,37.00,-119.00,42.00
+mosaic: 19.57 s wall, 57.00+2.72 s cpu, 4318360 KiB RSS
+wrote [72757455, 7025157, 77488] elements
+read 963.7 MiB of 21191.9 MiB (4.55%), output 612.3 MiB; the blocks of the tiles over the box hold 955.1 MiB
+extract: open 0.29 s, select 2.43 s, write 16.75 s; 59.63 s cpu, peak RSS 4217 MiB
+osmium: 100.81 s wall, 643.82+15.27 s cpu, 3981240 KiB RSS
+osmium diff: identical

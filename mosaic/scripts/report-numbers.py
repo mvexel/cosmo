@@ -266,6 +266,22 @@ def main():
             for other in ("osmium-altw-all-nodes", "osmium-altw"):
                 ratios(med, "mosaic-build", other)
 
+    text = load(root, "uslowmem.log")
+    if text:
+        print("\n== the United States build under a memory limit")
+        m = re.search(r"^mosaic build within (\d+) GiB: ([\d.]+) s wall, ([\d.]+)\+([\d.]+) s cpu, (\d+) KiB RSS", text, re.M)
+        if m:
+            print("  limit %s GiB: %.2f s wall, %.1f CPU-s (%.1f user, %.1f system), %.0f MiB" % (
+                m[1], float(m[2]), float(m[3]) + float(m[4]), float(m[3]), float(m[4]), int(m[5]) / 1024))
+        for name, wall, cpu in re.findall(r"^  ([A-Za-z ]+): ([\d.]+) s wall, ([\d.]+) s cpu", text, re.M)[:7]:
+            print("  %s: %s s wall, %s CPU-s" % (name, wall, cpu))
+        m = re.search(r"^file: (\d+) bytes", text, re.M)
+        if m:
+            print("  file: %s bytes" % m[1])
+        m = re.search(r"^exit status (\d+)", text, re.M)
+        if m:
+            print("  exit status %s" % m[1])
+
     for name, title in (("extracts.log", "California"), ("us.log", "United States"), ("usdiffs.log", "United States after the diffs")):
         text = load(root, name)
         if text and extracts(text):
@@ -306,16 +322,19 @@ def main():
         chunks = re.split(r"^== (\S+)$", text, flags=re.M) if name == "sims.log" else ["", "planet", text]
         for path, body in zip(chunks[1::2], chunks[2::2]):
             key = "California" if "california" in path else "United States" if "us-" in path else "planet"
-            s = {}
-            m = re.search(r"^ways: (\d+) with (\d+) node refs", body, re.M)
-            s["ways"], s["refs"] = int(m[1]), int(m[2])
-            m = re.search(r"^relations: (\d+) with (\d+) node, (\d+) way and (\d+) relation members", body, re.M)
-            s["rels"], s["members"] = int(m[1]), int(m[2]) + int(m[3]) + int(m[4])
-            s["rverts"] = int(re.search(r"^relation vertices: (\d+)", body, re.M)[1])
-            s["nodes"] = int(re.search(r"^nodes: (\d+)", body, re.M)[1])
-            m = re.search(r"^node ID map: (\d+) pages, (\d+) runs, ([\d.]+) MiB, ([\d.]+) bytes per node, mean page (\d+) bytes", body, re.M)
-            s["pages"], s["runs"], s["idmap"], s["page"] = int(m[1]), int(m[2]), float(m[3]), int(m[5])
-            sims[key] = s
+            found = [
+                re.search(r"^ways: (\d+) with (\d+) node refs", body, re.M),
+                re.search(r"^relations: (\d+) with (\d+) node, (\d+) way and (\d+) relation members", body, re.M),
+                re.search(r"^relation vertices: (\d+)", body, re.M),
+                re.search(r"^nodes: (\d+)", body, re.M),
+                re.search(r"^node ID map: (\d+) pages, (\d+) runs, ([\d.]+) MiB, ([\d.]+) bytes per node, mean page (\d+) bytes", body, re.M),
+            ]
+            if not all(found):
+                continue  # a stage that has not finished
+            w, r, v, n, m = found
+            sims[key] = dict(
+                ways=int(w[1]), refs=int(w[2]), rels=int(r[1]), members=int(r[2]) + int(r[3]) + int(r[4]),
+                rverts=int(v[1]), nodes=int(n[1]), pages=int(m[1]), runs=int(m[2]), idmap=float(m[3]), page=int(m[5]))
     if sims:
         print("\n== counted on the PBF, and the simulated node ID map")
         for key, s in sims.items():
@@ -409,8 +428,20 @@ def main():
         print("  together %d s = %.1f hours" % (total, total / 3600))
     text = load(root, "disk.tsv")
     if text:
-        peak = max(int(line.split("\t")[1]) for line in text.splitlines() if line.count("\t") == 1 and line.split("\t")[1].isdigit())
-        print("  most disk in use by the scratch directory: %.1f GiB = %.1f GB" % (peak / 2**30, peak / 1e9))
+        rows = [line.split("\t") for line in text.splitlines()]
+        rows = [r for r in rows if len(r) >= 2 and r[1].isdigit()]
+        when, peak = max(((r[0], int(r[1])) for r in rows), key=lambda x: x[1])
+        print("  most bytes in the scratch directory: %.1f GiB = %.1f GB, at %s" % (peak / 2**30, peak / 1e9, when))
+        # Samples with a third column also give the used bytes of the
+        # filesystem, which count temporary files that have no name.
+        fs = [(r[0], int(r[1]), int(r[2])) for r in rows if len(r) >= 3 and r[2].isdigit()]
+        if fs:
+            base = min(u - d for _, d, u in fs)
+            when, total = max(((t, u - base) for t, d, u in fs), key=lambda x: x[1])
+            print("  from %s the filesystem was sampled too: most in use %.1f GiB = %.1f GB, at %s," % (
+                fs[0][0], total / 2**30, total / 1e9, when))
+            print("    files that the directory does not list held %.1f GB at most" % (
+                max(u - base - d for _, d, u in fs) / 1e9))
 
 
 if __name__ == "__main__":

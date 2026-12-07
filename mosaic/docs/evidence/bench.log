@@ -1,0 +1,42 @@
+-rw-r--r-- 1 user user 2254926218 Dec  7 07:53 ~/mosaic-work/ev/bench/altw-all.osm.pbf
+-rw-r--r-- 1 user user 1404188542 Dec  7 07:54 ~/mosaic-work/ev/bench/altw.osm.pbf
+-rw-r--r-- 1 user user 2286635040 Dec  7 07:52 ~/mosaic-work/ev/bench/bench.mosaic
+== read
+1	osmpbf	3.58	27.21	0.30	79492	0
+1	mosaic-geometry	0.66	4.44	0.04	2157876	0
+1	mosaic-all	1.41	10.79	0.06	2162144	0
+1	osmium-fileinfo	4.10	26.47	0.53	70252	0
+2	osmium-fileinfo	4.10	26.50	0.69	70668	0
+2	mosaic-geometry	0.61	4.41	0.04	2158056	0
+2	mosaic-all	1.43	10.80	0.06	2162060	0
+2	osmpbf	4.54	27.20	0.85	80108	0
+3	osmium-fileinfo	4.06	26.29	0.74	71528	0
+3	osmpbf	4.61	27.46	0.83	74556	0
+3	mosaic-all	1.41	10.73	0.06	2162000	0
+3	mosaic-geometry	0.61	4.46	0.04	2157936	0
+4	mosaic-geometry	0.61	4.43	0.05	2157712	0
+4	mosaic-all	1.41	10.76	0.06	2162092	0
+4	osmium-fileinfo	4.10	26.47	0.75	88884	0
+4	osmpbf	4.75	27.47	0.82	82256	0
+5	osmium-fileinfo	4.07	26.36	0.65	70012	0
+5	osmpbf	4.59	27.53	0.85	72852	0
+5	mosaic-geometry	0.63	4.44	0.05	2157996	0
+5	mosaic-all	1.41	10.74	0.06	2162244	0
+~/mosaic-work/ev/bench/read.tsv.mosaic-all.log:memory of the reader itself, without the mapped file: 44 MiB at most
+~/mosaic-work/ev/bench/read.tsv.mosaic-geometry.log:memory of the reader itself, without the mapped file: 39 MiB at most
+== write
+1	mosaic-build	21.63	126.21	6.31	3367292	0
+1	osmium-altw-all-nodes	35.03	150.27	4.42	4294700	0
+1	osmium-altw	29.15	110.78	3.74	4296868	0
+2	osmium-altw-all-nodes	34.83	150.13	4.57	4294120	0
+2	mosaic-build	22.81	125.94	6.39	3444600	0
+2	osmium-altw	29.21	110.30	3.78	4300492	0
+3	osmium-altw	29.27	110.49	3.74	4298308	0
+3	osmium-altw-all-nodes	34.90	150.05	4.51	4297580	0
+3	mosaic-build	23.27	126.42	6.77	3547084	0
+4	osmium-altw	29.23	110.24	3.78	4302204	0
+4	osmium-altw-all-nodes	34.79	150.17	4.43	4287248	0
+4	mosaic-build	22.74	127.00	6.39	3574852	0
+5	mosaic-build	22.13	125.34	6.46	3416780	0
+5	osmium-altw-all-nodes	35.02	149.83	4.55	4294440	0
+5	osmium-altw	29.46	110.94	3.88	4297964	0

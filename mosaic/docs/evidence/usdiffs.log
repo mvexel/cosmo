@@ -1,0 +1,66 @@
+applied 24 diffs: [413857, 62526, 1990] elements; 50.28 s wall (34.20 s of it cutting diffs to the region), 79.86 s cpu, peak RSS 912 MiB; file 21232.8 MiB, free 37.1 MiB in 7158 extents, 1314839 blocks
+file: 22264221920 bytes, generation 25, elements [1616193956, 163710500, 1638707]
+blocks by zoom of their tile (zoom, tiles, blocks, MiB, largest block KiB, most blocks of one tile):
+            0         1         9        3.0     932.5      9
+            1         1         1        0.1     150.7      1
+            2         3         6        0.5     308.4      3
+            3         7        30        3.1     271.9     21
+            4        10        60        4.5     316.1     22
+            5        24       207       19.8    6778.0     45
+            6        65       750       45.1    1845.6     70
+            7       177      1084       53.3    1177.1     46
+            8       531      1565       68.3    1505.6     18
+            9      1742      3038      108.2    1218.6     19
+           10      4171      5374      133.9     722.6     24
+           11     31784     33183      358.2     335.3     15
+           12     74667     75774     1029.8     308.4      7
+           13    187582    188019     2937.4     118.8      6
+           14    279441    279490     4066.5      62.9      3
+           15    282764    282773     3629.0      63.7      3
+           16    344734    441216     7698.4      85.2     52
+  no geometry      2260      2260        0.9       3.0      1
+blocks: 1314839 holding 20160.2 MiB; size median 14.3 KiB, 90% 31.9, 99% 46.2, largest 6778.0 KiB
+extents (kind, count, MiB of content, MiB of space):
+  ID map page                   241661    1000.35    1003.93
+  ID map table                       3       1.25       1.25
+  block                        1314839   20160.17   20179.62
+  dangling reference table           1       0.24       0.24
+  directory chunk                  398      10.43      10.43
+  directory root                     1       0.00       0.00
+  free list                          1       0.14       0.14
+  relation table                     1       0.08       0.08
+free: 37.1 MiB in 7158 extents; tables: 113599 dangling references, 31214 relation pairs
+osmium apply-changes: 250.66 s wall, 1289.71+24.50 s cpu, 369640 KiB RSS
+mosaic: [1616193956, 163710500, 1638707] elements, 163710500 ways with geometry
+pbf:    [1616193956, 163710500, 1638707] elements, 0 ways with geometry
+elements: identical
+mosaic check: 88.98 s wall, 623.75+14.99 s cpu, 20589660 KiB RSS
+900795 multipolygon and boundary relations carry rings, 899930 of them with every way member in a ring; 2947417 rings (1683586 inner) of 214645653 vertices; 0 rings are not closed
+rings: 1.74 s wall, 10.37 s cpu, peak RSS 20631 MiB
+== city  bbox -122.52,37.70,-122.35,37.83
+mosaic: 1.28 s wall, 2.48+0.28 s cpu, 584756 KiB RSS
+wrote [2215617, 271835, 6752] elements
+read 40.6 MiB of 21232.8 MiB (0.19%), output 21.2 MiB; the blocks of the tiles over the box hold 48.5 MiB
+extract: open 0.35 s, select 0.08 s, write 0.82 s; 2.73 s cpu, peak RSS 571 MiB
+osmium: 96.64 s wall, 616.38+14.40 s cpu, 3832780 KiB RSS
+osmium diff: identical
+== county  bbox -118.95,33.70,-117.65,34.82
+mosaic: 16.43 s wall, 40.63+2.24 s cpu, 3255272 KiB RSS
+wrote [47608612, 4986464, 66048] elements
+read 561.5 MiB of 21232.8 MiB (2.64%), output 374.4 MiB; the blocks of the tiles over the box hold 555.9 MiB
+extract: open 0.31 s, select 1.49 s, write 14.56 s; 42.80 s cpu, peak RSS 3179 MiB
+osmium: 98.48 s wall, 624.84+15.08 s cpu, 3935576 KiB RSS
+osmium diff: identical
+== region  bbox -124.50,37.00,-119.00,42.00
+mosaic: 19.50 s wall, 56.28+2.60 s cpu, 4321168 KiB RSS
+wrote [72773771, 7026033, 77502] elements
+read 963.8 MiB of 21232.8 MiB (4.54%), output 612.5 MiB; the blocks of the tiles over the box hold 955.3 MiB
+extract: open 0.30 s, select 2.12 s, write 16.99 s; 58.78 s cpu, peak RSS 4220 MiB
+osmium: 98.83 s wall, 631.92+15.04 s cpu, 3979996 KiB RSS
+osmium diff: identical
+osmium add-locations-to-ways: 401.07 s wall, 1625.72+51.14 s cpu, 25407700 KiB RSS
+mosaic: [1616193956, 163710500, 1638707] elements, 163710500 ways with geometry
+pbf:    [1616193956, 163710500, 1638707] elements, 163710500 ways with geometry
+way geometry: identical
+elements: identical
+mosaic check (way geometry): 103.83 s wall, 714.83+14.28 s cpu, 20135640 KiB RSS

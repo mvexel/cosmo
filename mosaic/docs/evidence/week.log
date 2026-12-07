@@ -1,0 +1,68 @@
+applied 24 diffs: [28261, 3943, 138] elements; 14.70 s wall (7.40 s of it cutting diffs to the region), 32.30 s cpu, peak RSS 245 MiB; file 2187.9 MiB, free 6.9 MiB in 688 extents, 124106 blocks
+applied 24 diffs: [33317, 5229, 164] elements; 16.97 s wall (8.14 s of it cutting diffs to the region), 34.60 s cpu, peak RSS 423 MiB; file 2189.1 MiB, free 7.8 MiB in 1296 extents, 124106 blocks
+applied 24 diffs: [23201, 3824, 133] elements; 13.30 s wall (6.92 s of it cutting diffs to the region), 29.75 s cpu, peak RSS 291 MiB; file 2189.7 MiB, free 8.2 MiB in 1756 extents, 124106 blocks
+applied 24 diffs: [19563, 5559, 114] elements; 19.04 s wall (8.46 s of it cutting diffs to the region), 35.42 s cpu, peak RSS 473 MiB; file 2192.1 MiB, free 10.3 MiB in 2338 extents, 124106 blocks
+applied 24 diffs: [28061, 7847, 82] elements; 15.16 s wall (7.38 s of it cutting diffs to the region), 31.54 s cpu, peak RSS 248 MiB; file 2193.9 MiB, free 11.8 MiB in 2828 extents, 124106 blocks
+applied 24 diffs: [14895, 5394, 217] elements; 10.66 s wall (5.47 s of it cutting diffs to the region), 23.76 s cpu, peak RSS 286 MiB; file 2194.7 MiB, free 12.3 MiB in 3179 extents, 124104 blocks
+applied 1 diffs: [1445, 197, 0] elements; 0.30 s wall (0.16 s of it cutting diffs to the region), 0.70 s cpu, peak RSS 91 MiB; file 2194.7 MiB, free 12.3 MiB in 3203 extents, 124104 blocks
+after hourly diffs: 2301318405 bytes
+applied 360 diffs: [9209, 2240, 19] elements; 4.68 s wall (1.87 s of it cutting diffs to the region), 7.50 s cpu, peak RSS 87 MiB; file 2194.7 MiB, free 12.2 MiB in 3348 extents, 124104 blocks
+applied 360 diffs: [5322, 2219, 72] elements; 5.78 s wall (2.78 s of it cutting diffs to the region), 10.72 s cpu, peak RSS 130 MiB; file 2195.5 MiB, free 12.9 MiB in 3489 extents, 124102 blocks
+applied 360 diffs: [2182, 688, 7] elements; 9.07 s wall (4.39 s of it cutting diffs to the region), 16.16 s cpu, peak RSS 148 MiB; file 2195.5 MiB, free 12.9 MiB in 3524 extents, 124102 blocks
+applied 351 diffs: [4553, 1225, 16] elements; 5.21 s wall (2.53 s of it cutting diffs to the region), 9.44 s cpu, peak RSS 75 MiB; file 2195.5 MiB, free 12.8 MiB in 3649 extents, 124102 blocks
+after minutely diffs: 2302117259 bytes
+== verify
+elements: [168449652, 17356829, 195051]; 191253085 way vertices (0 without a node), 20016683 member vertices, 89688 members without geometry, 77543 ring relations
+blocks: 124102; 12511 tiles have more than one block, at most 52; the heaviest block weighs 244188 (1 elements; the bound is 65536)
+tables: 89396 dangling references, 4281 relation pairs; space: 328366 extents, 2177.7 MiB in use, 12.8 MiB free, 4.9 MiB slack in allocation units
+verify: 12.14 s wall, 70.61 s cpu, peak RSS 13522 MiB
+consistent
+== reference: osmium apply-changes
+osmium apply-changes: 23.86 s wall, 118.56+4.21 s cpu, 563296 KiB RSS
+1475775605 ~/mosaic-work/ev/week/reference.osm.pbf
+2302117259 ~/mosaic-work/ev/week/week.mosaic
+== compare elements (digest)
+mosaic: [168449652, 17356829, 195051] elements, 17356829 ways with geometry
+pbf:    [168449652, 17356829, 195051] elements, 0 ways with geometry
+elements: identical
+== compare elements (export, osmium diff)
+exported [168449652, 17356829, 195051] elements
+export: 41.83 s wall, 141.05 s cpu, peak RSS 5751 MiB
+osmium diff: identical
+file: 2302117280 bytes, generation 1577, elements [168449652, 17356829, 195051]
+blocks by zoom of their tile (zoom, tiles, blocks, MiB, largest block KiB, most blocks of one tile):
+            4         1         3        0.1      57.7      3
+            5         1        15        1.0     234.0     15
+            6         3        48        2.5     130.6     30
+            7        11        95        4.1     109.6     20
+            8        32       126        4.7     137.8     15
+            9        85       200        6.5     131.3     10
+           10       234       357        9.2     104.0     16
+           11      1493      1618       18.9      99.9     10
+           12      3817      3887       42.3      66.5      6
+           13     11945     11979      233.7      70.2      6
+           14     20291     20303      320.8      62.9      3
+           15     20178     20178      207.9      57.0      1
+           16     36998     64785     1211.4      85.2     52
+  no geometry       508       508        0.2       7.1      1
+blocks: 124102 holding 2063.4 MiB; size median 17.1 KiB, 90% 34.4, 99% 49.7, largest 234.0 KiB
+extents (kind, count, MiB of content, MiB of space):
+  ID map page                   204237     112.32     115.40
+  ID map table                       3       0.87       0.87
+  block                         124102    2063.37    2065.21
+  dangling reference table           1       0.13       0.13
+  directory chunk                   20       0.95       0.95
+  directory root                     1       0.00       0.00
+  free list                          1       0.07       0.07
+  relation table                     1       0.01       0.01
+free: 12.8 MiB in 3649 extents; tables: 89396 dangling references, 4281 relation pairs
+77515 multipolygon and boundary relations carry rings, 77401 of them with every way member in a ring; 215953 rings (113058 inner) of 10195715 vertices; 0 rings are not closed
+rings: 0.14 s wall, 0.73 s cpu, peak RSS 2122 MiB
+mosaic: [168449652, 17356829, 195051] elements, 17356829 ways with geometry
+pbf:    [168449652, 17356829, 195051] elements, 17356829 ways with geometry
+way geometry: identical
+elements: identical
+file: 2182.6 MiB, 1.551x the input (1407.4 MiB)
+2288579296 ~/mosaic-work/ev/week/fresh.mosaic
+1475775605 ~/mosaic-work/ev/week/reference.osm.pbf
+2302117259 ~/mosaic-work/ev/week/week.mosaic

@@ -1,0 +1,82 @@
+mosaic/docs/evidence/week-apply-hour.tsv: 145 commits
+  element versions in the diff       median    983.000  95%   3305.000  max   4560.000  sum    181584.00 
+  nodes moved                        median    104.000  95%    526.000  max    746.000  sum     24663.00 
+  ways patched                       median     20.000  95%     88.000  max    143.000  sum      3969.00 
+  relations patched                  median      8.000  95%     34.000  max     53.000  sum      1676.00 
+  wall time                          median      0.052  95%      0.097  max      0.304  sum         8.55 s
+  CPU time                           median      0.081  95%      0.150  max      0.222  sum        12.25 s
+    parse                            median      0.002  95%      0.007  max      0.013  sum         0.37 s
+    nodes                            median      0.005  95%      0.013  max      0.020  sum         0.80 s
+    ways                             median      0.007  95%      0.018  max      0.026  sum         1.13 s
+    rels                             median      0.005  95%      0.042  max      0.187  sum         1.59 s
+    flush                            median      0.004  95%      0.008  max      0.013  sum         0.59 s
+    commit                           median      0.028  95%      0.034  max      0.217  sum         4.07 s
+  blocks rewritten                   median     61.000  95%    131.000  max    196.000  sum      9308.00 
+  blocks split                       median      0.000  95%      0.000  max      0.000  sum         0.00 
+  blocks read whole                  median     66.000  95%    310.000  max   1163.000  sum     15103.00 
+    MiB                              median      1.558  95%      8.214  max     31.480  sum       377.37 MiB
+  blocks searched for references     median   1048.000  95%   1674.000  max   1843.000  sum    150990.00 
+    MiB                              median     33.105  95%     47.638  max     51.545  sum      4739.65 MiB
+  written, MiB                       median      3.108  95%      5.077  max      6.731  sum       466.89 MiB
+    blocks                           median      1.379  95%      3.211  max      4.800  sum       222.79 MiB
+    ID map pages and tables          median      0.002  95%      0.131  max      0.388  sum         3.70 MiB
+    other tables                     median      1.738  95%      1.877  max      1.926  sum       240.39 MiB
+  write calls                        median     79.000  95%    157.000  max    220.000  sum     11917.00 
+  per 1000 element versions: 0.0471 s wall, 0.0674 s cpu
+  commits of 2500 to 6000 element versions: 19; wall median 0.071 s, max 0.097 s; cpu median 0.121 s, max 0.160 s
+  slowest commit: 000124602.osc.gz, 1059 element versions, 0.304 s wall, 0.164 s cpu, 34 blocks rewritten
+  after the last: file 2301318432 bytes, free 12.3 MiB in 3203 extents
+mosaic/docs/evidence/week-apply-minute.tsv: 1431 commits
+  element versions in the diff       median      0.000  95%     97.000  max   1168.000  sum     27756.00 
+  nodes moved                        median      0.000  95%      6.000  max    272.000  sum      4073.00 
+  ways patched                       median      0.000  95%      1.000  max     83.000  sum       784.00 
+  relations patched                  median      0.000  95%      0.000  max     27.000  sum       228.00 
+  wall time                          median      0.001  95%      0.017  max      0.112  sum         6.34 s
+  CPU time                           median      0.000  95%      0.024  max      0.126  sum         6.49 s
+    parse                            median      0.000  95%      0.000  max      0.003  sum         0.07 s
+    nodes                            median      0.000  95%      0.001  max      0.006  sum         0.19 s
+    ways                             median      0.000  95%      0.002  max      0.005  sum         0.34 s
+    rels                             median      0.000  95%      0.002  max      0.091  sum         0.55 s
+    flush                            median      0.000  95%      0.001  max      0.003  sum         0.32 s
+    commit                           median      0.001  95%      0.011  max      0.043  sum         4.82 s
+  blocks rewritten                   median      0.000  95%      8.000  max     36.000  sum      2002.00 
+  blocks split                       median      0.000  95%      0.000  max      0.000  sum         0.00 
+  blocks read whole                  median      0.000  95%      8.000  max    472.000  sum      3053.00 
+    MiB                              median      0.000  95%      0.188  max     12.695  sum        74.45 MiB
+  blocks searched for references     median      0.000  95%    352.000  max    775.000  sum     57884.00 
+    MiB                              median      0.000  95%     14.243  max     26.834  sum      2325.38 MiB
+  written, MiB                       median      0.010  95%      1.388  max      2.391  sum       413.28 MiB
+    blocks                           median      0.000  95%      0.166  max      0.808  sum        46.30 MiB
+    ID map pages and tables          median      0.000  95%      0.001  max      0.185  sum         1.57 MiB
+    other tables                     median      0.010  95%      1.180  max      1.612  sum       365.41 MiB
+  write calls                        median      2.000  95%     16.000  max     49.000  sum      6989.00 
+  per 1000 element versions: 0.2283 s wall, 0.2339 s cpu
+  slowest commit: 007403216.osc.gz, 41 element versions, 0.112 s wall, 0.126 s cpu, 25 blocks rewritten
+  after the last: file 2302117280 bytes, free 12.8 MiB in 3649 extents
+mosaic/docs/evidence/us-apply-hour.tsv: 24 commits
+  element versions in the diff       median  22180.000  95%  29391.000  max  30635.000  sum    478373.00 
+  nodes moved                        median   2717.000  95%   4562.000  max   4926.000  sum     64207.00 
+  ways patched                       median    274.000  95%    585.000  max    647.000  sum      6220.00 
+  relations patched                  median     83.000  95%    144.000  max    168.000  sum      2077.00 
+  wall time                          median      0.427  95%      0.665  max      0.914  sum        10.35 s
+  CPU time                           median      0.792  95%      1.046  max      1.123  sum        18.16 s
+    parse                            median      0.027  95%      0.039  max      0.043  sum         0.58 s
+    nodes                            median      0.086  95%      0.113  max      0.135  sum         1.86 s
+    ways                             median      0.101  95%      0.134  max      0.204  sum         2.43 s
+    rels                             median      0.056  95%      0.297  max      0.617  sum         2.47 s
+    flush                            median      0.028  95%      0.037  max      0.037  sum         0.63 s
+    commit                           median      0.100  95%      0.111  max      0.114  sum         2.37 s
+  blocks rewritten                   median    617.000  95%    793.000  max    814.000  sum     13921.00 
+  blocks split                       median      0.000  95%      0.000  max      0.000  sum         0.00 
+  blocks read whole                  median    727.000  95%   2198.000  max   3168.000  sum     21038.00 
+    MiB                              median     15.933  95%     53.387  max     73.499  sum       480.19 MiB
+  blocks searched for references     median  11823.000  95%  13299.000  max  14145.000  sum    271999.00 
+    MiB                              median    431.408  95%    472.328  max    478.049  sum      9887.38 MiB
+  written, MiB                       median     23.748  95%     29.524  max     33.060  sum       557.28 MiB
+    blocks                           median     13.472  95%     18.717  max     21.884  sum       311.61 MiB
+    ID map pages and tables          median      0.663  95%      1.397  max      1.464  sum        15.92 MiB
+    other tables                     median      9.684  95%     10.354  max     10.512  sum       229.75 MiB
+  write calls                        median    716.000  95%    921.000  max    926.000  sum     16241.00 
+  per 1000 element versions: 0.0216 s wall, 0.0380 s cpu
+  slowest commit: 000124613.osc.gz, 27848 element versions, 0.914 s wall, 1.123 s cpu, 537 blocks rewritten
+  after the last: file 22264221920 bytes, free 37.1 MiB in 7158 extents

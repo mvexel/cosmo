@@ -1,0 +1,10 @@
+cores 0,1,2,3, 4 threads, input california-261130.osm.pbf
+1	osmium-altw	31.47	101.27	2.89	4311376	0
+1	osmium-altw-all-nodes	40.95	137.98	3.25	4296644	0
+1	mosaic-build	31.41	103.42	5.34	3051984	0
+2	mosaic-build	30.90	103.19	4.92	3161344	0
+2	osmium-altw-all-nodes	40.88	137.98	3.16	4301184	0
+2	osmium-altw	31.45	101.31	2.89	4319996	0
+3	osmium-altw	31.39	101.45	2.76	4314980	0
+3	osmium-altw-all-nodes	41.07	138.24	3.16	4300664	0
+3	mosaic-build	32.64	103.17	5.41	3051440	0

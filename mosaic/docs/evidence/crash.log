@@ -1,0 +1,5 @@
+file: 31.1 MiB, 1.559x the input (19.9 MiB)
+applied 145 diffs: [0, 0, 0] elements; 50.77 s wall (13.21 s of it cutting diffs to the region), 59.26 s cpu, peak RSS 369 MiB; file 31.1 MiB, free 0.0 MiB in 0 extents, 1415 blocks
+diff: ~/mosaic-work/ev/crash/regional/000124682.osc.gz (81552 bytes)
+an undisturbed apply makes 31 writes
+crashed in 32 writes: 30 left the old state, 2 the new state; all consistent, all recovered

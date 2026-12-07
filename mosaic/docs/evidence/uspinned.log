@@ -1,0 +1,4 @@
+cores 0,1,2,3, 4 threads, input us-261130.osm.pbf
+1	mosaic-build	395.82	1323.77	61.57	18575612	0
+1	osmium-altw-all-nodes	440.91	1453.93	36.84	25472016	0
+1	osmium-altw	326.81	1028.51	22.59	25538012	0

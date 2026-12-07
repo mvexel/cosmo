@@ -6,7 +6,7 @@ publish = false
 description = "Prototype of a spatially indexed, diff-updatable OSM file format with inline geometry."
 license = "ISC"
 
-# Standalone: not a member of the cosmo package, shares no code with it.
+# A workspace of its own: not a member of any package above it.
 [workspace]
 
 [dependencies]

@@ -1,0 +1,30 @@
+-rw-r--r-- 1 user user 1474395022 Dec  4 19:52 ~/cosmo-stress/data/states/california-261130.osm.pbf
+  Bounding boxes:
+  With history: no
+    generator=osmium/1.19.1
+    pbf_dense_nodes=true
+    pbf_optional_feature_0=Sort.Type_then_ID
+-rw-r--r-- 1 user user 13721473170 Dec  4 19:38 ~/cosmo-stress/data/us-261130.osm.pbf
+  Bounding boxes:
+  With history: no
+    generator=osmium/1.19.1
+    pbf_dense_nodes=true
+    pbf_optional_feature_0=Sort.Type_then_ID
+-rw-r--r-- 1 user user 96205223744 Dec  4 19:13 ~/cosmo-stress/data/planet-261130.osm.pbf
+  Bounding boxes:
+    (-180,-90,180,90)
+  With history: no
+    generator=planet-dump-ng 1.2.4
+    osmosis_replication_timestamp=2026-11-30T00:59:59Z
+    pbf_dense_nodes=true
+    pbf_optional_feature_0=Has_Metadata
+    pbf_optional_feature_1=Sort.Type_then_ID
+    timestamp=2026-11-30T00:59:59Z
+hourly diffs: 145, minutely diffs: 1431
+osmium version 1.19.1
+libosmium version 2.23.1
+rustc 1.99.0 (b940084d7 2026-09-28)
+Linux 6.17.0-1028-oem
+model name	: Intel(R) Core(TM) Ultra 7 258V
+cores: 8, memory: 30.4 GiB
+ext4  937G  217G

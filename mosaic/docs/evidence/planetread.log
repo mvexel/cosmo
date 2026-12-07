@@ -1,0 +1,4 @@
+osmium fileinfo: 365.19 s wall, 2344.50+38.87 s cpu, 308412 KiB RSS
+Totals { nodes: 11028404992, ways: 1237889029, rels: 15377535, tags: 4031423096, refs: 13147938442, members: 177767005, vertices: 0, sum: 18216168905109440596 }
+scan: 353.44 s wall, 2744.84 s cpu, peak RSS 326 MiB
+osmpbf scan: 353.46 s wall, 2611.43+133.42 s cpu, 334288 KiB RSS

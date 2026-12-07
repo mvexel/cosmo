@@ -2,8 +2,8 @@
 # Produce the measurements of docs/report.md, one stage after another.
 #
 #   evidence.sh <stage>...        stages: inputs ca extracts crash week bench pinned
-#                                         sims us uswrite usdiffs uspinned planet
-#                                         planetread sample diffs
+#                                         sims us uswrite usdiffs uspinned uslowmem
+#                                         planet planetread sample diffs
 #
 # Each stage writes $WORK/logs/<stage>.log and is skipped if
 # $WORK/logs/<stage>.done exists. Paths come from the environment:
@@ -19,14 +19,17 @@
 #             Germany and its surroundings)
 #   FAST_CPUS  the cores of the pinned stage, as taskset takes them (default:
 #             the cores within a tenth of the highest maximum frequency)
+#   LOWMEM_GIB, LOWMEM_TIMEOUT  memory limit and time limit in seconds of the
+#             uslowmem stage (default: 10 and 3600)
 #
-# The us and usdiffs stages need about 80 GB of disk for a 14 GB input: the
+# The us and usdiffs stages need about 85 GB of disk for a 14 GB input: the
 # file, the build's temporary files or osmium's reference, and osmium's
 # output with way locations and its node index. usdiffs applies the diffs
 # to the file of the us stage, which is gone afterwards.
 #
 # Needs osmium, GNU time (GNU_TIME names it if it is not /usr/bin/time) and
-# shuf.
+# shuf; the pinned stages also taskset, and uslowmem a systemd of the user
+# that may limit memory (systemd-run --user).
 set -uo pipefail
 : "${MOSAIC:?}" "${WORK:?}"
 here=$(cd "$(dirname "$0")" && pwd)
@@ -139,7 +142,10 @@ pinned_write() {
   n=$(( $(echo "$cpus" | tr ',' '\n' | wc -l) ))
   echo "cores $cpus, $n threads, input $(basename "$pbf")"
   mkdir -p "$d"; rm -f "$d/write.tsv"
-  # One output name for both osmium commands, to bound the disk in use.
+  # Every command starts without the output and the index file of the one
+  # before it: osmium starts with an empty index, and the disk in use is
+  # that of one command.
+  BENCH_BEFORE="rm -f $d/p.mosaic $d/a.osm.pbf $d/osmium-nodes.idx" \
   bash "$here/bench.sh" "$d/write.tsv" "$rounds" "${BENCH_PAUSE:-30}" \
     "mosaic-build=taskset -c $cpus $MOSAIC --jobs $n build $pbf $d/p.mosaic --tmp $d" \
     "osmium-altw-all-nodes=taskset -c $cpus osmium add-locations-to-ways --keep-untagged-nodes --fsync --no-progress --overwrite $idx -o $d/a.osm.pbf $pbf" \
@@ -156,6 +162,20 @@ stage_pinned() {
 # here, as in the us stage: in memory they would not fit.
 stage_uspinned() {
   pinned_write "$US_PBF" 1 "$WORK/uspinned" "-i sparse_file_array,$WORK/uspinned/osmium-nodes.idx"
+}
+
+# The build of the larger extract with less memory than its table of node
+# coordinates takes: what happens on a machine too small for an input. The
+# limit is a control group of the user's systemd; mapped file pages count
+# against it.
+stage_uslowmem() {
+  local d="$WORK/uslowmem" gib=${LOWMEM_GIB:-10} code
+  mkdir -p "$d"
+  T "mosaic build within $gib GiB" systemd-run --user --scope -q -p MemoryMax="${gib}G" -p MemorySwapMax=0 \
+    timeout "${LOWMEM_TIMEOUT:-3600}" "$MOSAIC" build "$US_PBF" "$d/us.mosaic" --tmp "$d"
+  code=$?
+  echo "exit status $code (124: stopped at the time limit; 137: killed for memory)"
+  rm -rf "$d"
 }
 
 stage_us() {

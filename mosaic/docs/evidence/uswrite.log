@@ -1,0 +1,2 @@
+osmium add-locations-to-ways, default: 320.74 s wall, 1145.35+31.24 s cpu, 25555664 KiB RSS
+-rw-r--r-- 1 user user 13145995288 Dec  7 08:24 ~/mosaic-work/ev/us/locations-default.osm.pbf

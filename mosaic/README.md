@@ -7,13 +7,14 @@ by place, carries geometry inline and is updated in place.
 - [docs/report.md](docs/report.md): what was measured, on which data, and
   what the measurements say about a planet file.
 
-Mosaic is a separate crate with its own workspace. It shares no code with
-cosmo and nothing in cosmo depends on it.
+Mosaic is a crate of its own. It was first written on a branch of the
+cosmo repository, shares no code with cosmo, and nothing in cosmo depends
+on it.
 
 ## Build
 
 ```bash
-cargo build --release --manifest-path mosaic/Cargo.toml
+cargo build --release
 ```
 
 zstd is built from bundled C sources, so a C compiler is needed.
@@ -75,13 +76,14 @@ mosaic sim-relations planet.osm.pbf
 | `scripts/apply-summary.py` | Per-commit statistics of `apply --stats` in one table |
 | `scripts/report-numbers.py` | Medians, ratios and the planet projection, from the stage logs |
 
-The scripts need osmium, GNU time and `shuf`; the two `pinned` stages of
-`evidence.sh` also need `taskset`.
+The scripts need osmium, GNU time and `shuf`. Of the stages of
+`evidence.sh`, the two `pinned` ones also need `taskset`, and `uslowmem`
+needs `systemd-run --user` with the memory controller.
 
 ## Tests
 
 ```bash
-cargo test --manifest-path mosaic/Cargo.toml
+cargo test
 ```
 
 `apply_tests.rs` grows a file from nothing with random diffs and compares it

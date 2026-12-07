@@ -1,0 +1,82 @@
+== ~/cosmo-stress/data/states/california-261130.osm.pbf
+ways: 17341595 with 191141572 node refs
+relations: 194901 with 245274 node, 1665357 way and 4281 relation members; 89083 way members are not in the input
+relation vertices: 20003922, 10.5% of the way node refs
+  multipolygon and boundary: 77490 relations, 10443691 vertices
+  route: 7838 relations, 7156251 vertices
+  other: 109573 relations, 2403980 vertices
+heavier than one block (65536): 43 relations with 1005340 vertices (5.0% of all); heavier than 16 blocks: 0 with 0 vertices
+largest: relation 19531403 with 53885 vertices
+by vertex count (up to, relations, vertices):
+             0       1307              0
+             1        615            615
+             3       8876          18177
+             7      44537         255019
+            15      48840         534207
+            31      34572         756282
+            63      20477         912875
+           127      14727        1319557
+           255       8494        1494026
+           511       4995        1805909
+          1023       3631        2630425
+          2047       2423        3415051
+          4095        880        2434183
+          8191        350        1975556
+         16383        140        1535350
+         32767         33         756405
+         65535          4         160285
+  index blobs: 1.07 s wall, 0.38 s cpu
+  count nodes per way: 1.40 s wall, 11.04 s cpu
+  relations: 0.04 s wall, 0.26 s cpu
+peak RSS 1628 MiB
+nodes: 168320229 (168290091 counted in pass 1)
+block tree: 75432 leaf blocks at 3540 nodes per block at most, mean 2231 nodes; by zoom [0, 0, 0, 0, 0, 1, 0, 3, 12, 21, 49, 155, 834, 6454, 19271, 12003, 36629]
+node ID map: 179884 pages, 44400567 runs, 91.6 MiB, 0.571 bytes per node, mean page 534 bytes
+  index blobs: 0.11 s wall, 0.11 s cpu
+  count nodes per tile: 1.62 s wall, 12.53 s cpu
+  derive block tree: 1.68 s wall, 10.80 s cpu
+  build ID map pages: 1.99 s wall, 14.87 s cpu
+peak RSS 5504 MiB
+== ~/cosmo-stress/data/us-261130.osm.pbf
+ways: 163679025 with 1878579661 node refs
+relations: 1638025 with 1206035 node, 13562403 way and 31210 relation members; 112857 way members are not in the input
+relation vertices: 318844130, 17.0% of the way node refs
+  multipolygon and boundary: 900609 relations, 217444863 vertices
+  route: 145051 relations, 75249196 vertices
+  other: 592365 relations, 26150071 vertices
+heavier than one block (65536): 963 relations with 37061889 vertices (11.6% of all); heavier than 16 blocks: 8 with 4554718 vertices
+largest: relation 6535292 with 1924533 vertices
+by vertex count (up to, relations, vertices):
+             0       7299              0
+             1       5348           5348
+             3      31726          66668
+             7     200271        1176606
+            15     301416        3302607
+            31     242364        5448623
+            63     249099       11431689
+           127     236470       21356174
+           255     154763       27646757
+           511      95038       34163668
+          1023      60138       43079206
+          2047      32591       46144823
+          4095      13362       37324760
+          8191       5246       29476115
+         16383       2001       22243134
+         32767        610       13469538
+         65535        184        8089996
+        131071         71        6333406
+        262143         20        3530294
+        524287          7        2630185
+       2097151          1        1924533
+  index blobs: 8.12 s wall, 1.71 s cpu
+  count nodes per way: 12.95 s wall, 96.79 s cpu
+  relations: 0.27 s wall, 2.14 s cpu
+peak RSS 2850 MiB
+nodes: 1615898327 (1615868189 counted in pass 1)
+block tree: 953169 leaf blocks at 3540 nodes per block at most, mean 1695 nodes; by zoom [0, 0, 3, 1, 4, 9, 23, 41, 87, 246, 1391, 4009, 27572, 124068, 242091, 211961, 341663]
+node ID map: 217121 pages, 403979296 runs, 791.4 MiB, 0.514 bytes per node, mean page 3822 bytes
+  index blobs: 0.34 s wall, 0.34 s cpu
+  count nodes per tile: 15.64 s wall, 123.56 s cpu
+  derive block tree: 2.00 s wall, 11.30 s cpu
+  build ID map pages: 25.13 s wall, 184.91 s cpu
+peak RSS 6575 MiB

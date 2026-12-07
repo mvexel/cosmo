@@ -1,0 +1,43 @@
+ways: 1237889029 with 13147938442 node refs
+relations: 15377535 with 23972559 node, 152675217 way and 1119229 relation members; 0 way members are not in the input
+relation vertices: 3213644238, 24.4% of the way node refs
+  multipolygon and boundary: 9650555 relations, 2298822595 vertices
+  route: 1283735 relations, 702473817 vertices
+  other: 4443245 relations, 212347826 vertices
+heavier than one block (65536): 9711 relations with 356086194 vertices (11.1% of all); heavier than 16 blocks: 68 with 31692277 vertices
+largest: relation 6535292 with 1924533 vertices
+by vertex count (up to, relations, vertices):
+             0     142290              0
+             1      90839          90839
+             3     428787         980349
+             7    1483492        8506456
+            15    2811306       31081128
+            31    2653867       59620945
+            63    2348614      106276333
+           127    1890676      170706900
+           255    1352796      243882789
+           511     945991      341844392
+          1023     643193      462496221
+          2047     354319      500726014
+          4095     146665      409983341
+          8191      55907      311985027
+         16383      19631      217902532
+         32767       6389      140793028
+         65535       1881       83495015
+        131071        611       53578299
+        262143        213       38002353
+        524287         53       18935263
+       1048575         12        8422051
+       2097151          3        4334963
+  index blobs: 5.95 s wall, 1.23 s cpu
+  count nodes per way: 122.08 s wall, 961.83 s cpu
+  relations: 3.94 s wall, 31.00 s cpu
+peak RSS 3296 MiB
+nodes: 11028404992 (11028366667 counted in pass 1)
+block tree: 6830670 leaf blocks at 3540 nodes per block at most, mean 1615 nodes; by zoom [0, 0, 0, 0, 7, 60, 208, 576, 1338, 4414, 21003, 86272, 328062, 1047594, 1736292, 1835375, 1769469]
+node ID map: 219781 pages, 2710035128 runs, 5443.4 MiB, 0.518 bytes per node, mean page 25971 bytes
+  index blobs: 5.61 s wall, 1.37 s cpu
+  count nodes per tile: 166.32 s wall, 1313.50 s cpu
+  derive block tree: 2.34 s wall, 11.47 s cpu
+  build ID map pages: 182.87 s wall, 1429.71 s cpu
+peak RSS 7730 MiB

@@ -1,0 +1,21 @@
+== city  bbox -122.52,37.70,-122.35,37.83
+mosaic: 0.91 s wall, 2.19+0.20 s cpu, 397196 KiB RSS
+wrote [2215601, 271827, 6752] elements
+read 39.1 MiB of 2180.7 MiB (1.80%), output 21.2 MiB; the blocks of the tiles over the box hold 38.5 MiB
+extract: open 0.05 s, select 0.08 s, write 0.78 s; 2.39 s cpu, peak RSS 388 MiB
+osmium: 8.89 s wall, 49.52+3.23 s cpu, 3839344 KiB RSS
+osmium diff: identical
+== county  bbox -118.95,33.70,-117.65,34.82
+mosaic: 15.71 s wall, 38.63+2.15 s cpu, 2985476 KiB RSS
+wrote [47608236, 4986343, 66040] elements
+read 559.0 MiB of 2180.7 MiB (25.64%), output 374.4 MiB; the blocks of the tiles over the box hold 545.9 MiB
+extract: open 0.03 s, select 1.25 s, write 14.38 s; 40.73 s cpu, peak RSS 2916 MiB
+osmium: 13.75 s wall, 74.75+4.38 s cpu, 3938404 KiB RSS
+osmium diff: identical
+== region  bbox -124.50,37.00,-119.00,42.00
+mosaic: 18.08 s wall, 51.19+2.26 s cpu, 3973420 KiB RSS
+wrote [67193718, 6571753, 75703] elements
+read 892.9 MiB of 2180.7 MiB (40.95%), output 576.0 MiB; the blocks of the tiles over the box hold 882.2 MiB
+extract: open 0.03 s, select 1.76 s, write 16.20 s; 53.37 s cpu, peak RSS 3880 MiB
+osmium: 16.97 s wall, 96.61+4.72 s cpu, 3966692 KiB RSS
+osmium diff: identical
