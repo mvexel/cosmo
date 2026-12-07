@@ -369,6 +369,7 @@ fn main() -> Result<()> {
             };
             let cpu0 = util::cpu_seconds();
             let t0 = Instant::now();
+            let anon = util::AnonPeak::start();
             let store = store::Store::open(&file, false)?;
             let t = scan::scan(&store, mask)?;
             println!("{t:?}");
@@ -378,6 +379,12 @@ fn main() -> Result<()> {
                 util::cpu_seconds() - cpu0,
                 util::peak_rss_mib()
             );
+            // The file is mapped, so its pages count in the peak.
+            if let Some(a) = anon.finish() {
+                println!(
+                    "memory of the reader itself, without the mapped file: {a:.0} MiB at most"
+                );
+            }
         }
         Cmd::Rings { file } => {
             let cpu0 = util::cpu_seconds();

@@ -29,4 +29,7 @@ bash "$here/bench.sh" "$work/write.tsv" "$rounds" "$pause" \
 
 ls -l "$work"/bench.mosaic "$work"/altw-all.osm.pbf "$work"/altw.osm.pbf
 echo "== read"; cat "$work/read.tsv"
+# mosaic maps its file, so the file's pages are in its peak RSS above; the
+# last round's own memory, for comparison with the PBF readers:
+grep -H "memory of the reader" "$work"/read.tsv.mosaic-*.log || true
 echo "== write"; cat "$work/write.tsv"

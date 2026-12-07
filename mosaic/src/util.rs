@@ -66,6 +66,50 @@ pub fn peak_rss_mib() -> f64 {
     }
 }
 
+/// Anonymous resident memory of the process now, in MiB: what it has
+/// allocated, without the files it has mapped. Linux only.
+pub fn anon_rss_mib() -> Option<f64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("RssAnon:"))?;
+    let kib: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib / 1024.0)
+}
+
+/// Watches the anonymous memory of the process from a thread of its own
+/// and reports the largest value seen. A reader that maps its input has the
+/// file's pages in its peak RSS; this is the part that is the reader's own.
+pub struct AnonPeak {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    watcher: Option<std::thread::JoinHandle<f64>>,
+}
+
+impl AnonPeak {
+    pub fn start() -> AnonPeak {
+        use std::sync::atomic::Ordering;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let watcher = std::thread::spawn(move || {
+            let mut peak = 0f64;
+            while !flag.load(Ordering::Relaxed) {
+                peak = peak.max(anon_rss_mib().unwrap_or(0.0));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            peak.max(anon_rss_mib().unwrap_or(0.0))
+        });
+        AnonPeak {
+            stop,
+            watcher: Some(watcher),
+        }
+    }
+
+    /// Largest value seen, or `None` where the system does not report it.
+    pub fn finish(mut self) -> Option<f64> {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let peak = self.watcher.take()?.join().ok()?;
+        (peak > 0.0).then_some(peak)
+    }
+}
+
 /// Wall and CPU time of named phases.
 pub struct Phases {
     start: Instant,
