@@ -1,0 +1,14 @@
+table:
+  name: trees
+  filter: 'natural=tree'
+  geometry:
+    node: true
+    way: false
+    closed_way: false
+    relation: false
+  columns:
+    - name: osm_id
+      source: meta:id
+      type: integer
+    - name: name
+      source: tag:name

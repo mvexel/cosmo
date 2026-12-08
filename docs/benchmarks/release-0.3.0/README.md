@@ -2,7 +2,7 @@
 
 Measured on 2026-12-04. These are end-to-end wall-clock export benchmarks, not a CPU profiler trace or a general ranking of the tools.
 
-> Note (2026-12-05): these are timings of Cosmo 0.3.0 and are not updated. Later changes, with their own measurements, are listed in the [changelog](../../../CHANGELOG.md).
+> Note (2026-12-05): these are timings of Cosmo 0.3.0 and are not updated. Later releases, measured against this one, are in [docs/performance.md](../../performance.md).
 
 ## Environment
 

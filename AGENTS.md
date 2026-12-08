@@ -71,7 +71,8 @@ cosmo/
 │   ├── sinks.md             # How to implement a sink
 │   ├── releasing.md         # Release procedure
 │   ├── adr/                 # Architecture decision records
-│   └── benchmarks/          # Release benchmark inputs and results
+│   ├── performance.md       # Measurements per release, what each change is worth, what was not built
+│   └── benchmarks/          # Raw results, harness and workloads per release
 ├── CHANGELOG.md
 ├── Cargo.toml
 └── README.md
