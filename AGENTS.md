@@ -1,6 +1,6 @@
 # AGENTS.md - Cosmo Project Overview
 
-> A Rust CLI that converts OSM PBF files to GeoJSON, GeoJSONL, GeoParquet, CSV and MapRoulette task formats, with declarative YAML filtering and CEL expressions.
+> A Rust CLI that converts OSM PBF files to GeoJSON, GeoJSONL, GeoParquet, CSV, PMTiles (vector tiles) and MapRoulette task formats, with declarative YAML filtering and CEL expressions.
 
 `CLAUDE.md` is a symlink to this file.
 
@@ -53,7 +53,8 @@ cosmo/
 │   │   ├── geojsonl.rs      # Newline-delimited GeoJSON (can stream to stdout)
 │   │   ├── geoparquet.rs    # GeoParquet; row groups encoded on their own threads, per-column encodings
 │   │   ├── csv_wkt.rs       # CSV with a WKT geometry column
-│   │   └── maproulette.rs   # MapRoulette task output
+│   │   ├── maproulette.rs   # MapRoulette task output
+│   │   └── pmtiles.rs       # PMTiles archive of vector tiles (MVT): slicing on workers, assembly in finish
 │   └── storage/
 │       ├── mod.rs           # NodeStoreWriter/Reader: sparse, dense, memory; coordinate packing
 │       ├── compact.rs       # Compact mode (about 6 bytes per node)

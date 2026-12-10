@@ -19,4 +19,4 @@ pub use node_cache_file::{
 };
 pub use reporting::summarize_filters_compiled;
 pub use runner::process_pbf;
-pub use sink_setup::{init_sink, init_sinks, needs_node_store_compiled};
+pub use sink_setup::{init_sink, init_sinks, needs_node_store_compiled, FormatOptions};

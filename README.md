@@ -79,7 +79,7 @@ cosmo convert [OPTIONS]
 |--------|-------|-------------|----------------------|
 | `--input <PATH>` | `-i` | Input OSM PBF file | `COSMO_INPUT` |
 | `--filters <PATH>` | `-f` | Filter configuration (YAML) | `COSMO_FILTERS` |
-| `--output <PATH>` | `-o` | Output file (`.geojson`, `.geojsonl`, `.parquet`, `.csv`), or `-` for stdout in streaming formats (`geojsonl`, `csv`, `maproulette`) | `COSMO_OUTPUT` |
+| `--output <PATH>` | `-o` | Output file (`.geojson`, `.geojsonl`, `.parquet`, `.csv`, `.pmtiles`), or `-` for stdout in streaming formats (`geojsonl`, `csv`, `maproulette`) | `COSMO_OUTPUT` |
 
 A configuration with several tables writes one file per table, `<table>.<extension>`, into the directory given as `--output`. Pass `--format` then, since a directory name usually has no extension to detect the format from; stdout is not available.
 
@@ -87,7 +87,7 @@ A configuration with several tables writes one file per table, `<table>.<extensi
 
 | Option | Short | Description | Default | Environment variable |
 |--------|-------|-------------|---------|----------------------|
-| `--format <FORMAT>` | | Override format detection: `geojson`, `geojsonl`, `geoparquet`/`parquet`, `csv`, `maproulette` (`maproulette` is never detected and must be named) | Auto-detect from extension | `COSMO_FORMAT` |
+| `--format <FORMAT>` | | Override format detection: `geojson`, `geojsonl`, `geoparquet`/`parquet`, `csv`, `pmtiles`/`mvt`, `maproulette` (`maproulette` is never detected and must be named) | Auto-detect from extension | `COSMO_FORMAT` |
 | `--bbox <BBOX>` | | Filter by bounding box: `min_lon,min_lat,max_lon,max_lat` | None | `COSMO_BBOX` |
 | `--all-tags` | | Include all OSM tags as JSON in addition to configured columns: a `tags` object in the properties of GeoJSON, GeoJSONL and MapRoulette features, a `properties` column in GeoParquet; CSV does not write them | false | `COSMO_ALL_TAGS` |
 | `--missing-nodes <POLICY>` | | What to do with a way that references nodes the input does not contain: `drop`, `shorten` or `drop-areas` (see [Ways with missing nodes](#ways-with-missing-nodes)) | `drop` | `COSMO_MISSING_NODES` |
@@ -269,6 +269,22 @@ GeoParquet writes only declared columns plus `geometry` by default. When `--all-
 
 ### CSV
 CSV with declared columns plus a WKT `geometry` column. Supports streaming to stdout (`--output -`).
+
+### PMTiles (vector tiles)
+
+`--format pmtiles` (or an output path ending in `.pmtiles`) writes a [PMTiles](https://docs.protomaps.com/pmtiles/) v3 archive of Mapbox Vector Tiles: a single file a web map can read over HTTP range requests, with no tile server.
+
+```sh
+cosmo convert -i utah.osm.pbf -f examples/buildings.yaml -o buildings.pmtiles --max-zoom 14
+```
+
+- **One archive per table**, with one layer named after the table. A configuration with several tables writes `<table>.pmtiles` files into the output directory, like the other formats.
+- **Attributes** are the table's columns: strings, integers and floats as such, JSON columns as their scalar value or as JSON text. With `--all-tags` the tags are one `tags` attribute holding JSON text.
+- **Zooms**: `--min-zoom` (default 0) and `--max-zoom` (default 14, at most 16). At the maximum zoom every feature is written in full detail, so clients can overzoom from it. Below it, geometry is simplified to the tile grid, lines and polygons too small to see are left out, and points are thinned to one per 64 tile units. The archive's header states the zooms that actually have tiles: buildings, for example, only start to appear around zoom 9.
+- **No tile size limit.** Nothing is dropped by importance, so dense data makes large tiles at middle zooms (all roads of a US state: up to about 2 MB per tile around zoom 8 to 10). Filter the table to what a zoom range should show, or raise `--min-zoom`.
+- Tiles are 4096 units with a 64-unit buffer, gzip-compressed, and written in tile ID order (a clustered archive). The same input, filters and options give the same bytes whatever `--jobs` is.
+- Tile records are sorted on disk before the archive is assembled, in compressed `cosmo-tiles-*` files in the temporary directory (`TMPDIR`) that are removed at the end: expect scratch use of about the size of the archive, on top of the node cache. Measured on 4 threads: all roads of the United States take a little over 5 minutes and make an 8.0 GB archive with 9.5 GB of tile records on scratch; the buildings of California take 25 seconds for 0.6 GB. Output to stdout is not supported.
+- An archive for a table without features has no tiles; `pmtiles verify` rejects such an archive, readers accept it.
 
 ### MapRoulette
 

@@ -76,6 +76,7 @@ All built-in sinks do this:
 | GeoJSON | features joined by `,\n` | separator before every batch but the first, then the bytes |
 | CSV | CSV records | header before the first batch, then the bytes |
 | GeoParquet | WKB + Arrow `RecordBatch` | re-chunks batches to 10,000 rows and queues them for the row group's encoder thread |
+| PMTiles | projects each feature and cuts it down the tile pyramid into per-tile records | buffers the records and writes sorted runs to scratch; `finish` merges them, encodes and compresses tiles in parallel and appends them in tile ID order |
 
 A byte batch is never split across buffer flushes, so every `write` to the
 output (including stdout) starts and ends on a record boundary.

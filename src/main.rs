@@ -28,7 +28,7 @@ static GLOBAL: oom::Reporting<std::alloc::System> = oom::Reporting(std::alloc::S
 use app::{
     index_nodes, init_sink, init_sinks, needs_node_store_compiled, node_cache_report,
     open_node_cache_file, process_pbf, summarize_filters_compiled, verify_node_cache, Cli,
-    Commands, ConvertArgs, IndexNodesArgs, OutputFormat, ValidateArgs,
+    Commands, ConvertArgs, FormatOptions, IndexNodesArgs, OutputFormat, ValidateArgs,
 };
 use config::{FiltersConfig, RuntimeConfig};
 
@@ -362,6 +362,13 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     let parquet_row_group_rows = args
         .parquet_row_group_rows
         .unwrap_or(sinks::DEFAULT_ROW_GROUP_ROWS);
+    if (args.min_zoom.is_some() || args.max_zoom.is_some()) && format != OutputFormat::Pmtiles {
+        return Err(failure::input(anyhow::anyhow!(
+            "CLI: --min-zoom and --max-zoom require PMTiles output"
+        )));
+    }
+    let pmtiles =
+        sinks::PmtilesOptions::new(args.min_zoom, args.max_zoom).map_err(failure::input)?;
 
     // A supplied node cache file is verified before any output is created
     // and before anything reads the input.
@@ -393,32 +400,23 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
         })
         .transpose()?;
     events::phase("initializing_outputs");
+    let format_options = FormatOptions {
+        include_properties: runtime.all_tags,
+        geoparquet_version,
+        parquet_compression,
+        parquet_row_group_rows,
+        pmtiles,
+    };
     let sinks = if compiled.tables.len() == 1 {
         // Single table mode: support stdout and file output
         let (table_name, _) = compiled.tables.iter().next().unwrap();
-        let sink = init_sink(
-            &format,
-            &args.output,
-            &compiled,
-            runtime.all_tags,
-            geoparquet_version,
-            parquet_compression,
-            parquet_row_group_rows,
-        )?;
+        let sink = init_sink(&format, &args.output, &compiled, format_options)?;
         let mut map = HashMap::new();
         map.insert(table_name.clone(), Arc::new(Mutex::new(sink)));
         map
     } else {
         // Multi-table mode: require directory
-        init_sinks(
-            &format,
-            &args.output,
-            &compiled,
-            runtime.all_tags,
-            geoparquet_version,
-            parquet_compression,
-            parquet_row_group_rows,
-        )?
+        init_sinks(&format, &args.output, &compiled, format_options)?
     };
 
     /*
@@ -486,6 +484,11 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
         if format == OutputFormat::GeoParquet {
             completion["parquet_compression"] = parquet_compression.to_string().into();
             completion["parquet_row_group_rows"] = parquet_row_group_rows.into();
+        }
+        // And only for PMTiles output.
+        if format == OutputFormat::Pmtiles {
+            completion["min_zoom"] = pmtiles.min_zoom.into();
+            completion["max_zoom"] = pmtiles.max_zoom.into();
         }
         if let Some(manifest) = manifest {
             manifest.finish(&completion)?;

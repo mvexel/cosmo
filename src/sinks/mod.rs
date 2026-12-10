@@ -12,6 +12,7 @@ pub mod geojson;
 pub mod geojsonl;
 pub mod geoparquet;
 pub mod maproulette;
+pub mod pmtiles;
 
 pub use self::csv_wkt::CsvWktSink;
 pub use self::geojson::GeoJsonSink;
@@ -21,6 +22,7 @@ pub use self::geoparquet::{
     DEFAULT_ROW_GROUP_ROWS,
 };
 pub use self::maproulette::MapRouletteSink;
+pub use self::pmtiles::{PmtilesOptions, PmtilesSink};
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[allow(clippy::enum_variant_names)]
@@ -30,6 +32,7 @@ pub enum OutputFormat {
     GeoParquet,
     Csv,
     MapRoulette,
+    Pmtiles,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -85,14 +88,22 @@ pub const SINK_FORMATS: &[SinkFormatMetadata] = &[
         extensions: &[],
         default_extension: "geojson",
     },
+    SinkFormatMetadata {
+        format: OutputFormat::Pmtiles,
+        canonical_name: "pmtiles",
+        aliases: &["mvt"],
+        extensions: &["pmtiles"],
+        default_extension: "pmtiles",
+    },
 ];
 
-static OUTPUT_FORMAT_VARIANTS: [OutputFormat; 5] = [
+static OUTPUT_FORMAT_VARIANTS: [OutputFormat; 6] = [
     OutputFormat::GeoJson,
     OutputFormat::GeoJsonl,
     OutputFormat::GeoParquet,
     OutputFormat::Csv,
     OutputFormat::MapRoulette,
+    OutputFormat::Pmtiles,
 ];
 
 impl OutputFormat {

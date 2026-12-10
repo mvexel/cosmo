@@ -129,7 +129,8 @@ pub struct ConvertArgs {
     pub input: PathBuf,
 
     /// Output file or directory; the extension selects the format unless
-    /// --format is given (.geojson, .geojsonl, .jsonl, .json, .parquet, .csv)
+    /// --format is given (.geojson, .geojsonl, .jsonl, .json, .parquet, .csv,
+    /// .pmtiles)
     #[arg(short, long, env = "COSMO_OUTPUT")]
     pub output: PathBuf,
 
@@ -179,6 +180,15 @@ pub struct ConvertArgs {
         env = "COSMO_PARQUET_ROW_GROUP_ROWS"
     )]
     pub parquet_row_group_rows: Option<usize>,
+
+    /// Lowest zoom of PMTiles output [default: 0]
+    #[arg(long, value_name = "ZOOM", env = "COSMO_MIN_ZOOM")]
+    pub min_zoom: Option<u8>,
+
+    /// Highest zoom of PMTiles output, at most 16; features are written in
+    /// full detail at this zoom and generalized below it [default: 14]
+    #[arg(long, value_name = "ZOOM", env = "COSMO_MAX_ZOOM")]
+    pub max_zoom: Option<u8>,
 
     /// Include every tag of each feature: a 'tags' property in GeoJSON,
     /// GeoJSONL and MapRoulette output, a 'properties' JSON column in
