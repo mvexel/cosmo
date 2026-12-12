@@ -27,6 +27,8 @@ use crate::sinks::{ColumnType, ColumnValue, FeatureRow, TableName};
 use crate::storage::{nanodegrees_to_degrees, NodeLookup, NodeStoreReader};
 use crate::utils::build_tag_map;
 
+#[cfg(unix)]
+pub(crate) mod mosaic;
 mod prefilter;
 mod way_block;
 mod way_store;
@@ -497,6 +499,18 @@ pub(crate) fn selecting_relation_tables<'a, 'b, T: TagSource + ?Sized>(
     metadata: &mut Option<MetadataFields<'b>>,
     metadata_availability: Option<&MetadataObservations>,
 ) -> Vec<(&'a String, &'a crate::config::CompiledTable)> {
+    relation_tables(tags, config, metadata, metadata_availability, || {
+        build_metadata_from_info(rel.id(), ElementType::Relation, &rel.info())
+    })
+}
+
+fn relation_tables<'a, 'b, T: TagSource + ?Sized>(
+    tags: &T,
+    config: &'a CompiledConfig,
+    metadata: &mut Option<MetadataFields<'b>>,
+    metadata_availability: Option<&MetadataObservations>,
+    build_metadata: impl Fn() -> MetadataFields<'b>,
+) -> Vec<(&'a String, &'a crate::config::CompiledTable)> {
     if !crate::multipolygon::is_area_relation(tags) {
         return Vec::new();
     }
@@ -511,7 +525,7 @@ pub(crate) fn selecting_relation_tables<'a, 'b, T: TagSource + ?Sized>(
                 Some(get_or_insert_observed_metadata(
                     metadata,
                     metadata_availability,
-                    || build_metadata_from_info(rel.id(), ElementType::Relation, &rel.info()),
+                    &build_metadata,
                 ))
             } else {
                 None
@@ -829,6 +843,12 @@ fn build_relation_geometry(
     let assembled = crate::multipolygon::assemble(&members, &mut |id| {
         u64::try_from(id).ok().and_then(|id| nodes.get(id))
     })?;
+    relation_geometry(assembled)
+}
+
+fn relation_geometry(
+    assembled: crate::multipolygon::Multipolygon,
+) -> Result<Geometry<f64>, crate::multipolygon::Problem> {
     let mut polygons = assembled.into_geo();
     // Preserve the existing output type for single-outer relations.
     if polygons.0.len() == 1 {
@@ -969,13 +989,17 @@ struct WayRules<'a> {
 }
 
 /// What processing the ways of a block reuses and accumulates.
-struct WayWork<'n> {
-    /// Consecutive refs are mostly neighbours in the node cache.
-    nodes: NodeLookup<'n>,
+struct WayWork {
     /// The node refs of the way at hand; one buffer for every way.
     refs: Vec<i64>,
     /// Counted per block, added to the run totals once at the end.
     missing_nodes: MissingNodeCounts,
+}
+
+fn lookup_way_coordinates(refs: &[i64], nodes: &mut NodeLookup<'_>) -> Vec<(f64, f64)> {
+    let mut coords = Vec::with_capacity(refs.len());
+    coords.extend(refs.iter().filter_map(|&id| nodes.get(id as u64)));
+    coords
 }
 
 /// Append the rows of one way: one per way-processing table that selects it
@@ -984,7 +1008,8 @@ fn process_way<'b, W: WayElement<'b>>(
     way: &W,
     rules: &WayRules<'_>,
     tag_buffer: &mut TagBuffer<'b>,
-    work: &mut WayWork<'_>,
+    work: &mut WayWork,
+    mut coordinates: impl FnMut(&[i64]) -> Vec<(f64, f64)>,
     rows: &mut Vec<(TableName, FeatureRow)>,
 ) {
     let WayRules {
@@ -995,7 +1020,6 @@ fn process_way<'b, W: WayElement<'b>>(
         untagged_may_match,
     } = *rules;
     let WayWork {
-        nodes,
         refs: ref_buffer,
         missing_nodes,
     } = work;
@@ -1028,9 +1052,7 @@ fn process_way<'b, W: WayElement<'b>>(
 
         let refs = way.refs(ref_buffer);
         let ref_count = refs.len();
-        // Sized for the usual case, every node found.
-        let mut coords: Vec<(f64, f64)> = Vec::with_capacity(ref_count);
-        coords.extend(refs.iter().filter_map(|&id| nodes.get(id as u64)));
+        let coords = coordinates(refs);
 
         if coords.len() < ref_count {
             static MISSING_NODE_WARNINGS: AtomicU64 = AtomicU64::new(0);
@@ -1124,13 +1146,20 @@ pub fn process_way_block_collect(
         untagged_may_match: untagged_ways_may_match(config),
     };
     let mut tag_buffer = TagBuffer::new();
+    let mut nodes = node_store.lookup();
     let mut work = WayWork {
-        nodes: node_store.lookup(),
         refs: Vec::new(),
         missing_nodes: MissingNodeCounts::default(),
     };
     for way in block.ways() {
-        process_way(&way, &rules, &mut tag_buffer, &mut work, &mut rows);
+        process_way(
+            &way,
+            &rules,
+            &mut tag_buffer,
+            &mut work,
+            |refs| lookup_way_coordinates(refs, &mut nodes),
+            &mut rows,
+        );
     }
     if let (Some(totals), Some(observations)) = (metadata_availability, &metadata_observations) {
         totals.record_all(observations);
@@ -1169,6 +1198,79 @@ fn observe_skipped_ways(
 
 /// The rows of `elements`, which are all or some of the elements of a block
 /// that the block prefilter did not rule out, in their order.
+struct NodeRules<'a> {
+    config: &'a CompiledConfig,
+    runtime: &'a RuntimeConfig,
+    table_names: &'a [TableName],
+    metadata_availability: Option<&'a MetadataObservations>,
+    untagged_may_match: bool,
+}
+
+impl<'a> NodeRules<'a> {
+    fn new(
+        config: &'a CompiledConfig,
+        runtime: &'a RuntimeConfig,
+        table_names: &'a [TableName],
+        metadata_availability: Option<&'a MetadataObservations>,
+    ) -> Self {
+        Self {
+            config,
+            runtime,
+            table_names,
+            metadata_availability,
+            untagged_may_match: config
+                .tables
+                .values()
+                .any(|table| table.geometry.node && table.may_match_untagged),
+        }
+    }
+}
+
+fn process_node<'b>(
+    tags: &ElementTags<'_, 'b>,
+    point: impl Fn() -> Point<f64>,
+    metadata: impl Fn() -> Option<MetadataFields<'b>>,
+    rules: &NodeRules<'_>,
+    rows: &mut Vec<(TableName, FeatureRow)>,
+) {
+    if tags.is_empty() && !rules.untagged_may_match {
+        return;
+    }
+    let fields = OnceCell::new();
+    let load_metadata = || {
+        let fields = metadata();
+        observe_metadata(rules.metadata_availability, fields.as_ref());
+        fields
+    };
+    let metadata = || fields.get_or_init(&load_metadata).as_ref();
+    for (table, table_name) in rules.config.tables.values().zip(rules.table_names) {
+        if !table.geometry.node {
+            continue;
+        }
+        let filter_fields = table.filter_uses_metadata.then(metadata).flatten();
+        if !table_filter_matches(table, tags, filter_fields) {
+            continue;
+        }
+        let geometry = Geometry::Point(point());
+        if !geometry_intersects_bbox(&geometry, rules.runtime.bbox) {
+            continue;
+        }
+        let row_fields = columns_need_metadata(&table.columns)
+            .then(metadata)
+            .flatten();
+        let row = build_row(
+            geometry,
+            tags,
+            &table.columns,
+            rules.runtime,
+            row_fields,
+            None,
+            rules.config,
+        );
+        rows.push((table_name.clone(), row));
+    }
+}
+
 fn process_elements<'a>(
     elements: impl Iterator<Item = Element<'a>>,
     config: &CompiledConfig,
@@ -1186,10 +1288,7 @@ fn process_elements<'a>(
     let metadata_availability = metadata_observations.as_ref();
     // Untagged elements (most nodes) are skipped outright unless some table
     // could select one.
-    let untagged_nodes_may_match = config
-        .tables
-        .values()
-        .any(|table| table.geometry.node && table.may_match_untagged);
+    let node_rules = NodeRules::new(config, runtime, &table_names, metadata_availability);
     let ways = WayRules {
         config,
         table_names: &table_names,
@@ -1198,134 +1297,56 @@ fn process_elements<'a>(
         untagged_may_match: untagged_ways_may_match(config),
     };
     let mut tag_buffer = TagBuffer::new();
+    let mut nodes = node_store.lookup();
     let mut work = WayWork {
-        nodes: node_store.lookup(),
         refs: Vec::new(),
         missing_nodes: MissingNodeCounts::default(),
     };
 
     for element in elements {
         match element {
-            Element::Node(node) => {
-                let tag_map = ElementTags::read(&mut tag_buffer, node.tags());
-                if tag_map.is_empty() && !untagged_nodes_may_match {
-                    continue;
-                }
-                let mut metadata: Option<MetadataFields> = None;
-
-                // Evaluate ALL table filters
-                for (table, table_name) in config.tables.values().zip(&table_names) {
-                    if !table.geometry.node {
-                        continue;
-                    }
-
-                    let matches_filter = if table.filter_uses_metadata {
-                        let metadata_ref = get_or_insert_observed_metadata(
-                            &mut metadata,
-                            metadata_availability,
-                            || build_metadata_from_info(node.id(), ElementType::Node, &node.info()),
-                        );
-                        table_filter_matches(table, &tag_map, Some(metadata_ref))
-                    } else {
-                        table_filter_matches(table, &tag_map, None)
-                    };
-
-                    if matches_filter {
-                        let geometry = Geometry::Point(Point::new(
-                            nanodegrees_to_degrees(node.nano_lon()),
-                            nanodegrees_to_degrees(node.nano_lat()),
-                        ));
-                        if geometry_intersects_bbox(&geometry, runtime.bbox) {
-                            let row_metadata = if columns_need_metadata(&table.columns) {
-                                let metadata_ref = get_or_insert_observed_metadata(
-                                    &mut metadata,
-                                    metadata_availability,
-                                    || {
-                                        build_metadata_from_info(
-                                            node.id(),
-                                            ElementType::Node,
-                                            &node.info(),
-                                        )
-                                    },
-                                );
-                                Some(metadata_ref)
-                            } else {
-                                None
-                            };
-                            let row = build_row(
-                                geometry,
-                                &tag_map,
-                                &table.columns,
-                                runtime,
-                                row_metadata,
-                                None,
-                                config,
-                            );
-                            rows.push((table_name.clone(), row));
-                        }
-                    }
-                }
-            }
-            Element::DenseNode(node) => {
-                let tag_map = ElementTags::read(&mut tag_buffer, node.tags());
-                if tag_map.is_empty() && !untagged_nodes_may_match {
-                    continue;
-                }
-                let mut metadata: Option<MetadataFields> = None;
-                let mut metadata_loaded = false;
-
-                for (table, table_name) in config.tables.values().zip(&table_names) {
-                    if !table.geometry.node {
-                        continue;
-                    }
-
-                    let matches_filter = if table.filter_uses_metadata {
-                        if !metadata_loaded {
-                            metadata = node
-                                .info()
-                                .map(|info| build_metadata_from_dense_info(node.id(), info));
-                            observe_metadata(metadata_availability, metadata.as_ref());
-                            metadata_loaded = true;
-                        }
-                        table_filter_matches(table, &tag_map, metadata.as_ref())
-                    } else {
-                        table_filter_matches(table, &tag_map, None)
-                    };
-
-                    if matches_filter {
-                        let geometry = Geometry::Point(Point::new(
-                            nanodegrees_to_degrees(node.nano_lon()),
-                            nanodegrees_to_degrees(node.nano_lat()),
-                        ));
-                        if geometry_intersects_bbox(&geometry, runtime.bbox) {
-                            let row_metadata = if columns_need_metadata(&table.columns) {
-                                if !metadata_loaded {
-                                    metadata = node.info().map(|info| {
-                                        build_metadata_from_dense_info(node.id(), info)
-                                    });
-                                    observe_metadata(metadata_availability, metadata.as_ref());
-                                    metadata_loaded = true;
-                                }
-                                metadata.as_ref()
-                            } else {
-                                None
-                            };
-                            let row = build_row(
-                                geometry,
-                                &tag_map,
-                                &table.columns,
-                                runtime,
-                                row_metadata,
-                                None,
-                                config,
-                            );
-                            rows.push((table_name.clone(), row));
-                        }
-                    }
-                }
-            }
+            Element::Node(node) => process_node(
+                &ElementTags::read(&mut tag_buffer, node.tags()),
+                || {
+                    Point::new(
+                        nanodegrees_to_degrees(node.nano_lon()),
+                        nanodegrees_to_degrees(node.nano_lat()),
+                    )
+                },
+                || {
+                    Some(build_metadata_from_info(
+                        node.id(),
+                        ElementType::Node,
+                        &node.info(),
+                    ))
+                },
+                &node_rules,
+                &mut rows,
+            ),
+            Element::DenseNode(node) => process_node(
+                &ElementTags::read(&mut tag_buffer, node.tags()),
+                || {
+                    Point::new(
+                        nanodegrees_to_degrees(node.nano_lon()),
+                        nanodegrees_to_degrees(node.nano_lat()),
+                    )
+                },
+                || {
+                    node.info()
+                        .map(|info| build_metadata_from_dense_info(node.id(), info))
+                },
+                &node_rules,
+                &mut rows,
+            ),
             Element::Way(way) => {
-                process_way(&way, &ways, &mut tag_buffer, &mut work, &mut rows);
+                process_way(
+                    &way,
+                    &ways,
+                    &mut tag_buffer,
+                    &mut work,
+                    |refs| lookup_way_coordinates(refs, &mut nodes),
+                    &mut rows,
+                );
             }
             Element::Relation(rel) => {
                 let tag_map = ElementTags::read(&mut tag_buffer, rel.tags());
@@ -1341,7 +1362,7 @@ fn process_elements<'a>(
                     continue;
                 }
                 // Assemble once per relation, then emit one row per selecting table.
-                let geometry = match build_relation_geometry(&rel, &mut work.nodes, way_store) {
+                let geometry = match build_relation_geometry(&rel, &mut nodes, way_store) {
                     Ok(geometry) => geometry,
                     Err(problem) => {
                         tracing::debug!("Relation {} not assembled: {}", rel.id(), problem);
@@ -1438,131 +1459,44 @@ pub fn process_block_nodes_only_collect(
     let metadata_availability = metadata_observations.as_ref();
     // Untagged nodes (most of them) are skipped outright unless some table
     // could select one.
-    let untagged_nodes_may_match = config
-        .tables
-        .values()
-        .any(|table| table.geometry.node && table.may_match_untagged);
+    let node_rules = NodeRules::new(config, runtime, &table_names, metadata_availability);
     let mut tag_buffer = TagBuffer::new();
 
     for element in block.elements() {
         match element {
-            Element::Node(node) => {
-                let tag_map = ElementTags::read(&mut tag_buffer, node.tags());
-                if tag_map.is_empty() && !untagged_nodes_may_match {
-                    continue;
-                }
-                let mut metadata: Option<MetadataFields> = None;
-
-                for (table, table_name) in config.tables.values().zip(&table_names) {
-                    if !table.geometry.node {
-                        continue;
-                    }
-
-                    let matches_filter = if table.filter_uses_metadata {
-                        let metadata_ref = get_or_insert_observed_metadata(
-                            &mut metadata,
-                            metadata_availability,
-                            || build_metadata_from_info(node.id(), ElementType::Node, &node.info()),
-                        );
-                        table_filter_matches(table, &tag_map, Some(metadata_ref))
-                    } else {
-                        table_filter_matches(table, &tag_map, None)
-                    };
-
-                    if matches_filter {
-                        let geometry = Geometry::Point(Point::new(
-                            nanodegrees_to_degrees(node.nano_lon()),
-                            nanodegrees_to_degrees(node.nano_lat()),
-                        ));
-                        if geometry_intersects_bbox(&geometry, runtime.bbox) {
-                            let row_metadata = if columns_need_metadata(&table.columns) {
-                                let metadata_ref = get_or_insert_observed_metadata(
-                                    &mut metadata,
-                                    metadata_availability,
-                                    || {
-                                        build_metadata_from_info(
-                                            node.id(),
-                                            ElementType::Node,
-                                            &node.info(),
-                                        )
-                                    },
-                                );
-                                Some(metadata_ref)
-                            } else {
-                                None
-                            };
-                            let row = build_row(
-                                geometry,
-                                &tag_map,
-                                &table.columns,
-                                runtime,
-                                row_metadata,
-                                None,
-                                config,
-                            );
-                            rows.push((table_name.clone(), row));
-                        }
-                    }
-                }
-            }
-            Element::DenseNode(node) => {
-                let tag_map = ElementTags::read(&mut tag_buffer, node.tags());
-                if tag_map.is_empty() && !untagged_nodes_may_match {
-                    continue;
-                }
-                let mut metadata: Option<MetadataFields> = None;
-                let mut metadata_loaded = false;
-
-                for (table, table_name) in config.tables.values().zip(&table_names) {
-                    if !table.geometry.node {
-                        continue;
-                    }
-
-                    let matches_filter = if table.filter_uses_metadata {
-                        if !metadata_loaded {
-                            metadata = node
-                                .info()
-                                .map(|info| build_metadata_from_dense_info(node.id(), info));
-                            observe_metadata(metadata_availability, metadata.as_ref());
-                            metadata_loaded = true;
-                        }
-                        table_filter_matches(table, &tag_map, metadata.as_ref())
-                    } else {
-                        table_filter_matches(table, &tag_map, None)
-                    };
-
-                    if matches_filter {
-                        let geometry = Geometry::Point(Point::new(
-                            nanodegrees_to_degrees(node.nano_lon()),
-                            nanodegrees_to_degrees(node.nano_lat()),
-                        ));
-                        if geometry_intersects_bbox(&geometry, runtime.bbox) {
-                            let row_metadata = if columns_need_metadata(&table.columns) {
-                                if !metadata_loaded {
-                                    metadata = node.info().map(|info| {
-                                        build_metadata_from_dense_info(node.id(), info)
-                                    });
-                                    observe_metadata(metadata_availability, metadata.as_ref());
-                                    metadata_loaded = true;
-                                }
-                                metadata.as_ref()
-                            } else {
-                                None
-                            };
-                            let row = build_row(
-                                geometry,
-                                &tag_map,
-                                &table.columns,
-                                runtime,
-                                row_metadata,
-                                None,
-                                config,
-                            );
-                            rows.push((table_name.clone(), row));
-                        }
-                    }
-                }
-            }
+            Element::Node(node) => process_node(
+                &ElementTags::read(&mut tag_buffer, node.tags()),
+                || {
+                    Point::new(
+                        nanodegrees_to_degrees(node.nano_lon()),
+                        nanodegrees_to_degrees(node.nano_lat()),
+                    )
+                },
+                || {
+                    Some(build_metadata_from_info(
+                        node.id(),
+                        ElementType::Node,
+                        &node.info(),
+                    ))
+                },
+                &node_rules,
+                &mut rows,
+            ),
+            Element::DenseNode(node) => process_node(
+                &ElementTags::read(&mut tag_buffer, node.tags()),
+                || {
+                    Point::new(
+                        nanodegrees_to_degrees(node.nano_lon()),
+                        nanodegrees_to_degrees(node.nano_lat()),
+                    )
+                },
+                || {
+                    node.info()
+                        .map(|info| build_metadata_from_dense_info(node.id(), info))
+                },
+                &node_rules,
+                &mut rows,
+            ),
             _ => {}
         }
     }

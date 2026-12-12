@@ -28,7 +28,7 @@ static GLOBAL: oom::Reporting<std::alloc::System> = oom::Reporting(std::alloc::S
 use app::{
     index_nodes, init_sink, init_sinks, needs_node_store_compiled, node_cache_report,
     open_node_cache_file, process_pbf, summarize_filters_compiled, verify_node_cache, Cli,
-    Commands, ConvertArgs, FormatOptions, IndexNodesArgs, OutputFormat, ValidateArgs,
+    Commands, ConvertArgs, FormatOptions, IndexNodesArgs, InputFormat, OutputFormat, ValidateArgs,
 };
 use config::{FiltersConfig, RuntimeConfig};
 
@@ -126,6 +126,11 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn run_index_nodes(args: IndexNodesArgs) -> Result<()> {
+    if InputFormat::detect(&args.input)? == InputFormat::Mosaic {
+        return Err(failure::input(anyhow::anyhow!(
+            "CLI: index-nodes requires an OSM PBF input. Mosaic contains inline geometry."
+        )));
+    }
     if let Some(jobs) = args.jobs {
         rayon::ThreadPoolBuilder::new()
             .num_threads(jobs)
@@ -256,7 +261,7 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     */
     if !args.input.exists() {
         return Err(failure::environment(anyhow::anyhow!(
-            "Input PBF file not found: {:?}\n\
+            "Input file not found: {:?}\n\
              Hint: Check the path or set COSMO_INPUT environment variable.",
             args.input
         )));
@@ -370,16 +375,35 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     let pmtiles =
         sinks::PmtilesOptions::new(args.min_zoom, args.max_zoom).map_err(failure::input)?;
 
-    // A supplied node cache file is verified before any output is created
-    // and before anything reads the input.
-    let persisted_nodes = open_node_cache_file(&args)?;
-
-    /*
-    ************************
-    Initialize sink(s)
-    ************************
-    */
+    let input_format = InputFormat::detect(&args.input)?;
     let outputs = events::output_paths(&compiled, &args.output, format);
+    if input_format == InputFormat::Mosaic && args.node_cache_file.is_some() {
+        return Err(failure::input(anyhow::anyhow!(
+            "CLI: --node-cache-file applies to OSM PBF inputs. Mosaic contains inline geometry."
+        )));
+    }
+    #[cfg(unix)]
+    let mosaic = if input_format == InputFormat::Mosaic {
+        Some(app::MosaicInput::open(
+            &args.input,
+            outputs.values().map(|p| p.as_path()),
+        )?)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    if input_format == InputFormat::Mosaic {
+        return Err(failure::input(anyhow::anyhow!(
+            "CLI: Mosaic input is supported on Unix platforms"
+        )));
+    }
+    // An explicit PBF cache is verified before creating any output.
+    let persisted_nodes = if input_format == InputFormat::Pbf {
+        open_node_cache_file(&args)?
+    } else {
+        None
+    };
+
     // Completion records are only built for the subprocess contract; a plain CLI
     // run never depends on being able to describe its outputs as JSON.
     let report_completion = events::enabled() || args.manifest.is_some();
@@ -428,15 +452,24 @@ fn run_convert(args: ConvertArgs, verbose: bool) -> Result<()> {
     let missing_nodes = Arc::clone(&runtime.missing_nodes);
     let missing_node_policy = runtime.missing_node_policy;
     let start = std::time::Instant::now();
-    let match_counts = process_pbf(
-        &args,
-        verbose,
-        compiled,
-        runtime,
-        sinks.clone(),
-        needs_nodes,
-        persisted_nodes,
-    )?;
+    let run_pbf = || {
+        process_pbf(
+            &args,
+            verbose,
+            Arc::clone(&compiled),
+            Arc::clone(&runtime),
+            sinks.clone(),
+            needs_nodes,
+            persisted_nodes,
+        )
+    };
+    #[cfg(unix)]
+    let match_counts = match mosaic {
+        Some(input) => input.convert(&compiled, &runtime, sinks.clone())?,
+        None => run_pbf()?,
+    };
+    #[cfg(not(unix))]
+    let match_counts = run_pbf()?;
 
     /*
     ********************

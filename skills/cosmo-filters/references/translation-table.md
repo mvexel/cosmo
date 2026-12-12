@@ -161,8 +161,8 @@ way(id:111,222)                                    =>  filter: 'meta:type=way & 
 
 - Timestamps must be double-quoted and be either `YYYY-MM-DD` (midnight UTC) or a full RFC 3339 date-time. An unquoted date is a validation error (`Expected quoted timestamp`).
 - `<`, `<=`, `>`, `>=`, `!=` work on the integer fields and on `meta:timestamp`. For `meta:user`, `meta:type` and `meta:visible` use `=` and negate with `!( ... )`; `meta:user!="x"` is a validation error.
-- A PBF holds one version of each element, so every metadata condition is about the latest version: last edit time, last editor. `(user_touched:...)`, `[date:...]`, `[adiff:...]`, `timeline` and `retro` have no equivalent. `changed:` degrades to "last edited within the range".
-- Metadata must be present in the input. Many public extracts have timestamps and versions but no user names or ids. In that case filters on `meta:user` / `meta:uid` match nothing and Cosmo warns: `Filter/output references user metadata, but this PBF appears to have no element metadata.`
+- The input snapshot holds one version of each element, so metadata conditions test that version: last edit time, last editor. `(user_touched:...)`, `[date:...]`, `[adiff:...]`, `timeline` and `retro` have no equivalent. `changed:` degrades to "last edited within the range".
+- Metadata must be present in the input. Many public extracts have timestamps and versions but no user names or ids. Filters that require a missing user name or ID return no matches. Cosmo warns when it observes missing user metadata relevant to the configuration.
 - Mapping rules cannot use `meta:` conditions (validation error: `mapping rules can only match tags`).
 
 ## 6. Spatial filters
@@ -178,7 +178,7 @@ is_in  /  map_to_area  /  (pivot.x)                       not supported
 - The bounding box is not part of the YAML. On the command line it is `--bbox`; in the hosted service it is the optional `bbox` field of the request.
 - The coordinate order differs. Overpass is `south,west,north,east` (lat, lon, lat, lon). Cosmo is `min_lon,min_lat,max_lon,max_lat` (west, south, east, north). Overpass `(50.6,7.0,50.8,7.3)` becomes `--bbox 7.0,50.6,7.3,50.8`.
 - The box is tested against the finished output geometry by intersection. A feature is kept whole if any part of it touches the box; nothing is clipped. For a table that outputs centroids, the centroid is what gets tested.
-- The whole input is still scanned. A bounding box does not make the run faster.
+- Mosaic can skip disjoint blocks when the config has no closed-way centroids. The PBF path applies the box during feature extraction.
 - For anything other than a rectangle, cut the PBF first (`osmium extract --polygon`) or filter the output afterwards (for example a spatial join in DuckDB or QGIS).
 
 ## 7. Evaluators `(if: ...)`
@@ -242,7 +242,7 @@ relation member roles, way_link, way_cnt                not available
 set intersection and difference across statements       only as boolean logic on one element's own tags/metadata
 foreach, for, complete, if blocks, make, convert         no control flow or aggregation; aggregate the output downstream
 out count, statistics (sum, count, length)               compute from the output
-history: date, adiff, timeline, retro, user_touched      use a PBF from that date; only the latest version is in a file
+history: date, adiff, timeline, retro, user_touched      use a snapshot from that date
 route and other non-area relations                       not output at all
 regex on keys, case-insensitive match, general regex     list alternatives, or expr column plus post-filter (section 3)
 untagged elements by count_tags()                        not filterable; an empty filter outputs every element, which is rarely what you want

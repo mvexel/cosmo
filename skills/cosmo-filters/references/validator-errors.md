@@ -142,7 +142,7 @@ These validate cleanly and then produce the wrong output. Check for them when re
 - `amenity=cafe | shop` means amenity is `cafe` or `shop`, not "cafes or anything with a shop tag". Look for a bare word after `|` that follows a `key=value`.
 - A misspelt key (`geomtry:`, `colums:` next to a valid `columns:`, `mapping:` for `mappings:`) is ignored. The table then uses defaults: nodes, lines and polygons all at once, no relations.
 - `relation: true` with a filter that only non-area relations satisfy (`route=bus`, `type=restriction`) outputs nothing. Only multipolygon and boundary relations are output.
-- A filter on `meta:user` or `meta:uid` against a PBF without user metadata outputs nothing. Cosmo warns at run time only.
+- A filter on `meta:user` or `meta:uid` against input without user metadata outputs nothing. Cosmo warns at run time only.
 - `type: integer` on a tag that carries units (`maxspeed`, `height`, `width`) gives null in GeoParquet for values like `25 mph`.
 - `type: integer` or `float` on an `expr:` column gives null in GeoParquet; `expr:` always produces strings.
 - `expr:tags.cuisine` without `has(tags.cuisine)` leaves the column empty on features lacking the tag, silently.

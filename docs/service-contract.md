@@ -12,6 +12,14 @@ cosmo --json-events convert --input region.osm.pbf --filters filters.yaml \
 cosmo --json-events index-nodes --input region.osm.pbf --output region.nodecache
 ```
 
+On Unix, `convert` accepts a Mosaic 1.0 snapshot as `--input region.mosaic`.
+The reader pins the generation it opens. For snapshots in a read-only
+directory, `MOSAIC_LOCK_DIR` can name a writable directory shared by the
+reader and any Mosaic writer. If the reader cannot pin the snapshot and the
+generation changes before it finishes, the job fails as `environment`.
+Mosaic conversions reject `--node-cache-file` and use the coordinates in
+the snapshot.
+
 `--json-events` is global and opt-in. Stderr contains newline-delimited JSON,
 including diagnostics; stdout remains reserved for output data. Validation in
 this mode writes its result to stderr and leaves stdout empty. Normal human
@@ -49,7 +57,14 @@ when the input/configuration does not need them.
 With `convert --node-cache-file`, `prescanning_nodes` and `indexing_nodes` are
 never emitted (and no phase at all when the file is rejected). `scanning_relations` then also covers reading the member ways of
 the selected relations (which otherwise happens during `indexing_nodes`).
-`index-nodes` emits only `indexing_nodes`.
+`index-nodes` emits only `indexing_nodes` and accepts PBF inputs.
+
+Mosaic conversions emit `initializing_outputs`, `extracting_features`, and
+`finalizing_outputs`. The extraction counter measures decoded Mosaic
+feature blocks. Its total comes from the tile directory after any
+bounding-box pruning. Lookups of member ways for relation topology are
+separate from this count. Missing-node counters cover the tiles selected for
+feature extraction.
 
 Under the needed-nodes strategy (see below) the phases and their order are
 unchanged. `indexing_nodes` then covers the scan of the way section that finds
@@ -69,10 +84,9 @@ node indexing: the phase is not emitted a second time.
 - `unit`: what `count` and `total` count.
 - `count`: work observed so far by that counter (integer).
 - `total`: the final value `count` will reach, or `null` when Cosmo does not know
-  it. Totals are only reported when an earlier pass over the same input already
-  established them; they are never estimated, and Cosmo never reads the input an
-  extra time to obtain one. When `total` is a number, the counter's last record
-  on a successful run has `count == total`.
+  it. Cosmo reports totals it can establish from an input index or an earlier
+  pass. When `total` is a number, the counter's last record on a successful
+  run has `count == total`.
 - `counter`: human-readable label. Informational only; not a stable identifier.
 
 | `counter_id` | `unit` | Phase | Counts | `total` |
@@ -81,7 +95,7 @@ node indexing: the phase is not emitted a second time.
 | `selected_relations` | `relations` | `scanning_relations` | relations matched by a relation-enabled table (not all relations read) | always `null` |
 | `indexed_nodes` | `nodes` | `indexing_nodes` | node coordinates written to the node cache | node count from the pre-scan when it read every node, else `null` (explicit cache mode, a sampled input, or `index-nodes`). Under the needed-nodes strategy the store is in memory, only needed coordinates are written, and `total` is `null` |
 | `scanned_way_blocks` | `blocks` | `scanning_relations` | only with `--node-cache-file`, and only when a relation was selected: data blocks read to collect the member ways of selected relations | number of blocks in the way section when the input is sorted by type (`Sort.Type_then_ID`), else `null` |
-| `processed_blocks` | `blocks` | `extracting_features` | decoded PBF data blocks handed to extraction | data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; under the needed-nodes strategy, the number of blocks that hold a way its scan took or a relation (established by that scan), which is all it hands to extraction; else `null` |
+| `processed_blocks` | `blocks` | `extracting_features` | decoded input data blocks handed to extraction | selected feature-block count for Mosaic; data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; under the needed-nodes strategy, the number of blocks that hold a way its scan took or a relation (established by that scan), which is all it hands to extraction; else `null` |
 
 On a type-sorted input, extraction reads only the sections its tables can emit
 features from, so damage in a section a job skips is not detected by that job.
@@ -437,7 +451,7 @@ Terminal record of an unsuccessful run.
 
 | `class` | Meaning | Retry guidance |
 |---|---|---|
-| `input` | Deterministic for the same arguments, configuration, and input file: rejected arguments, invalid configuration, malformed/truncated/unsupported PBF content, input that the chosen options cannot process (e.g. unsorted node IDs with `--node-cache-mode sparse` or `compact`). | Never retry unchanged. Report to whoever supplied the request. |
+| `input` | Deterministic for the same arguments, configuration, and input file: rejected arguments, invalid configuration, malformed, truncated, or unsupported PBF or Mosaic content, input that the chosen options cannot process (e.g. unsorted node IDs with `--node-cache-mode sparse` or `compact`). | Never retry unchanged. Report to whoever supplied the request. |
 | `environment` | A condition of the machine: I/O errors, disk full, permissions, missing files or directories, temp/cache directory problems, manifest publication. | Retry may succeed once the condition is fixed. Use a fresh attempt directory, back off, and bound the number of attempts: a path that never appears stays `environment` forever. |
 | `internal` | Unclassified, including panics. Treat as a Cosmo bug. | Do not retry automatically. Capture the message and the pinned executable version. |
 
@@ -668,6 +682,9 @@ against its source before trusting the result.
 
 ## Coordinate precision
 
+Mosaic stores point and vertex coordinates at 1e-7 degrees. Cosmo uses that
+precision for both. PBF input may encode finer coordinates.
+
 Coordinates are converted from the PBF's integers (nanodegrees: `offset +
 granularity x raw`) and never pass through a lossy intermediate:
 
@@ -697,10 +714,9 @@ only opens a `--node-cache-file` does not repeat it.
 
 ## Persisted node cache
 
-A `convert` that extracts ways or relations needs the coordinates of every node
-of the input. By default each run rebuilds that node cache in its scratch space.
-For an immutable input that is converted many times, build the cache once and
-hand it to every run:
+For PBF inputs, Cosmo can build a node cache in scratch space to extract ways
+and relations. Build the cache once to reuse it across runs on the same
+immutable PBF:
 
 ```sh
 cosmo --json-events index-nodes --input region.osm.pbf --output region.nodecache

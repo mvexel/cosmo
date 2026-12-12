@@ -4,7 +4,7 @@
     "name": "Martijn van Exel"
   },
   "metadata": {
-    "description": "Agent skills for Cosmo, the OSM PBF converter."
+    "description": "Agent skills for Cosmo, the OpenStreetMap converter."
   },
   "plugins": [
     {
