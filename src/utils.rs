@@ -19,7 +19,7 @@ impl CounterKind {
     /// Data blocks read for the member ways of selected relations
     /// (only with `--node-cache-file`).
     pub const SCANNED_WAY_BLOCKS: Self = Self::new("scanned_way_blocks", "blocks");
-    /// Decoded PBF data blocks handed to feature extraction.
+    /// Decoded data blocks handed to feature extraction.
     pub const PROCESSED_BLOCKS: Self = Self::new("processed_blocks", "blocks");
 
     const fn new(id: &'static str, unit: &'static str) -> Self {

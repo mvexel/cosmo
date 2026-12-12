@@ -49,7 +49,12 @@ when the input/configuration does not need them.
 With `convert --node-cache-file`, `prescanning_nodes` and `indexing_nodes` are
 never emitted (and no phase at all when the file is rejected). `scanning_relations` then also covers reading the member ways of
 the selected relations (which otherwise happens during `indexing_nodes`).
-`index-nodes` emits only `indexing_nodes`.
+`index-nodes` emits only `indexing_nodes` and accepts PBF inputs.
+
+Mosaic conversions emit `initializing_outputs`, `extracting_features`, and
+`finalizing_outputs`. The extraction counter measures decoded Mosaic blocks
+and its total comes from the file's tile directory after any bounding-box
+pruning. Missing-node counters cover the tiles selected for decoding.
 
 Under the needed-nodes strategy (see below) the phases and their order are
 unchanged. `indexing_nodes` then covers the scan of the way section that finds
@@ -81,7 +86,7 @@ node indexing: the phase is not emitted a second time.
 | `selected_relations` | `relations` | `scanning_relations` | relations matched by a relation-enabled table (not all relations read) | always `null` |
 | `indexed_nodes` | `nodes` | `indexing_nodes` | node coordinates written to the node cache | node count from the pre-scan when it read every node, else `null` (explicit cache mode, a sampled input, or `index-nodes`). Under the needed-nodes strategy the store is in memory, only needed coordinates are written, and `total` is `null` |
 | `scanned_way_blocks` | `blocks` | `scanning_relations` | only with `--node-cache-file`, and only when a relation was selected: data blocks read to collect the member ways of selected relations | number of blocks in the way section when the input is sorted by type (`Sort.Type_then_ID`), else `null` |
-| `processed_blocks` | `blocks` | `extracting_features` | decoded PBF data blocks handed to extraction | data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; under the needed-nodes strategy, the number of blocks that hold a way its scan took or a relation (established by that scan), which is all it hands to extraction; else `null` |
+| `processed_blocks` | `blocks` | `extracting_features` | decoded input data blocks handed to extraction | selected tile count for Mosaic; data block count from `indexing_nodes` when that phase ran; with `--node-cache-file`, the block count of a type-sorted input, or the count established by `scanned_way_blocks` when that read the whole input; under the needed-nodes strategy, the number of blocks that hold a way its scan took or a relation (established by that scan), which is all it hands to extraction; else `null` |
 
 On a type-sorted input, extraction reads only the sections its tables can emit
 features from, so damage in a section a job skips is not detected by that job.

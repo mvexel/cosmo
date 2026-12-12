@@ -23,7 +23,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Convert OSM PBF data to other formats
+    /// Convert OpenStreetMap data from PBF or Mosaic
     Convert(ConvertArgs),
     /// Validate filter configuration
     Validate(ValidateArgs),
@@ -124,7 +124,7 @@ pub struct ConvertArgs {
     #[arg(long)]
     pub manifest: Option<PathBuf>,
 
-    /// Input PBF file
+    /// Input OSM PBF or Mosaic file
     #[arg(short, long, env = "COSMO_INPUT")]
     pub input: PathBuf,
 

@@ -8,7 +8,7 @@
         \_____\/ \_____\/ \_____\/ \__\/ \__\/ \_____\/ 
 ```
 
-Your favorite drink, now as a command line tool! This one won't give you a buzz, but it will convert your OSM PBF files into a bunch of other formats with really good filtering, which is arguably more useful.
+Your favorite drink, now as a command line tool! This one won't give you a buzz, but it will convert your OpenStreetMap PBF and Mosaic files into a bunch of other formats with really good filtering, which is arguably more useful.
 
 Why not use...
 
@@ -39,6 +39,18 @@ cosmo convert \
   --output output.geojson
 ```
 
+On Linux and macOS, the same command accepts a [Mosaic 1.0 snapshot](https://github.com/mvexel/mosaic):
+
+```bash
+cosmo convert -i city.mosaic -f config.yaml -o output.geojson
+```
+
+Cosmo reads Mosaic's inline way and relation geometry in tile order. With
+`--bbox`, it tests completed feature geometries for intersection and skips
+disjoint tiles when the configuration has no closed-way centroids. Area relations use
+inline coordinates and the node IDs from their member ways. Node cache settings
+apply to PBF inputs, and Mosaic inputs reject `--node-cache-file`.
+
 ### Example Filter Configuration
 
 Extract named restaurants and cafes as points:
@@ -67,7 +79,7 @@ table:
 
 ### Convert Command
 
-Convert and filter an OSM PBF file.
+Convert and filter an OpenStreetMap PBF or Mosaic file.
 
 ```bash
 cosmo convert [OPTIONS]
@@ -77,7 +89,7 @@ cosmo convert [OPTIONS]
 
 | Option | Short | Description | Environment variable |
 |--------|-------|-------------|----------------------|
-| `--input <PATH>` | `-i` | Input OSM PBF file | `COSMO_INPUT` |
+| `--input <PATH>` | `-i` | Input OSM PBF or Mosaic file | `COSMO_INPUT` |
 | `--filters <PATH>` | `-f` | Filter configuration (YAML) | `COSMO_FILTERS` |
 | `--output <PATH>` | `-o` | Output file (`.geojson`, `.geojsonl`, `.parquet`, `.csv`, `.pmtiles`), or `-` for stdout in streaming formats (`geojsonl`, `csv`, `maproulette`) | `COSMO_OUTPUT` |
 

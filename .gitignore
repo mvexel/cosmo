@@ -9,3 +9,4 @@ _agents/
 .claude
 *.osm
 *.pbf
+*.mosaic.lock
