@@ -1,12 +1,12 @@
 # AGENTS.md - Cosmo Project Overview
 
-> A Rust CLI that converts OSM PBF files to GeoJSON, GeoJSONL, GeoParquet, CSV, PMTiles (vector tiles) and MapRoulette task formats, with declarative YAML filtering and CEL expressions.
+> A Rust CLI that converts OpenStreetMap PBF and Mosaic files to GeoJSON, GeoJSONL, GeoParquet, CSV, PMTiles (vector tiles) and MapRoulette task formats, with declarative YAML filtering and CEL expressions.
 
 `CLAUDE.md` is a symlink to this file.
 
 ## Project Summary
 
-**Cosmo** reads one OpenStreetMap PBF file and writes filtered features to one or more tables. A YAML config says which elements to keep, what geometry each becomes and which columns to output. Processing is parallel (Rayon), output is in input order, and a supervising service can run it as a subprocess through a versioned contract.
+**Cosmo** reads one OpenStreetMap PBF or Mosaic snapshot and writes filtered features to one or more tables. A YAML config says which elements to keep, what geometry each becomes and which columns to output. Processing is parallel (Rayon), output follows PBF file order or Mosaic tile order, and a supervising service can run it as a subprocess through a versioned contract.
 
 Commands: `convert`, `validate`, `index-nodes`.
 
@@ -25,7 +25,8 @@ cosmo/
 │   ├── utils.rs
 │   ├── app/
 │   │   ├── cli.rs           # clap argument definitions
-│   │   ├── runner.rs        # process_pbf: orchestrates a convert run
+│   │   ├── runner.rs        # PBF conversion
+│   │   ├── mosaic_input.rs  # Input detection and Mosaic snapshot extraction
 │   │   ├── cache.rs         # Node cache mode selection (auto rules)
 │   │   ├── sections.rs      # SectionIndex: where nodes/ways/relations sit in the file
 │   │   ├── section_walk.rs  # Parallel header walk that builds the index
@@ -40,6 +41,7 @@ cosmo/
 │   │   └── reporting.rs     # Run summaries and warnings
 │   ├── pipeline/
 │   │   ├── mod.rs           # Per-block element processing, way geometry, missing-node policy
+│   │   ├── mosaic.rs        # Mosaic elements, inline coordinates and relation topology
 │   │   ├── prefilter.rs     # Block prefilter from the string table
 │   │   ├── way_block.rs     # Borrowed view of an indexed way block for extraction
 │   │   └── way_store.rs     # Compact store of relation member ways
@@ -62,9 +64,10 @@ cosmo/
 │       └── persisted.rs     # Read-only node cache files
 ├── tests/
 │   ├── pbf_integration.rs   # Integration tests using the fixture PBF
+│   ├── mosaic_integration.rs # PBF parity, tile pruning and Mosaic input failures
 │   └── service_contract.rs  # Subprocess contract tests (events, manifest, failure classes)
 ├── examples/                # Example filter YAML files
-├── fixture/                 # Test PBF (library_square.osm.pbf)
+├── fixture/                 # PBF and Mosaic test snapshots
 ├── skills/cosmo-filters/    # Agent skill for writing filter configs; its examples are validated by a script
 ├── docs/
 │   ├── filter_yaml_guide.md # User guide to the config format
@@ -83,7 +86,7 @@ Tests that are too large for their module live beside it as `*_tests.rs` (`nodeb
 
 ## Core Architecture
 
-### Processing a `convert` run
+### Processing a PBF conversion
 
 1. **Configuration**: parse the YAML into `FiltersConfig`; compile filters, mappings and expressions.
 2. **Section index**: locate the node, way and relation sections of the input (sorted inputs).
@@ -94,6 +97,15 @@ Tests that are too large for their module live beside it as `*_tests.rs` (`nodeb
 7. **Output**: the writer thread appends encoded batches to each table's sink, then finishes them.
 
 Output bytes do not depend on `--jobs`. The contract test `output_bytes_do_not_depend_on_jobs` guards this; any change to concurrency must keep it passing.
+
+### Processing a Mosaic conversion
+
+`src/app/mosaic_input.rs` opens a snapshot using `mosaic-osm`, selects tile
+blocks, and decodes the frames needed by the configured element types.
+Workers use inline way and relation coordinates. For selected relations,
+the member ways supply node IDs for the common multipolygon assembler.
+The sink writer commits blocks in tile order, independent of `--jobs`.
+Bounding-box runs can skip disjoint tiles if closed-way centroids are disabled.
 
 ### Key Abstractions
 
@@ -110,7 +122,7 @@ Output bytes do not depend on `--jobs`. The contract test `output_bytes_do_not_d
 | `FiltersConfig` | `src/config/mod.rs` | Parsed configuration |
 | Filter AST | `src/dsl/` | Filter expression tree and evaluation |
 
-### Node Cache Modes
+### PBF Node Cache Modes
 
 - **auto** (default): chooses from the input's node statistics. Small inputs use memory; sorted inputs use sparse, or compact once the sparse cache would reach 512 MiB (`AUTO_COMPACT_MIN_SPARSE_BYTES`); unsorted inputs use dense.
 - **sparse**: sorted array, 16 bytes per node. Requires node IDs sorted in the input.
@@ -131,6 +143,7 @@ Key dependencies (see `Cargo.toml`):
 | Crate | Purpose |
 |-------|---------|
 | `osmpbf` | PBF parsing |
+| `mosaic-osm` | Mosaic snapshot access and block decoding on Unix |
 | `libdeflater`, `flate2` | Block inflate outside osmpbf |
 | `rayon` | Worker pool |
 | `crossbeam-channel` | Bounded channels between workers and writer |
@@ -232,6 +245,7 @@ cargo test extracts_tree_nodes
 
 # Integration or contract tests only
 cargo test --test pbf_integration
+cargo test --test mosaic_integration
 cargo test --test service_contract
 
 # Exhaustive coordinate check (slow in debug; about 8 s in release)
@@ -244,7 +258,7 @@ cargo fmt --check && cargo clippy --all-targets
 ## CLI Usage
 
 ```bash
-cosmo convert --input <file.osm.pbf> \
+cosmo convert --input <file.osm.pbf or file.mosaic> \
       --output <file or directory | -> \
       --filters <filters.yaml> \
       [--format <geojson|geojsonl|geoparquet|csv|maproulette>] \

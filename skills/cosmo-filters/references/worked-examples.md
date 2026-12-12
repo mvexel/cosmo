@@ -270,7 +270,7 @@ table:
       type: json
 ```
 
-Differences: the set difference on users is a negated value list. Both tools test the last edit, not creation; add `& meta:version=1` for "created and untouched since". This only works on a PBF that carries user metadata. On an extract without it the output is empty and Cosmo prints a warning.
+Differences: the set difference on users is a negated value list. Both tools test the last edit, not creation; add `& meta:version=1` for "created and untouched since". This requires an input that carries user metadata. On an extract without it the output is empty and Cosmo prints a warning.
 
 ## 7. A regex Cosmo cannot express: filter broadly, flag, post-filter
 

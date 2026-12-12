@@ -190,7 +190,7 @@ Accessing a missing key (`tags.cuisine` on a feature without `cuisine`) is an ev
 
 These belong to the command line (or the service request), not the config file:
 
-- Input region: the PBF file, or the service's region.
-- Bounding box: `--bbox min_lon,min_lat,max_lon,max_lat`. Keeps features whose output geometry intersects the box; no clipping, no speed-up.
+- Input region is determined by the PBF or Mosaic file, or by the selected service region.
+- `--bbox min_lon,min_lat,max_lon,max_lat` keeps whole features whose output geometry intersects the box. Mosaic can skip disjoint tiles when the config has no closed-way centroids.
 - Output format: from the output file extension, or `--format geojson|geojsonl|geoparquet|csv`. Needed with several tables, because the output path is then a directory.
 - `--all-tags`: additionally carries every tag of each feature (a `tags` object in GeoJSON/GeoJSONL properties, a `properties` JSON column in GeoParquet; CSV ignores it). A `tags` column in the config is the more explicit way to get the same thing, and works in every format.

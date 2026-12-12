@@ -45,11 +45,11 @@ On Linux and macOS, the same command accepts a [Mosaic 1.0 snapshot](https://git
 cosmo convert -i city.mosaic -f config.yaml -o output.geojson
 ```
 
-Cosmo reads Mosaic's inline way and relation geometry in tile order. With
-`--bbox`, it tests completed feature geometries for intersection and skips
-disjoint tiles when the configuration has no closed-way centroids. Area relations use
-inline coordinates and the node IDs from their member ways. Node cache settings
-apply to PBF inputs, and Mosaic inputs reject `--node-cache-file`.
+Cosmo reads a single Mosaic snapshot even during a concurrent Mosaic update.
+It uses inline coordinates and takes the node IDs for area relations from their
+member ways. With `--bbox`, Cosmo tests completed geometries for intersection
+and skips disjoint tiles when the configuration has no closed-way centroids.
+Mosaic inputs reject `--node-cache-file`.
 
 ### Example Filter Configuration
 
@@ -117,7 +117,9 @@ The three GeoParquet options are rejected for any other output format.
 
 #### Node Cache Options
 
-OSM ways reference nodes by ID, so Cosmo needs a way to look up node coordinates when building way geometries. The node cache is built during the first pass through the PBF file, used during the second pass, and deleted when the run ends.
+Node cache options apply to PBF inputs. Cosmo looks up node coordinates by
+ID to build PBF way and relation geometries. A per-run cache is built before
+feature extraction and deleted when the run ends.
 
 | Option | Description | Default | Environment variable |
 |--------|-------------|---------|----------------------|
@@ -249,7 +251,7 @@ cosmo convert -i utah-latest.osm.pbf -f config.yaml -o pois.geojsonl \
 
 ## Output Formats
 
-Features are written in input file order. The output does not depend on `--jobs`: the same input and configuration give the same bytes on every run.
+PBF features are written in file order, and Mosaic features are written in tile order. Changing `--jobs` preserves output bytes for the same input snapshot and configuration.
 
 **Coordinate precision.** OSM stores coordinates as integers in units of 1e-7 degrees (about 1 cm). Cosmo writes each as the double nearest to that decimal value, so text formats show at most 7 decimals (`40.7127753`, never `40.712775300000004`), and a node has exactly the same coordinates as a point feature and as a vertex of a way or relation. A PBF may declare a finer resolution (a block `granularity` or offset that is not a multiple of 100 nanodegrees; ordinary OSM extracts and planet files do not). Point features then keep the full precision, while coordinates finer than 1e-7 degrees are rounded to the nearest 1e-7 for way and relation geometry, because node caches store 1e-7 degrees; one warning per run says so.
 

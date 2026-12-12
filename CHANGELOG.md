@@ -10,8 +10,13 @@ Entries marked **BREAKING** change what a default run writes; entries marked **O
 
 ### Added
 
-- `convert --input FILE.mosaic` reads Mosaic 1.0 snapshots directly on Unix, with inline geometry and tile pruning for `--bbox`. All conversion formats and filter configurations can use Mosaic input.
-
+- `convert --input FILE.mosaic` reads Mosaic 1.0 snapshots directly on Unix.
+  The reader pins one snapshot generation, uses inline coordinates, and writes
+  features in tile order. Existing YAML filters and all output formats work with
+  Mosaic input. `--bbox` skips disjoint tiles when the configuration omits
+  closed-way centroids. Node-cache options are for PBF runs, and Mosaic
+  inputs reject `--node-cache-file`. With `--json-events`, the
+  `processed_blocks` counter tracks decoded Mosaic feature blocks.
 - PMTiles output: `--format pmtiles` (alias `mvt`; detected from `.pmtiles`) writes a PMTiles v3 archive of Mapbox Vector Tiles per table, with one layer named after the table and the table's columns as attributes. `--min-zoom` and `--max-zoom` (`COSMO_MIN_ZOOM`, `COSMO_MAX_ZOOM`; defaults 0 and 14, at most 16) set the zoom range, reported as `min_zoom` and `max_zoom` in the `completed` record and the manifest. Features are written in full at the maximum zoom and generalized below it; there is no tile size limit. Tile records are sorted in compressed files in the temporary directory, so a run needs scratch space there, about the size of the archive. See "PMTiles" in the README.
 - Subprocess integration contract for running Cosmo from a service or worker, documented in `docs/service-contract.md`:
   - `--json-events` writes versioned newline-delimited JSON to stderr: `phase`, `progress`, `diagnostic`, and a terminal `validated`, `completed`, or `failed` record.

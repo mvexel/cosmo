@@ -72,6 +72,9 @@ now we run this on a Salt Lake City OSM PBF file I just extracted using [OSM Sli
 cosmo convert -i saltlakecity.osm.pbf -f examples/guide/toilets_v1.yaml -o toilets_v1.geojson
 ```
 
+On Linux and macOS, you can also pass a Mosaic 1.0 snapshot as
+`-i saltlakecity.mosaic`. Use the same YAML and output options.
+
 This will take just a fraction of a second to run on your computer. And look! We have toilets!
 
 <img src="https://images.osm.lol/SCR-20260205-miz.png" aria-label="map with toilet features" width=800>

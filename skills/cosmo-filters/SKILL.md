@@ -1,11 +1,11 @@
 ---
 name: cosmo-filters
-description: Write, translate and explain Cosmo YAML filter configs (the declarative files that tell the Cosmo OpenStreetMap converter which features to extract from a PBF and which columns to output), especially for people who know Overpass QL or Overpass Turbo. Use this whenever someone wants to turn an Overpass query into a Cosmo config, asks what the Cosmo equivalent of an Overpass feature is (nwr, out center, regex, around, area, newer, user), pastes a Cosmo YAML file with table / tables / filter / geometry / columns / mappings keys and wants to know what it selects or why it fails validation or returns nothing, or needs a new Cosmo config for an OSM extraction (POIs, roads, buildings, landuse) for the Cosmo CLI or the hosted Cosmo extraction service, even if they do not mention Overpass.
+description: Write, translate and explain Cosmo YAML filter configs (the declarative files that tell the Cosmo OpenStreetMap converter which features to extract from an OpenStreetMap snapshot and which columns to output), especially for people who know Overpass QL or Overpass Turbo. Use this whenever someone wants to turn an Overpass query into a Cosmo config, asks what the Cosmo equivalent of an Overpass feature is (nwr, out center, regex, around, area, newer, user), pastes a Cosmo YAML file with table / tables / filter / geometry / columns / mappings keys and wants to know what it selects or why it fails validation or returns nothing, or needs a new Cosmo config for an OSM extraction (POIs, roads, buildings, landuse) for the Cosmo CLI or the hosted Cosmo extraction service, even if they do not mention Overpass.
 ---
 
 # Cosmo filter configs for Overpass users
 
-Cosmo converts an OpenStreetMap PBF file into GeoParquet, GeoJSON, GeoJSONL or CSV. A YAML config says which elements to keep (`filter`), what geometry each becomes (`geometry`) and which attributes to output (`columns`). People arrive with an Overpass query and need one of two things:
+Cosmo converts OpenStreetMap PBF or Mosaic files into formats including GeoParquet, GeoJSON, GeoJSONL and CSV. A YAML config says which elements to keep (`filter`), what geometry each becomes (`geometry`) and which attributes to output (`columns`). People arrive with an Overpass query and need one of two things:
 
 - **Translate**: turn an Overpass QL query into a Cosmo config, and be told honestly what does not carry over.
 - **Interpret**: read an existing Cosmo config and explain what it selects and outputs, or why it does not do what they expected.
@@ -16,13 +16,13 @@ Cosmo is much smaller than Overpass QL. A good answer is accurate about that: it
 
 Explain these first when the person is new to Cosmo. They account for most confusion.
 
-1. **A file, not a database.** Cosmo reads one PBF from start to finish: a region you choose (a download, or a region offered by the hosted service). There is no live planet to query and no per-query extent. The data is as old as the file.
+1. **A file, not a database.** Cosmo reads one local PBF or Mosaic snapshot, or a region offered by the hosted service. There is no live planet to query and no per-query extent. The data is as old as the file.
 2. **One pass of per-element tests.** Each node, way and relation is tested on its own tags and metadata. There are no sets, no variables, and nothing that relates one element to another: no `area` lookup, `around`, `is_in`, recursion (`>`, `<`, `>>`, `<<`), member roles, `foreach` or set algebra between statements. When a query needs those, the workable routes are to choose a region that already is the area, use the bounding-box option, or export the ingredients as tables and finish the job on the output (DuckDB, QGIS, GeoPandas).
 3. **Tables with typed columns, not raw elements.** Output is one row per feature: a geometry plus exactly the columns the config lists. Tags you do not list are not in the output (unless you add an all-tags JSON column). A config can define several tables; each becomes its own file.
 4. **Geometry is declared, not requested.** Instead of `out geom` / `out center`, each table states what to do with nodes, open ways, closed ways and relations: point, linestring, polygon, centroid, or leave out. Way nodes and relation members are resolved automatically; you never recurse to get them.
 5. **Relations are areas only.** Multipolygon and boundary relations become polygons. Route, restriction and all other relations are never output, in any form.
-6. **The bounding box is a result filter.** It is a run option, not part of the YAML. It keeps features whose finished geometry intersects the box. It does not clip geometries, and it does not make the run faster, because the whole file is still read. Its order is `min_lon,min_lat,max_lon,max_lat`, not Overpass's `south,west,north,east`.
-7. **Latest version only.** Metadata filters (last edit time, last editor, version) work if the PBF carries metadata. History queries do not exist.
+6. **The bounding box is a result filter.** It is a run option, not part of the YAML. It keeps whole features whose finished geometry intersects the box. Mosaic input can skip disjoint tiles when the config has no closed-way centroids. Its order is `min_lon,min_lat,max_lon,max_lat`, not Overpass's `south,west,north,east`.
+7. **Latest version only.** Metadata filters (last edit time, last editor, version) work if the input carries metadata. History queries do not exist.
 
 ## Config shape
 
@@ -74,7 +74,7 @@ Work through the query in this order.
 5. **Write the filter.** `[a][b]` becomes `a & b`. `!=` becomes `!(key=value)`. An anchored alternation regex becomes a value list; prefix, suffix and substring regexes become globs; anything else is not expressible. Quote the whole filter in single quotes in YAML and use double quotes inside for values with spaces or punctuation.
 6. **Set the geometry** from the element types and the `out` mode: `node` only, `way` as lines, `out center` as `closed_way: centroid`, and so on. For roads and other linear features set `closed_way: linestring`. For `nwr` / `relation`, turn on `relation: true` when the features are areas that are sometimes mapped as multipolygons (buildings, landuse, water, parks, large venues) and polygons are acceptable in the output; leave it off for a pure point layer, and say which you chose.
 7. **Choose columns.** Overpass returns all tags by default; Cosmo returns none. Ask what the person needs, or default to `meta:id`, `meta:type`, the tags the query filtered on, `name`, and a `tags` JSON column so nothing is lost.
-8. **Validate**, and run it if a PBF is at hand (see "Checking work").
+8. **Validate**, and run it if a PBF or Mosaic snapshot is at hand (see "Checking work").
 9. **Report the differences**: a short list of what was dropped, approximated or changed in meaning.
 
 Read `references/translation-table.md` for the construct-by-construct mapping (element types, tag tests, regex, unions, metadata, spatial filters, evaluators, `out` modes, and the list of things with no equivalent). Read it whenever the query uses anything beyond plain `[key=value]` tests; the details there (quoting, `!=`, glob limits, bbox order) are easy to get wrong from memory.
@@ -95,7 +95,7 @@ Read `references/config-reference.md` when you need exact rules: filter grammar,
 | General regex, key regex, case-insensitive `,i` | Value lists and prefix/suffix/contains globs only, case-sensitive. Otherwise: broad filter, `expr:` column using `matches()`, post-filter. |
 | `(if: ...)` on tag counts, tag-to-tag comparison, length, member counts | Not in a filter. Some can be an `expr:` flag column; none can remove rows. Tag-versus-number comparisons (`lanes>=3`) are supported directly. |
 | `out count`, `make`, `convert`, `foreach`, `complete` | Not available. Aggregate the output. |
-| `[date:]`, `[adiff:]`, `timeline`, `user_touched` | Not available. A PBF has only the current version; use an older file for an older state. |
+| `[date:]`, `[adiff:]`, `timeline`, `user_touched` | Not available. The input snapshot has one version per element; use an older file for an older state. |
 | Route, restriction and other non-area relations | Never output. No workaround inside Cosmo; keep such queries on Overpass. |
 
 ## Sharp edges

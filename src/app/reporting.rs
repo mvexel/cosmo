@@ -105,7 +105,7 @@ pub fn user_metadata_warning(
         && metadata.with_nonzero_uid == 0
     {
         return Some(
-            "Filter/output references user metadata, but this PBF appears to have no element metadata. Filters on meta:user or meta:uid will match nothing.",
+            "Filter/output references user metadata, but this input appears to have no element metadata. Filters on meta:user or meta:uid will match nothing.",
         );
     }
 
@@ -114,13 +114,13 @@ pub fn user_metadata_warning(
         usage.uid && metadata.has_stripped_user_ids(),
     ) {
         (true, true) => Some(
-            "Filter/output references meta:user and meta:uid, but this PBF appears to have user metadata stripped. Observed timestamps, but user names are empty and uids are 0; filters on meta:user or meta:uid will match nothing.",
+            "Filter/output references meta:user and meta:uid, but this input appears to have user metadata stripped. Observed timestamps, but user names are empty and uids are 0; filters on meta:user or meta:uid will match nothing.",
         ),
         (true, false) => Some(
-            "Filter/output references meta:user, but this PBF appears to have user names stripped. Observed timestamps, but user names are empty; filters on meta:user will match nothing.",
+            "Filter/output references meta:user, but this input appears to have user names stripped. Observed timestamps, but user names are empty; filters on meta:user will match nothing.",
         ),
         (false, true) => Some(
-            "Filter/output references meta:uid, but this PBF appears to have user ids stripped. Observed timestamps, but uids are 0; filters on meta:uid will match nothing.",
+            "Filter/output references meta:uid, but this input appears to have user ids stripped. Observed timestamps, but uids are 0; filters on meta:uid will match nothing.",
         ),
         (false, false) => None,
     }
@@ -177,6 +177,7 @@ mod tests {
 
         assert!(warning.contains("meta:user"));
         assert!(warning.contains("user names are empty"));
+        assert!(warning.contains("this input"));
     }
 
     #[test]
