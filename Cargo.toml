@@ -53,4 +53,4 @@ zstd = "0.13"
 # SIGABRT handler for the best-effort `out_of_memory` record (src/oom.rs).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-mosaic = { package = "mosaic-osm", git = "https://github.com/mvexel/mosaic", rev = "4989209971c6ad7fb52af7e4f0e950ee713cf507", default-features = false }
+mosaic = { package = "mosaic-osm", git = "https://github.com/mvexel/mosaic", rev = "eddd4cad4720eb87db1877454f49f2611c322821" }

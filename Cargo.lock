@@ -1321,7 +1321,7 @@ dependencies = [
 [[package]]
 name = "mosaic-osm"
 version = "0.1.0"
-source = "git+https://github.com/mvexel/mosaic?rev=4989209971c6ad7fb52af7e4f0e950ee713cf507#4989209971c6ad7fb52af7e4f0e950ee713cf507"
+source = "git+https://github.com/mvexel/mosaic?rev=eddd4cad4720eb87db1877454f49f2611c322821#eddd4cad4720eb87db1877454f49f2611c322821"
 dependencies = [
  "anyhow",
  "flate2",
